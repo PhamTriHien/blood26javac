@@ -1,0 +1,100 @@
+namespace javac.processing
+
+/// Java source file generated during an annotation processing round (`javax.annotation.processing.Filer`).
+@derive(Eq, Show)
+pub struct GeneratedSource {
+    pub qualified_name: str
+    pub file_name: str
+    pub source: str
+}
+
+/// Port of `com.sun.tools.javac.processing.JavacFiler`.
+pub struct Filer {
+    pub generated_sources: Vec<GeneratedSource>
+}
+
+pub fn Filer.new() -> Filer {
+    Filer { generated_sources: [] }
+}
+
+pub fn Filer.create_source_file(mut filer: Filer, qualified_name: str, source: str) {
+    let fname = "${qualified_name.replace(".", "/")}.java"
+    filer.generated_sources.push(GeneratedSource {
+        qualified_name: qualified_name.clone(),
+        file_name: move fname,
+        source: source.clone(),
+    })
+}
+
+/// Port of `com.sun.tools.javac.processing.JavacRoundEnvironment`.
+pub struct RoundEnvironment {
+    pub round_number: u32
+    pub processing_over: bool
+    pub root_elements: Vec<javac.model.TypeElement>
+    pub by_annotation: Map<str, Vec<javac.model.TypeElement>>
+}
+
+pub fn RoundEnvironment.from_program(
+    round_number: u32,
+    processing_over: bool,
+    prog: javac.code.TypedProgram,
+    pool: javac.tree.AstPool,
+    round_unit_start: u32,
+) -> RoundEnvironment {
+    let elems = javac.model.Elements.from_program(prog)
+    let by_anno: Map<str, Vec<javac.model.TypeElement>> = Map.new()
+    let roots: Vec<javac.model.TypeElement> = []
+
+    for te in elems.source_types {
+        if prog.symbols.find_class(te.internal_name) is .Some(cidx) {
+            let sym = prog.symbols.classes[cidx.to_u64()]
+            if sym.from_binary || sym.unit_idx < round_unit_start {
+                continue
+            }
+            roots.push(te.clone())
+            let seen_names: Set<str> = Set.new()
+            for qanno in te.annotations {
+                let _ = seen_names.insert(qanno.clone())
+            }
+            let td = pool.type_decls[sym.type_decl_idx.to_u64()]
+            for a in td.annotations {
+                let _ = seen_names.insert(a.name.clone())
+            }
+            for aname in seen_names.items_view() {
+                let cur = by_anno.lookup(aname) ?? []
+                cur.push(te.clone())
+                by_anno.insert(aname.clone(), move cur)
+            }
+        }
+    }
+
+    RoundEnvironment {
+        round_number,
+        processing_over,
+        root_elements: move roots,
+        by_annotation: move by_anno,
+    }
+}
+
+pub fn RoundEnvironment.get_elements_annotated_with(env: RoundEnvironment, annotation_name: str) -> Vec<javac.model.TypeElement> {
+    if env.by_annotation.lookup(annotation_name) is .Some(list) {
+        return list
+    }
+    // Also match simple name against qualified annotation keys (`pkg.Anno` matches `Anno`)
+    let out: Vec<javac.model.TypeElement> = []
+    for k in env.by_annotation.keys_view() {
+        if k.ends_with(".$annotation_name") {
+            if env.by_annotation.lookup(k) is .Some(items) {
+                for it in items { out.push(it.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Port of `javax.annotation.processing.Processor`: pluggable processor executed across compilation rounds.
+pub struct AnnotationProcessor {
+    pub name: str
+    pub supported_annotations: Vec<str>
+    pub process_fn: fn(RoundEnvironment, javac.model.Elements, mut Filer, mut javac.util.Log) -> bool
+}

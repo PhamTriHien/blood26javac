@@ -1,55 +1,44 @@
 # javac26-blood
 
-A native **Blood 0.0.26** port of the OpenJDK 26 Java compiler (`jdk.compiler` / `com.sun.tools.javac.*`), structured as an acyclic 8-package Blood workspace mirroring OpenJDK 26 (`openjdk/jdk26u`, pinned reference commit `baf63fbe`).
+A native **Blood 0.0.26** port of the OpenJDK 26 Java compiler (`jdk.compiler` / `com.sun.tools.javac.*`), structured as an acyclic **11-package Blood workspace** mirroring OpenJDK 26 (`openjdk/jdk26u`, pinned reference commit `baf63fbe`).
 
-## Architecture Overview
+## Workspace Architecture (11 Packages — Phases 1–4 Complete)
 
-The compiler is organized in [workspace.blood](workspace.blood) into 8 packages mirroring `com.sun.tools.javac.*`, using Zero-RC Arena/ID ownership in place of Java GC object graphs:
-
-| Package | Namespace | OpenJDK 26 Mirror | Key Components |
+| Package | Namespace | OpenJDK 26 Mirror | Implemented Capabilities |
 |---|---|---|---|
 | `pkg/util` | `javac.util` | `com.sun.tools.javac.util` | `Span`, `LineMap`, `Names`, `Convert` (Modified UTF-8), `Options`, `Log` |
-| `pkg/code` | `javac.code` | `com.sun.tools.javac.code` | `Source` (34 features), `Target` (v45–v70), `Preview` (JEP 530), 64-bit `Flags`, `TypeTag`, `SemType` + JVMS descriptors, `SymbolTable` |
-| `pkg/tree` | `javac.tree` | `com.sun.tools.javac.tree` | Flat arena `AstPool`, `JCTree` nodes (`ExprId`, `StmtId`, `TypeId`, `PatternId`), `dump_unit` |
-| `pkg/parser` | `javac.parser` | `com.sun.tools.javac.parser` | `UnicodeReader` (JLS §3.3 `\uXXXX` + BOM strip), `Tokens`, `JavaTokenizer`, `JavacParser` |
-| `pkg/file` | `javac.file` | `com.sun.tools.javac.file` | Pure-Blood `ZipArchive` (`std.compress.deflate.inflate_raw`), JDK `lib/ct.sym` `.sig` indexer (`CtSymIndex`), `JavacFileManager` |
-| `pkg/jvm` | `javac.jvm` | `com.sun.tools.javac.jvm` | 203 `ByteCodes`, `ClassFile` (CP tags 1–20), `ClassReader`, `PoolWriter`, `ClassWriter`, `Code` (`StackMapTable`), `Gen` |
-| `pkg/comp` | `javac.comp` | `com.sun.tools.javac.comp` | On-demand binary class loader (`ensure_class_loaded`), multi-file Enter/MemberEnter/Attr/Check, 3-tier overload resolution, JEP 456/500/511/512/513/530 checks |
-| `pkg/main` | `javac.main` | `com.sun.tools.javac.main` | Compiler driver (`compile_sources_with_fm`, `compile_files_to_disk`) and `javac26` CLI |
+| `pkg/code` | `javac.code` | `com.sun.tools.javac.code` | `Source` (34 features), `Target` (v45–v70), `Preview` (JEP 530), 64-bit `Flags`, `TypeTag`, `SemType`, JVMS §4.7.9.1 `Signature` parser/encoder/substitutor, `SymbolTable` |
+| `pkg/tree` | `javac.tree` | `com.sun.tools.javac.tree` | Flat arena `AstPool` (`JCTree`), `dump_unit`, full `Pretty` source printer (`pretty_print_unit`) |
+| `pkg/parser` | `javac.parser` | `com.sun.tools.javac.parser` | `UnicodeReader` (JLS §3.3 `\uXXXX` + BOM), `Tokens`, `JavaTokenizer`, `JavacParser` (generics, wildcards, diamond `<>`, lambdas, method refs, anonymous/local/nested classes, varargs, annotations, `module-info.java`, JEP 456/511/512/513/530) |
+| `pkg/file` | `javac.file` | `com.sun.tools.javac.file` | Pure-Blood `ZipArchive` (`std.compress.deflate.inflate_raw`), JDK `lib/ct.sym` `.sig` indexer (`CtSymIndex`), `JavacFileManager` (auto JDK discovery via `release` file + `-cp` `.jar`/dir) |
+| `pkg/jvm` | `javac.jvm` | `com.sun.tools.javac.jvm` | 203 `ByteCodes`, `ClassFile` (CP tags 1–20 + `MethodHandle` ref kinds 1–9), `ClassReader`, `PoolWriter` (`BootstrapMethods`, `InvokeDynamic`, `Module`, `Package`), `ClassWriter` (`StackMapTable`, `Signature`, `Record`, `PermittedSubclasses`, `InnerClasses`, `NestHost`/`NestMembers`, `Runtime*Annotations`, `AnnotationDefault`, `Module`), `Code`, `Gen` |
+| `pkg/comp` | `javac.comp` | `com.sun.tools.javac.comp` | Lazy `ClassReader` loader (`ensure_class_loaded`), `Infer` + `TransTypes` (`ACC_BRIDGE | ACC_SYNTHETIC`), `Flow` (AliveAnalyzer + AssignAnalyzer + effectively-final), `LambdaToMethod` (`invokedynamic LambdaMetafactory`), `Lower` (anonymous/local/nested classes + captures), `Annotations`, JPMS `Module` compiler |
+| `pkg/model` | `javac.model` | `com.sun.tools.javac.model` | `ElementKind`, `TypeKind`, `TypeMirror`, `TypeElement`, `ExecutableElement`, `VariableElement`, `Elements`, `Types` |
+| `pkg/processing` | `javac.processing` | `com.sun.tools.javac.processing` | JSR 269 `Filer`, `RoundEnvironment`, `AnnotationProcessor` multi-round compilation |
+| `pkg/api` | `javac.api` | `com.sun.tools.javac.{api,launcher}` | Programmatic `CompilationTask` (with multi-round annotation processing) & JEP 330/458 `SourceLauncher` |
+| `pkg/main` | `javac.main` | `com.sun.tools.javac.main` | Native `javac26.exe` CLI (`-d`, `-cp`, `--system`, `--release`, `--enable-preview`, `--run`, `--pretty`, `--emit-ast`, `--dump-bytecode`) |
 
-See [docs/PORT_MAP.md](docs/PORT_MAP.md) for the complete 348-file OpenJDK 26 inventory and mapping, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for pipeline and verification details.
-
-## Real JDK Symbol & Classpath Loading
-
-Unlike toy compilers with hardcoded stdlib tables, `javac26-blood` resolves JDK platform APIs and third-party libraries directly from real binary classfiles:
-
-- **JDK `lib/ct.sym`**: Automatically discovers the best matching installed JDK (or `--system <jdk_home>`), inflates compressed `.sig` entries in pure Blood (`ZipArchive` + `CtSymIndex`), and parses them with `javac.jvm.read_binary_class` (`ClassReader`) — enabling dynamic use of real JDK classes such as `java.math.BigInteger`, `java.time.LocalDate`, `java.util.Collections`, `java.lang.Enum`, and `java.lang.IO`, plus JEP 511 `import module java.base;`.
-- **External `-cp` / `-classpath`**: Supports both compiled `.class` directories and `.jar` archives (Windows `;` and POSIX `:` separators).
-
-## Target Releases
-
-| `--release` | ClassFile Major | Minor (standard / `--enable-preview`) | Notes |
-|---|---|---|---|
-| `8`–`24` | `52`–`68` | `0` / `65535` | Historical JDK targets supported via `ct.sym` |
-| `25` | `69` (`0x0045`) | `0` / `65535` | Java 25 LTS (verified directly on HotSpot JDK 25 `java -Xverify:all`) |
-| `26` (default) | `70` (`0x0046`) | `0` / `65535` | Java 26 (JLS 26 + JEP 530 fourth preview) |
+See [docs/PORT_MAP.md](docs/PORT_MAP.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details.
 
 ## Build, Test & Usage
 
 ```powershell
-# Typecheck, lint (0 findings), run workspace tests, and build native binary
+# Typecheck, lint (0 findings), run all 13 workspace tests, and build native binary
 blood check --all-errors
 blood lint
 blood test
 blood build javac.main.main -o javac26.exe
 
 # Compile Java 26 source to JVM classfile v70.0 (default --release 26)
-.\javac26.exe -d out Hello.java
+.\javac26.exe -d out App.java
 
-# Compile targeting JDK 25 with external JAR/directory classpath and run on HotSpot JVM
-.\javac26.exe --release 25 -cp mylib.jar -d out App.java
-java -Xverify:all -cp "out;mylib.jar" App
+# Compile and immediately execute on host HotSpot JVM (SourceLauncher, JEP 330/458)
+.\javac26.exe --run App.java -- arg1 arg2
 
-# Compile with JEP 530 preview features and inspect bytecode via ClassReader
+# Compile JPMS module-info.java -> module-info.class
+.\javac26.exe --release 25 -d out module-info.java
+
+# Compile with JEP 530 preview features and inspect bytecode or pretty-printed AST
 .\javac26.exe --release 26 --enable-preview --dump-bytecode -d out Patterns.java
+.\javac26.exe --pretty App.java
 ```

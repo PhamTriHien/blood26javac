@@ -1,0 +1,184 @@
+namespace javac.api
+
+/// Result of launching a Java source file directly via `SourceLauncher` (JEP 330 / JEP 458).
+pub struct LaunchResult {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+    pub diagnostics: str
+}
+
+priv fn find_java_executable(system_jdk: Option<str>, target_release: u16) -> str needs { std.sys.Env, std.sys.Fs } {
+    if javac.file.find_jdk_home(system_jdk, target_release) is .Some(home) {
+        let win_exe = std.path.join(home, "bin/java.exe")
+        let win_ok = std.sys.Fs.exists(win_exe) catch { std.sys.IoError { .. } => false }
+        if win_ok { return win_exe }
+        let posix_bin = std.path.join(home, "bin/java")
+        let posix_ok = std.sys.Fs.exists(posix_bin) catch { std.sys.IoError { .. } => false }
+        if posix_ok { return posix_bin }
+    }
+    "java"
+}
+
+priv fn detect_host_jdk_release(system_jdk: Option<str>, fallback: u16) -> u16 needs { std.sys.Env, std.sys.Fs } {
+    let Some(home) = javac.file.find_jdk_home(system_jdk, fallback) else { return fallback }
+    let rel_path = std.path.join(home, "release")
+    let text_opt: Option<str> = try {
+        let txt = std.sys.Fs.read_text(rel_path)?
+        .Some(move txt)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let Some(text) = text_opt else { return fallback }
+    for line in text.lines() {
+        if line.starts_with("JAVA_VERSION=\"") {
+            let start: u64 = 14
+            let end = start
+            while end < line.len() {
+                let b = line.byte(end)
+                if b >= '0' && b <= '9' { end += 1 } else { break }
+            }
+            if end > start {
+                let major: u64 = std.num.parse_u64(line[start..end]) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                if major >= 8 && major <= 26 { return major.to_u16() }
+            }
+        }
+    }
+    fallback
+}
+
+/// Port of `com.sun.tools.javac.launcher.SourceLauncher` (JEP 330 / JEP 458):
+/// compiles Java source file(s) with `javac26-blood` into a fresh temporary directory
+/// and executes the primary class directly on the host HotSpot JVM (`java -Xverify:all`).
+pub fn launch_source_files(
+    paths: Vec<str>,
+    program_args: Vec<str>,
+    options: javac.util.Options,
+) -> LaunchResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let log = javac.util.Log.new()
+    let inputs: Vec<SourceInput> = []
+    for p in paths {
+        let text_opt: Option<str> = try {
+            let txt = std.sys.Fs.read_text(p)?
+            .Some(move txt)
+        } catch {
+            std.sys.IoError { .. } => {
+                log.error(javac.util.Span.empty(), "cannot read source file '$p'")
+                .None
+            }
+            std.Malformed { .. } => {
+                log.error(javac.util.Span.empty(), "source file '$p' is not valid UTF-8")
+                .None
+            }
+        }
+        if text_opt is .Some(src) {
+            inputs.push(SourceInput { file_name: p.clone(), source: move src })
+        }
+    }
+    if log.has_errors() {
+        return LaunchResult { exit_code: 1, stdout: "", stderr: "", diagnostics: log.format_all([]) }
+    }
+
+    // Match the host JDK release when running directly so the host JVM accepts the emitted classfile major version.
+    let eff_opts = options.clone()
+    let host_rel = detect_host_jdk_release(options.system_jdk, options.release)
+    if eff_opts.release > host_rel {
+        eff_opts.release = host_rel
+    }
+
+    let task = CompilationTask.new(inputs, eff_opts)
+    let res = task.call()
+    if !res.ok() || res.classes.is_empty() {
+        return LaunchResult { exit_code: 1, stdout: "", stderr: "", diagnostics: res.diagnostics_text() }
+    }
+
+    let pid = std.sys.Process.pid()
+    let base_tmp = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "/tmp")
+    let out_dir = std.path.join(base_tmp, "javac26_run_$pid")
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(out_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !dir_ok {
+        return LaunchResult { exit_code: 1, stdout: "", stderr: "cannot create temporary launch directory '$out_dir'", diagnostics: "" }
+    }
+
+    for c in res.classes {
+        let out_path = std.path.join(out_dir, "${c.internal_name}.class")
+        let pdir: Option<str> = try {
+            let pd = std.path.parent(out_path)?
+            .Some(move pd)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if pdir is .Some(d) {
+            let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let _ = try { std.sys.Fs.write(out_path, c.bytes)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // Pick entry class: prefer the class matching the first source file's base name, else first emitted class.
+    let first_base = javac.util.base_file_name(paths[0])
+    let expected_name = if first_base.ends_with(".java") && first_base.len() > 5 {
+        first_base[0..(first_base.len() - 5)].clone()
+    } else {
+        first_base
+    }
+    let main_class = res.classes[0].internal_name.replace("/", ".")
+    for c in res.classes {
+        if c.internal_name == expected_name || c.internal_name.ends_with("/$expected_name") {
+            main_class = c.internal_name.replace("/", ".")
+            break
+        }
+    }
+
+    // Build classpath combining temp output dir + any user `-cp` entries
+    let sep = if base_tmp.contains("\\") { ";" } else { ":" }
+    let cp_buf = std.bytes.Bytes.new()
+    cp_buf.push_str(out_dir)
+    for entry in eff_opts.classpath {
+        cp_buf.push_str(sep)
+        cp_buf.push_str(entry)
+    }
+    let full_cp = cp_buf.to_str() ?? out_dir
+
+    let java_bin = find_java_executable(eff_opts.system_jdk, eff_opts.release)
+    let jargs: Vec<str> = []
+    if eff_opts.enable_preview { jargs.push("--enable-preview") }
+    jargs.push("-Xverify:all")
+    jargs.push("-cp")
+    jargs.push(move full_cp)
+    jargs.push(move main_class)
+    for pa in program_args { jargs.push(pa.clone()) }
+
+    let cmd = std.sys.Command {
+        program: move java_bin,
+        args: move jargs,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let run_out: Option<std.sys.Output> = try {
+        let o = std.sys.Process.run_status(cmd)?
+        .Some(move o)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match run_out {
+        .Some(o) => {
+            let ec: u8 = match o.status {
+                .Code { code } => code
+                .Signal { .. } | .Unknown => 1
+            }
+            LaunchResult { exit_code: ec, stdout: move o.stdout, stderr: move o.stderr, diagnostics: "" }
+        }
+        .None => LaunchResult { exit_code: 1, stdout: "", stderr: "failed to launch host java runtime", diagnostics: "" }
+    }
+}

@@ -1,0 +1,240 @@
+namespace javac.model
+
+/// Mirror of `javax.lang.model.element.ElementKind`.
+@derive(Copy, Eq, Show)
+pub enum ElementKind {
+    Package
+    Class
+    Interface
+    Enum
+    Record
+    AnnotationType
+    Field
+    Method
+    Constructor
+    RecordComponent
+    Module
+}
+
+/// Mirror of `javax.lang.model.type.TypeKind`.
+@derive(Copy, Eq, Show)
+pub enum TypeKind {
+    Boolean
+    Byte
+    Short
+    Int
+    Long
+    Char
+    Float
+    Double
+    Void
+    Null
+    Array
+    Declared
+    Error
+}
+
+/// Mirror of `javax.lang.model.type.TypeMirror` backed by `javac.code.SemType`.
+@derive(Eq, Show)
+pub struct TypeMirror {
+    pub kind: TypeKind
+    pub sem: javac.code.SemType
+}
+
+pub fn TypeMirror.from_sem(ty: javac.code.SemType) -> TypeMirror {
+    let kind: TypeKind = match ty {
+        .Prim { prim } => match prim {
+            .Boolean => .Boolean
+            .Byte => .Byte
+            .Short => .Short
+            .Int => .Int
+            .Long => .Long
+            .Char => .Char
+            .Float => .Float
+            .Double => .Double
+            .Void => .Void
+        }
+        .Null => .Null
+        .Class { .. } => .Declared
+        .PrimArray { .. } | .ClassArray { .. } => .Array
+        .Error => .Error
+    }
+    TypeMirror { kind, sem: ty.clone() }
+}
+
+/// Mirror of `javax.lang.model.element.VariableElement`.
+@derive(Eq, Show)
+pub struct VariableElement {
+    pub name: str
+    pub kind: ElementKind
+    pub ty: TypeMirror
+    pub flags: u64
+}
+
+/// Mirror of `javax.lang.model.element.ExecutableElement`.
+@derive(Eq, Show)
+pub struct ExecutableElement {
+    pub name: str
+    pub kind: ElementKind
+    pub param_types: Vec<TypeMirror>
+    pub return_type: TypeMirror
+    pub flags: u64
+    pub is_varargs: bool
+}
+
+/// Mirror of `javax.lang.model.element.TypeElement` backed by `javac.code.ClassSymbol`.
+@derive(Eq, Show)
+pub struct TypeElement {
+    pub qualified_name: str
+    pub simple_name: str
+    pub package_name: str
+    pub internal_name: str
+    pub kind: ElementKind
+    pub flags: u64
+    pub superclass_internal: str
+    pub interfaces: Vec<str>
+    pub type_params: Vec<str>
+    pub fields: Vec<VariableElement>
+    pub methods: Vec<ExecutableElement>
+    pub constructors: Vec<ExecutableElement>
+    pub annotations: Vec<str>
+}
+
+/// Port of `com.sun.tools.javac.model.JavacElements` (`javax.lang.model.util.Elements`).
+pub struct Elements {
+    pub by_qualified: Map<str, TypeElement>
+    pub source_types: Vec<TypeElement>
+}
+
+priv fn element_kind_of(k: javac.code.TypeDeclKind) -> ElementKind {
+    match k {
+        .Class => .Class
+        .Interface => .Interface
+        .Enum => .Enum
+        .Record => .Record
+        .Annotation => .AnnotationType
+        .Module => .Module
+    }
+}
+
+priv fn type_element_from_symbol(sym: javac.code.ClassSymbol, prog: javac.code.TypedProgram) -> TypeElement {
+    let qname = sym.internal_name.replace("/", ".").replace("$", ".")
+    let fields: Vec<VariableElement> = []
+    for f in sym.fields {
+        fields.push(VariableElement {
+            name: f.name.clone(),
+            kind: .Field,
+            ty: TypeMirror.from_sem(f.ty),
+            flags: f.flags,
+        })
+    }
+    let methods: Vec<ExecutableElement> = []
+    for m in sym.methods {
+        let pms: Vec<TypeMirror> = []
+        for pt in m.param_types { pms.push(TypeMirror.from_sem(pt)) }
+        methods.push(ExecutableElement {
+            name: m.name.clone(),
+            kind: .Method,
+            param_types: move pms,
+            return_type: TypeMirror.from_sem(m.return_type),
+            flags: m.flags,
+            is_varargs: m.is_varargs,
+        })
+    }
+    let ctors: Vec<ExecutableElement> = []
+    for c in sym.ctors {
+        let pms: Vec<TypeMirror> = []
+        for pt in c.param_types { pms.push(TypeMirror.from_sem(pt)) }
+        ctors.push(ExecutableElement {
+            name: "<init>",
+            kind: .Constructor,
+            param_types: move pms,
+            return_type: TypeMirror.from_sem(javac.code.SemType.void()),
+            flags: c.flags,
+            is_varargs: c.is_varargs,
+        })
+    }
+    let annos: Vec<str> = []
+    if prog.class_annotations.lookup(sym.internal_name) is .Some(alist) {
+        for a in alist {
+            // Convert `Lpkg/MyAnno;` -> `pkg.MyAnno`
+            if a.type_desc.len() > 2 && a.type_desc.starts_with("L") && a.type_desc.ends_with(";") {
+                let raw = a.type_desc[1..(a.type_desc.len() - 1)].clone()
+                annos.push(raw.replace("/", "."))
+            }
+        }
+    }
+    TypeElement {
+        qualified_name: move qname,
+        simple_name: sym.simple_name.clone(),
+        package_name: sym.package_name.clone(),
+        internal_name: sym.internal_name.clone(),
+        kind: element_kind_of(sym.kind),
+        flags: sym.flags,
+        superclass_internal: sym.super_name.clone(),
+        interfaces: sym.interfaces.clone(),
+        type_params: sym.type_params.clone(),
+        fields: move fields,
+        methods: move methods,
+        constructors: move ctors,
+        annotations: move annos,
+    }
+}
+
+pub fn Elements.from_program(prog: javac.code.TypedProgram) -> Elements {
+    let by_q: Map<str, TypeElement> = Map.new()
+    let src: Vec<TypeElement> = []
+    for sym in prog.symbols.classes {
+        let te = type_element_from_symbol(sym, prog)
+        if !sym.from_binary {
+            src.push(te.clone())
+        }
+        by_q.insert(te.qualified_name.clone(), move te)
+    }
+    Elements { by_qualified: move by_q, source_types: move src }
+}
+
+pub fn Elements.get_type_element(elems: Elements, qualified_name: str) -> Option<TypeElement> {
+    elems.by_qualified.lookup(qualified_name)
+}
+
+pub fn Elements.get_binary_name(te: TypeElement) -> str {
+    te.internal_name.replace("/", ".")
+}
+
+/// Port of `com.sun.tools.javac.model.JavacTypes` (`javax.lang.model.util.Types`).
+pub struct Types {
+    pub symbols: javac.code.SymbolTable
+}
+
+pub fn Types.from_program(prog: javac.code.TypedProgram) -> Types {
+    Types { symbols: prog.symbols.clone() }
+}
+
+pub fn Types.is_subtype(types: Types, sub: TypeMirror, sup: TypeMirror) -> bool {
+    if sub.sem == sup.sem { return true }
+    if sub.sem is .Null && sup.sem.is_reference() { return true }
+    match (sub.sem, sup.sem) {
+        (.Class { internal_name: a }, .Class { internal_name: b }) => {
+            if b == "java/lang/Object" || a == b { return true }
+            let cur = a.clone()
+            let d: u32 = 0
+            while d < 32 {
+                let Some(ci) = types.symbols.find_class(cur) else { break }
+                let s = types.symbols.classes[ci.to_u64()]
+                for ifc in s.interfaces { if ifc == b { return true } }
+                if s.super_name == b { return true }
+                if s.super_name == "java/lang/Object" || s.super_name == cur { break }
+                cur = s.super_name.clone()
+                d += 1
+            }
+            false
+        }
+        (.Prim { prim: sp }, .Prim { prim: tp }) => javac.code.is_widening_primitive(sp, tp)
+        _ => false
+    }
+}
+
+pub fn Types.erasure(t: TypeMirror) -> TypeMirror {
+    TypeMirror.from_sem(t.sem)
+}

@@ -1,8 +1,8 @@
 # Architecture — `javac26-blood`
 
-## OpenJDK 26 Port Architecture
+## OpenJDK 26 11-Package Workspace DAG
 
-`javac26-blood` ports OpenJDK 26 (`src/jdk.compiler/share/classes`, pinned commit `baf63fbe`) into an acyclic 8-package Blood 0.0.26 workspace. Package dependencies form a strict DAG:
+`javac26-blood` ports OpenJDK 26 (`src/jdk.compiler/share/classes`, pinned commit `baf63fbe`) into an acyclic 11-package Blood 0.0.26 workspace using Zero-RC Arena/ID ownership:
 
 ```text
                       javac.util
@@ -10,62 +10,61 @@
                       javac.code
                    ╱      │      ╲
          javac.tree   javac.file  javac.jvm
-             │            │           │
-        javac.parser      │           │
-             │            │           │
-             └──────► javac.comp ◄────┘
-                          │
-                      javac.main
+          ╱      ╲        │           │
+   javac.parser  javac.model          │
+         │        │       │           │
+         │  javac.processing          │
+         │        │       │           │
+         └───► javac.comp ◄───────────┘
+                   │
+               javac.api  (CompilationTask, Multi-Round Processing, SourceLauncher)
+                   │
+               javac.main (javac26.exe CLI)
 ```
 
-## Compilation Pipeline
+## Full Compilation Pipeline (Phases 1–4)
 
 ```text
-  .java source files           JDK lib/ct.sym + -classpath (.jar / dirs)
-         │                                       │
-         ▼                                       ▼
-  [javac.parser]                         [javac.file]
-    UnicodeReader (JLS §3.3 \uXXXX)        ZipArchive (deflate inflate_raw)
-    JavaTokenizer -> JavacParser           CtSymIndex (.sig release lookup)
-         │                                 JavacFileManager
-         ▼                                       │
-  [javac.tree]                                   ▼
-    AstPool + CompilationUnit             [javac.jvm.ClassReader]
-         │                                 BinaryClass (.class / .sig)
-         └──────────────► [javac.comp] ◄─────────┘
-                            Enter -> MemberEnter -> Attr -> Check
-                            Lazy ensure_class_loaded + overload scoring
-                            JEP 456 / 500 / 511 / 512 / 513 / 530 checks
-                                 │
-                                 ▼
-                           [javac.jvm]
-                            Gen -> Code (StackMapTable) -> PoolWriter -> ClassWriter
-                                 │
-                                 ▼
-                           [javac.main]
-                            Disk .class writer + CLI (--release, -cp, --system, --enable-preview)
+  .java / module-info.java           JDK lib/ct.sym + -classpath (.jar / dirs)
+             │                                           │
+             ▼                                           ▼
+      [javac.parser]                               [javac.file]
+        UnicodeReader (JLS §3.3)                     ZipArchive (deflate inflate_raw)
+        JavaTokenizer -> JavacParser                 CtSymIndex (.sig release profiles)
+             │                                       JavacFileManager
+             ▼                                           │
+      [javac.tree]                                       ▼
+        AstPool / Pretty                          [javac.jvm.ClassReader]
+             │                                     BinaryClass (+ JVMS Signature)
+             └──────────────► [javac.comp] ◄─────────────┘
+                                Enter -> MemberEnter -> Attr
+                                Flow (AliveAnalyzer + AssignAnalyzer + EffectivelyFinal)
+                                Infer (Generics, Wildcards, Diamond, Class<T>)
+                                TransTypes (ACC_BRIDGE | ACC_SYNTHETIC bridge methods)
+                                LambdaToMethod (SAM + captures + invokedynamic plan)
+                                Lower (Nested/Local/Anonymous classes + val$x/this$0)
+                                Annotations + JPMS Module
+                                     │
+                 ┌───────────────────┴───────────────────┐
+                 ▼                                       ▼
+      [javac.model / processing]                    [javac.jvm]
+        Elements / Types / Filer                     Gen -> Code (StackMapTable LUB)
+        JSR 269 Multi-Round Loop                     PoolWriter (CP 1..20, BootstrapMethods)
+                 │                                   ClassWriter (SE 26 attrs & module-info)
+                 └───────────────► [javac.api / javac.main] ◄───┘
+                                    CompilationTask · SourceLauncher (--run) · CLI
 ```
 
-## Key Design Decisions
+## Verification Coverage
 
-1. **Zero-RC Arena/ID Ownership (`AstPool`)**: Every expression, statement, type node, and pattern is stored in contiguous `Vec` arenas indexed by `@derive(Copy, Eq)` handle structs (`ExprId`, `StmtId`, `TypeId`, `PatternId`). Side tables (`TypedProgram`) attach resolved types, call targets, field targets, and constructors directly by node ID without cyclic references.
-2. **Authentic Binary Class Loading (`JavacFileManager` + `ClassReader`)**:
-   - `JavacFileManager.open` inspects `--system`, `JAVA_HOME`, and standard JDK installation directories via each JDK's `release` file (`JAVA_VERSION`) to select the highest compatible `lib/ct.sym`.
-   - `CtSymIndex` indexes `<release_chars>/<module>/<internal_name>.sig` entries and builds a `module:SimpleName` index for JEP 511 (`import module M;`).
-   - `javac.comp.ensure_class_loaded` lazily parses `.class`/`.sig` files (and recursively their superclasses and interfaces) via `javac.jvm.read_binary_class` into `SymbolTable`, ensuring real subtype hierarchies and inherited methods (such as `java.lang.Enum.ordinal()` / `name()`) work identically to OpenJDK `javac`.
-3. **HotSpot-Verifiable `StackMapTable` Generation**: `javac.jvm.Code` tracks abstract operand-stack and local-variable verification types (`VType`) at every instruction and records exact frames at every branch target and exception handler so emitted bytecode passes `java -Xverify:all`.
-4. **Java 26 Language & JEP Coverage (Phase 1)**:
-   - **JLS §3.3**: `UnicodeReader` handles `\uXXXX`, repeated `u`, even/odd backslash counting, source offset remapping, and UTF-8 BOM stripping.
-   - **JEP 456**: Unnamed variables and catch parameters (`_`).
-   - **JEP 500**: Strict `final` reassignment checks.
-   - **JEP 511**: `import module M;` backed by real `ct.sym` module exports.
-   - **JEP 512**: Compact source files (`void main()`) with synthesized implicit `final` class, `main(String[])` bridge, and real `java.lang.IO`.
-   - **JEP 513**: Flexible constructor bodies with prologue validation ahead of `super(...)`/`this(...)`.
-   - **JEP 530**: Primitive types in patterns, `instanceof`, and `switch` gated behind `--enable-preview` (minor version `65535`), with unconditional exactness and runtime range/losslessness checks.
-
-## Verification Strategy
-
-- **Unit & Integration Tests (`blood test`)**: 10 workspace tests covering `Source`/`Target`/`Preview`/`Flags` tables, JVMS descriptors, `UnicodeReader`, parser, real host `ct.sym` inflation, `ClassReader`, `MemFs` multi-file compilation, and live `ct.sym` compilation.
-- **Differential Testing Against Real `javac`**: Identical Java programs (core Java + JLS §3.3 escapes, dynamic `ct.sym` JDK APIs, JEP 511/512 compact modules, sealed/records/enums/JEP 513/JEP 530 preview, and real `javac`-built `-classpath` dirs & `.jar` archives) are compiled with both JDK 25 `javac` and `javac26.exe` and executed under `java -Xverify:all` to verify identical stdout and exit codes.
-
-See [docs/PORT_MAP.md](PORT_MAP.md) for the file-by-file OpenJDK 26 mapping and Phases 2–4 roadmap.
+- **Workspace Verification**: `blood check --all-errors` (`0` errors), `blood lint` (`0` findings), `blood test` (`13/13` passed across `javac.code`, `javac.parser`, `javac.file`, `javac.api`, `javac.main`).
+- **Differential Verification Against Real JDK 25 `javac` on HotSpot JVM (`java -Xverify:all`)**:
+  - Core Java, JLS §3.3 `\uXXXX` unicode escapes, JEP 456/500/511/512/513/530 preview.
+  - Dynamic `lib/ct.sym` APIs (`BigInteger`, `LocalDate`, `Collections`, `ArrayList`, `IO`, `Enum`) and external `-classpath` directories & `.jar` archives.
+  - Generics, diamond `<>`, generic `for (var s : list)`, generic method inference, `Signature` attributes, and polymorphic `TransTypes` bridge methods.
+  - `Flow` valid blank-final initialization and error diagnostics (missing return, uninitialized variable, unreachable statement).
+  - Lambdas (capturing & non-capturing), higher-order `Collections.sort` / `ArrayList.forEach`, and all 4 method-reference forms (`String::length`, `Integer::parseInt`, `StringBuilder::new`, `obj::append`) via `invokedynamic LambdaMetafactory.metafactory`.
+  - Static nested, anonymous (capturing outer locals via `val$x`), and local classes with `InnerClasses`, `NestHost`, `NestMembers`.
+  - Varargs (`ACC_VARARGS` + array packing, user + `String.format`) and `@Retention(RetentionPolicy.RUNTIME)` annotations verified live via Java Reflection (`Class.getAnnotation`).
+  - JPMS `module-info.java` -> `module-info.class` (`ACC_MODULE`, `ACC_OPEN`, `ACC_MANDATED`, `ACC_TRANSITIVE`, `exports`, `uses`) verified via `javap -v`.
+  - JEP 330/458 `SourceLauncher` (`javac26.exe --run`) and `TreePretty` (`--pretty`).

@@ -10,5 +10,8 @@ Package {
         Dep { name: "javac.file" }
         Dep { name: "javac.jvm" }
         Dep { name: "javac.comp" }
+        Dep { name: "javac.model" }
+        Dep { name: "javac.processing" }
+        Dep { name: "javac.api" }
     ]
 }

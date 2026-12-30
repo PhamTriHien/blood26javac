@@ -8,6 +8,7 @@ pub struct Options {
     pub classpath: Vec<str> = []
     pub system_jdk: Option<str> = .None
     pub emit_ast: bool = false
+    pub pretty_print: bool = false
     pub dump_bytecode: bool = false
 }
 

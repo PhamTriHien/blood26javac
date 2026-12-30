@@ -1,0 +1,412 @@
+namespace javac.tree
+
+priv fn write_indent(mut out: std.bytes.Bytes, depth: u32) {
+    for _ in 0..depth.to_u64() {
+        out.push_str("    ")
+    }
+}
+
+priv fn write_flags(mut out: std.bytes.Bytes, flags: u64) {
+    if javac.code.has_flag(flags, javac.code.FLAG_PUBLIC) { out.push_str("public ") }
+    if javac.code.has_flag(flags, javac.code.FLAG_PROTECTED) { out.push_str("protected ") }
+    if javac.code.has_flag(flags, javac.code.FLAG_PRIVATE) { out.push_str("private ") }
+    if javac.code.has_flag(flags, javac.code.FLAG_ABSTRACT) { out.push_str("abstract ") }
+    if javac.code.has_flag(flags, javac.code.FLAG_STATIC) { out.push_str("static ") }
+    if javac.code.has_flag(flags, javac.code.FLAG_FINAL) { out.push_str("final ") }
+    if javac.code.has_flag(flags, javac.code.FLAG_DEFAULT) { out.push_str("default ") }
+    if javac.code.has_flag(flags, javac.code.FLAG_SEALED) { out.push_str("sealed ") }
+    if javac.code.has_flag(flags, javac.code.FLAG_NON_SEALED) { out.push_str("non-sealed ") }
+}
+
+priv fn write_expr(pool: AstPool, eid: ExprId, mut out: std.bytes.Bytes) {
+    let node = pool.exprs[eid.raw.to_u64()]
+    match node.kind {
+        .IntLit { value } => out.push_i64(value)
+        .LongLit { value } => { out.push_i64(value); out.push_byte('L') }
+        .FloatLit { value } => { out.push_str(std.text.show(value)); out.push_byte('f') }
+        .DoubleLit { value } => out.push_str(std.text.show(value))
+        .CharLit { value } => { out.push_byte('\''); let _ = out.push_scalar(value); out.push_byte('\'') }
+        .BoolLit { value } => out.push_str(if value { "true" } else { "false" })
+        .StringLit { value } => { out.push_byte('"'); out.push_str(value); out.push_byte('"') }
+        .NullLit => out.push_str("null")
+        .Ident { name } => out.push_str(name)
+        .This => out.push_str("this")
+        .Super => out.push_str("super")
+        .ClassLiteral { ty } => { out.push_str(format_type_node(pool, ty)); out.push_str(".class") }
+        .Paren { inner } => { out.push_byte('('); write_expr(pool, inner, mut out); out.push_byte(')') }
+        .Unary { op, expr } => {
+            match op {
+                .Pos => { out.push_byte('+'); write_expr(pool, expr, mut out) }
+                .Neg => { out.push_byte('-'); write_expr(pool, expr, mut out) }
+                .BitNot => { out.push_byte('~'); write_expr(pool, expr, mut out) }
+                .LogNot => { out.push_byte('!'); write_expr(pool, expr, mut out) }
+                .PreInc => { out.push_str("++"); write_expr(pool, expr, mut out) }
+                .PreDec => { out.push_str("--"); write_expr(pool, expr, mut out) }
+                .PostInc => { write_expr(pool, expr, mut out); out.push_str("++") }
+                .PostDec => { write_expr(pool, expr, mut out); out.push_str("--") }
+            }
+        }
+        .Binary { op, left, right } => {
+            write_expr(pool, left, mut out)
+            let sym = match op {
+                .Add => " + ", .Sub => " - ", .Mul => " * ", .Div => " / ", .Mod => " % ",
+                .Shl => " << ", .Shr => " >> ", .UShr => " >>> ",
+                .BitAnd => " & ", .BitOr => " | ", .BitXor => " ^ ",
+                .LogAnd => " && ", .LogOr => " || ",
+                .Eq => " == ", .Ne => " != ", .Lt => " < ", .Le => " <= ", .Gt => " > ", .Ge => " >= ",
+            }
+            out.push_str(sym)
+            write_expr(pool, right, mut out)
+        }
+        .Assign { op, target, value } => {
+            write_expr(pool, target, mut out)
+            let sym = match op {
+                .Assign => " = ", .AddAssign => " += ", .SubAssign => " -= ", .MulAssign => " *= ",
+                .DivAssign => " /= ", .ModAssign => " %= ", .BitAndAssign => " &= ", .BitOrAssign => " |= ",
+                .BitXorAssign => " ^= ", .ShlAssign => " <<= ", .ShrAssign => " >>= ", .UShrAssign => " >>>= ",
+            }
+            out.push_str(sym)
+            write_expr(pool, value, mut out)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            write_expr(pool, cond, mut out); out.push_str(" ? ")
+            write_expr(pool, then_expr, mut out); out.push_str(" : ")
+            write_expr(pool, else_expr, mut out)
+        }
+        .Cast { ty, expr } => {
+            out.push_byte('('); out.push_str(format_type_node(pool, ty)); out.push_str(") ")
+            write_expr(pool, expr, mut out)
+        }
+        .InstanceOf { expr, ty, binding, .. } => {
+            write_expr(pool, expr, mut out); out.push_str(" instanceof ")
+            out.push_str(format_type_node(pool, ty))
+            if binding is .Some(b) { out.push_byte(' '); out.push_str(b) }
+        }
+        .FieldAccess { target, name } => { write_expr(pool, target, mut out); out.push_byte('.'); out.push_str(name) }
+        .ArrayAccess { target, index } => { write_expr(pool, target, mut out); out.push_byte('['); write_expr(pool, index, mut out); out.push_byte(']') }
+        .Call { callee, name, args, .. } => {
+            if callee is .Some(c) { write_expr(pool, c, mut out); out.push_byte('.') }
+            out.push_str(name); out.push_byte('(')
+            for i in 0..args.len() { if i > 0 { out.push_str(", ") }; write_expr(pool, args[i], mut out) }
+            out.push_byte(')')
+        }
+        .NewObject { ty, args, anon_body } => {
+            out.push_str("new "); out.push_str(format_type_node(pool, ty)); out.push_byte('(')
+            for i in 0..args.len() { if i > 0 { out.push_str(", ") }; write_expr(pool, args[i], mut out) }
+            out.push_byte(')')
+            if anon_body is .Some(_) { out.push_str(" { /* anonymous */ }") }
+        }
+        .NewArray { elem_ty, dims, init } => {
+            out.push_str("new "); out.push_str(format_type_node(pool, elem_ty))
+            if !dims.is_empty() {
+                for d in dims { out.push_byte('['); write_expr(pool, d, mut out); out.push_byte(']') }
+            } else {
+                out.push_str("[] { ")
+                for i in 0..init.len() { if i > 0 { out.push_str(", ") }; write_expr(pool, init[i], mut out) }
+                out.push_str(" }")
+            }
+        }
+        .ArrayInit { elems } => {
+            out.push_str("{ ")
+            for i in 0..elems.len() { if i > 0 { out.push_str(", ") }; write_expr(pool, elems[i], mut out) }
+            out.push_str(" }")
+        }
+        .SwitchExpr { selector, .. } => {
+            out.push_str("switch ("); write_expr(pool, selector, mut out); out.push_str(") { ... }")
+        }
+        .Lambda { params, body_expr, .. } => {
+            out.push_byte('(')
+            for i in 0..params.len() {
+                if i > 0 { out.push_str(", ") }
+                if params[i].ty is .Some(pt) { out.push_str(format_type_node(pool, pt)); out.push_byte(' ') }
+                out.push_str(params[i].name)
+            }
+            out.push_str(") -> ")
+            if body_expr is .Some(be) { write_expr(pool, be, mut out) } else { out.push_str("{ ... }") }
+        }
+        .MethodRef { target, target_ty, name } => {
+            if target_ty is .Some(tt) { out.push_str(format_type_node(pool, tt)) }
+            else { write_expr(pool, target, mut out) }
+            out.push_str("::"); out.push_str(name)
+        }
+    }
+}
+
+priv fn write_stmt(pool: AstPool, sid: StmtId, depth: u32, mut out: std.bytes.Bytes) {
+    let snode = pool.stmts[sid.raw.to_u64()]
+    match snode.kind {
+        .Empty => { write_indent(mut out, depth); out.push_str(";\n") }
+        .Block { stmts } => {
+            write_indent(mut out, depth); out.push_str("{\n")
+            for s in stmts { write_stmt(pool, s, depth + 1, mut out) }
+            write_indent(mut out, depth); out.push_str("}\n")
+        }
+        .LocalType { type_idx } => write_type_decl(pool, type_idx, depth, mut out)
+        .LocalVar { flags, ty, decls } => {
+            write_indent(mut out, depth)
+            write_flags(mut out, flags)
+            out.push_str(format_type_node(pool, ty)); out.push_byte(' ')
+            for i in 0..decls.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(decls[i].name)
+                if decls[i].init is .Some(ie) { out.push_str(" = "); write_expr(pool, ie, mut out) }
+            }
+            out.push_str(";\n")
+        }
+        .Expr { expr } => { write_indent(mut out, depth); write_expr(pool, expr, mut out); out.push_str(";\n") }
+        .If { cond, then_branch, else_branch } => {
+            write_indent(mut out, depth); out.push_str("if ("); write_expr(pool, cond, mut out); out.push_str(")\n")
+            write_stmt(pool, then_branch, depth, mut out)
+            if else_branch is .Some(eb) { write_indent(mut out, depth); out.push_str("else\n"); write_stmt(pool, eb, depth, mut out) }
+        }
+        .While { cond, body } => {
+            write_indent(mut out, depth); out.push_str("while ("); write_expr(pool, cond, mut out); out.push_str(")\n")
+            write_stmt(pool, body, depth, mut out)
+        }
+        .DoWhile { body, cond } => {
+            write_indent(mut out, depth); out.push_str("do\n")
+            write_stmt(pool, body, depth, mut out)
+            write_indent(mut out, depth); out.push_str("while ("); write_expr(pool, cond, mut out); out.push_str(");\n")
+        }
+        .For { cond, body, .. } => {
+            write_indent(mut out, depth); out.push_str("for (; ")
+            if cond is .Some(c) { write_expr(pool, c, mut out) }
+            out.push_str("; )\n")
+            write_stmt(pool, body, depth, mut out)
+        }
+        .ForEach { ty, name, iterable, body, .. } => {
+            write_indent(mut out, depth); out.push_str("for (")
+            out.push_str(format_type_node(pool, ty)); out.push_byte(' '); out.push_str(name)
+            out.push_str(" : "); write_expr(pool, iterable, mut out); out.push_str(")\n")
+            write_stmt(pool, body, depth, mut out)
+        }
+        .Switch { selector, .. } => {
+            write_indent(mut out, depth); out.push_str("switch ("); write_expr(pool, selector, mut out); out.push_str(") { ... }\n")
+        }
+        .Return { value } => {
+            write_indent(mut out, depth); out.push_str("return")
+            if value is .Some(v) { out.push_byte(' '); write_expr(pool, v, mut out) }
+            out.push_str(";\n")
+        }
+        .Yield { value } => { write_indent(mut out, depth); out.push_str("yield "); write_expr(pool, value, mut out); out.push_str(";\n") }
+        .Break { label } => {
+            write_indent(mut out, depth); out.push_str("break")
+            if label is .Some(l) { out.push_byte(' '); out.push_str(l) }
+            out.push_str(";\n")
+        }
+        .Continue { label } => {
+            write_indent(mut out, depth); out.push_str("continue")
+            if label is .Some(l) { out.push_byte(' '); out.push_str(l) }
+            out.push_str(";\n")
+        }
+        .Throw { expr } => { write_indent(mut out, depth); out.push_str("throw "); write_expr(pool, expr, mut out); out.push_str(";\n") }
+        .Try { body, catches, finally_block, .. } => {
+            write_indent(mut out, depth); out.push_str("try\n")
+            write_stmt(pool, body, depth, mut out)
+            for c in catches {
+                write_indent(mut out, depth); out.push_str("catch (")
+                if !c.types.is_empty() { out.push_str(format_type_node(pool, c.types[0])) }
+                out.push_byte(' '); out.push_str(c.name); out.push_str(")\n")
+                write_stmt(pool, c.body, depth, mut out)
+            }
+            if finally_block is .Some(fb) { write_indent(mut out, depth); out.push_str("finally\n"); write_stmt(pool, fb, depth, mut out) }
+        }
+        .Assert { cond, .. } => { write_indent(mut out, depth); out.push_str("assert "); write_expr(pool, cond, mut out); out.push_str(";\n") }
+        .Labeled { label, body } => { write_indent(mut out, depth); out.push_str(label); out.push_str(":\n"); write_stmt(pool, body, depth, mut out) }
+        .ExplicitCtorCall { is_this, args } => {
+            write_indent(mut out, depth); out.push_str(if is_this { "this(" } else { "super(" })
+            for i in 0..args.len() { if i > 0 { out.push_str(", ") }; write_expr(pool, args[i], mut out) }
+            out.push_str(");\n")
+        }
+    }
+}
+
+priv fn write_annotations(pool: AstPool, annos: Vec<Annotation>, depth: u32, mut out: std.bytes.Bytes) {
+    for a in annos {
+        write_indent(mut out, depth)
+        out.push_byte('@')
+        out.push_str(a.name)
+        if !a.args.is_empty() {
+            out.push_byte('(')
+            for i in 0..a.args.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(a.args[i].name); out.push_str(" = ")
+                if a.args[i].is_array {
+                    out.push_str("{ ")
+                    for j in 0..a.args[i].array_items.len() {
+                        if j > 0 { out.push_str(", ") }
+                        write_expr(pool, a.args[i].array_items[j], mut out)
+                    }
+                    out.push_str(" }")
+                } else if a.args[i].value is .Some(ve) {
+                    write_expr(pool, ve, mut out)
+                }
+            }
+            out.push_byte(')')
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn write_type_decl(pool: AstPool, tidx: u32, depth: u32, mut out: std.bytes.Bytes) {
+    let td = pool.type_decls[tidx.to_u64()]
+    write_annotations(pool, td.annotations, depth, mut out)
+    write_indent(mut out, depth)
+    write_flags(mut out, td.flags)
+    let kw = match td.kind {
+        .Class => "class"
+        .Interface => "interface"
+        .Record => "record"
+        .Enum => "enum"
+        .Annotation => "@interface"
+        .Module => "module"
+    }
+    out.push_str(kw); out.push_byte(' '); out.push_str(td.name)
+    if !td.type_params.is_empty() {
+        out.push_byte('<')
+        for i in 0..td.type_params.len() { if i > 0 { out.push_str(", ") }; out.push_str(td.type_params[i]) }
+        out.push_byte('>')
+    }
+    if td.kind is .Record {
+        out.push_byte('(')
+        for i in 0..td.record_components.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(format_type_node(pool, td.record_components[i].ty))
+            out.push_byte(' '); out.push_str(td.record_components[i].name)
+        }
+        out.push_byte(')')
+    }
+    if !td.extends_types.is_empty() {
+        out.push_str(" extends ")
+        for i in 0..td.extends_types.len() { if i > 0 { out.push_str(", ") }; out.push_str(format_type_node(pool, td.extends_types[i])) }
+    }
+    if !td.implements_types.is_empty() {
+        out.push_str(" implements ")
+        for i in 0..td.implements_types.len() { if i > 0 { out.push_str(", ") }; out.push_str(format_type_node(pool, td.implements_types[i])) }
+    }
+    if !td.permits_types.is_empty() {
+        out.push_str(" permits ")
+        for i in 0..td.permits_types.len() { if i > 0 { out.push_str(", ") }; out.push_str(format_type_node(pool, td.permits_types[i])) }
+    }
+    out.push_str(" {\n")
+    if !td.enum_constants.is_empty() {
+        write_indent(mut out, depth + 1)
+        for i in 0..td.enum_constants.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(td.enum_constants[i].name)
+        }
+        out.push_str(";\n")
+    }
+    for m in td.members {
+        match m {
+            .Field { decl } => {
+                write_annotations(pool, decl.annotations, depth + 1, mut out)
+                write_indent(mut out, depth + 1); write_flags(mut out, decl.flags)
+                out.push_str(format_type_node(pool, decl.ty)); out.push_byte(' ')
+                for i in 0..decl.decls.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_str(decl.decls[i].name)
+                    if decl.decls[i].init is .Some(ie) { out.push_str(" = "); write_expr(pool, ie, mut out) }
+                }
+                out.push_str(";\n")
+            }
+            .Method { decl } => {
+                write_annotations(pool, decl.annotations, depth + 1, mut out)
+                write_indent(mut out, depth + 1); write_flags(mut out, decl.flags)
+                if !decl.type_params.is_empty() {
+                    out.push_byte('<')
+                    for i in 0..decl.type_params.len() { if i > 0 { out.push_str(", ") }; out.push_str(decl.type_params[i]) }
+                    out.push_str("> ")
+                }
+                out.push_str(format_type_node(pool, decl.return_ty)); out.push_byte(' ')
+                out.push_str(decl.name); out.push_byte('(')
+                for i in 0..decl.params.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_str(format_type_node(pool, decl.params[i].ty))
+                    if decl.params[i].is_varargs { out.push_str("...") }
+                    out.push_byte(' '); out.push_str(decl.params[i].name)
+                }
+                out.push_byte(')')
+                if decl.default_expr is .Some(de) { out.push_str(" default "); write_expr(pool, de, mut out) }
+                if decl.body is .Some(b) { out.push_byte('\n'); write_stmt(pool, b, depth + 1, mut out) }
+                else { out.push_str(";\n") }
+            }
+            .Constructor { decl } => {
+                write_indent(mut out, depth + 1); write_flags(mut out, decl.flags)
+                out.push_str(decl.name); out.push_byte('(')
+                for i in 0..decl.params.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_str(format_type_node(pool, decl.params[i].ty))
+                    out.push_byte(' '); out.push_str(decl.params[i].name)
+                }
+                out.push_str(")\n")
+                write_stmt(pool, decl.body, depth + 1, mut out)
+            }
+            .InitBlock { decl } => {
+                if decl.is_static { write_indent(mut out, depth + 1); out.push_str("static\n") }
+                write_stmt(pool, decl.body, depth + 1, mut out)
+            }
+        }
+    }
+    for nidx in td.nested_types { write_type_decl(pool, nidx, depth + 1, mut out) }
+    write_indent(mut out, depth); out.push_str("}\n")
+}
+
+/// Port of `com.sun.tools.javac.tree.Pretty`: reconstruct formatted Java 26 source from `AstPool`.
+pub fn pretty_print_unit(pool: AstPool, unit: CompilationUnit) -> str {
+    let out = std.bytes.Bytes.new()
+    if unit.package_name is .Some(pkg) {
+        out.push_str("package "); out.push_str(pkg); out.push_str(";\n\n")
+    }
+    for imp in unit.imports {
+        out.push_str("import ")
+        if imp.is_module { out.push_str("module ") }
+        if imp.is_static { out.push_str("static ") }
+        out.push_str(imp.path)
+        if imp.is_wildcard { out.push_str(".*") }
+        out.push_str(";\n")
+    }
+    if !unit.imports.is_empty() { out.push_byte('\n') }
+    if unit.module_decl is .Some(md) {
+        if md.is_open { out.push_str("open ") }
+        out.push_str("module "); out.push_str(md.name); out.push_str(" {\n")
+        for dir in md.directives {
+            write_indent(mut out, 1)
+            match dir {
+                .Req { is_transitive, is_static, module_name, .. } => {
+                    out.push_str("requires ")
+                    if is_transitive { out.push_str("transitive ") }
+                    if is_static { out.push_str("static ") }
+                    out.push_str(module_name); out.push_str(";\n")
+                }
+                .Exports { pkg, to_modules, .. } => {
+                    out.push_str("exports "); out.push_str(pkg)
+                    if !to_modules.is_empty() {
+                        out.push_str(" to ")
+                        for i in 0..to_modules.len() { if i > 0 { out.push_str(", ") }; out.push_str(to_modules[i]) }
+                    }
+                    out.push_str(";\n")
+                }
+                .Opens { pkg, to_modules, .. } => {
+                    out.push_str("opens "); out.push_str(pkg)
+                    if !to_modules.is_empty() {
+                        out.push_str(" to ")
+                        for i in 0..to_modules.len() { if i > 0 { out.push_str(", ") }; out.push_str(to_modules[i]) }
+                    }
+                    out.push_str(";\n")
+                }
+                .Uses { service, .. } => { out.push_str("uses "); out.push_str(service); out.push_str(";\n") }
+                .Provides { service, with_impls, .. } => {
+                    out.push_str("provides "); out.push_str(service); out.push_str(" with ")
+                    for i in 0..with_impls.len() { if i > 0 { out.push_str(", ") }; out.push_str(with_impls[i]) }
+                    out.push_str(";\n")
+                }
+            }
+        }
+        out.push_str("}\n")
+    }
+    for tidx in unit.type_indices {
+        write_type_decl(pool, tidx, 0, mut out)
+    }
+    out.to_str() ?? ""
+}

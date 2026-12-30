@@ -1,0 +1,233 @@
+namespace javac.api
+
+/// In-memory Java compilation unit input (`javax.tools.JavaFileObject`).
+pub struct SourceInput {
+    pub file_name: str
+    pub source: str
+}
+
+/// Output of a `CompilationTask` execution (`JavacTask` / `JavaCompiler.java`).
+pub struct TaskResult {
+    pub log: javac.util.Log
+    pub line_maps: Vec<javac.util.LineMap>
+    pub classes: Vec<javac.jvm.EmittedClass>
+    pub ast_dump: str
+    pub pretty_source: str
+    pub bytecode_dump: str
+    pub processing_rounds: u32
+    pub generated_files: Vec<javac.processing.GeneratedSource>
+}
+
+pub fn TaskResult.ok(res: TaskResult) -> bool {
+    !res.log.has_errors()
+}
+
+pub fn TaskResult.diagnostics_text(res: TaskResult) -> str {
+    res.log.format_all(res.line_maps)
+}
+
+/// Port of `com.sun.tools.javac.api.JavacTaskImpl` (`javax.tools.JavaCompiler.CompilationTask`):
+/// supports programmatic `parse -> analyze -> multi-round annotation processing -> generate -> pretty_print`.
+pub struct CompilationTask {
+    pub inputs: Vec<SourceInput>
+    pub options: javac.util.Options
+    pub processors: Vec<javac.processing.AnnotationProcessor>
+}
+
+pub fn CompilationTask.new(inputs: Vec<SourceInput>, options: javac.util.Options) -> CompilationTask {
+    CompilationTask {
+        inputs: inputs.clone(),
+        options: options.clone(),
+        processors: [],
+    }
+}
+
+pub fn CompilationTask.add_processor(mut task: CompilationTask, move proc: javac.processing.AnnotationProcessor) {
+    task.processors.push(move proc)
+}
+
+priv fn parse_all_inputs(
+    inputs: Vec<SourceInput>,
+    mut pool: javac.tree.AstPool,
+    mut units: Vec<javac.tree.CompilationUnit>,
+    mut maps: Vec<javac.util.LineMap>,
+    mut log: javac.util.Log,
+) {
+    for i in 0..inputs.len() {
+        let inp = inputs[i]
+        let fid = maps.len().to_u32()
+        maps.push(javac.util.LineMap.new(inp.file_name, inp.source))
+        let toks = javac.parser.tokenize(fid, inp.source, mut log)
+        let unit = javac.parser.parse_unit(fid, inp.file_name, move toks, mut pool, mut log)
+        units.push(move unit)
+    }
+}
+
+/// Execute the full `CompilationTask` pipeline including multi-round annotation processing
+/// (`JavacProcessingEnvironment.doProcessing`), generic inference, Flow, LambdaToMethod,
+/// Lower, and JVM SE 26 bytecode emission.
+pub fn CompilationTask.call_with_fm(
+    task: CompilationTask,
+    fm: javac.file.JavacFileManager,
+) -> TaskResult needs { std.sys.Fs } {
+    let log = javac.util.Log.new()
+    let maps: Vec<javac.util.LineMap> = []
+    if !javac.util.Options.is_supported_release(task.options.release) {
+        log.error(
+            javac.util.Span.empty(),
+            "unsupported release version ${task.options.release} (supported: 8..26)",
+        )
+        return TaskResult {
+            log: move log,
+            line_maps: move maps,
+            classes: [],
+            ast_dump: "",
+            pretty_source: "",
+            bytecode_dump: "",
+            processing_rounds: 0,
+            generated_files: [],
+        }
+    }
+
+    let cur_inputs: Vec<SourceInput> = task.inputs.clone()
+    let all_generated: Vec<javac.processing.GeneratedSource> = []
+    let rounds: u32 = 0
+
+    // Multi-round annotation processing loop (JSR 269: each round processes only newly added units).
+    if !task.processors.is_empty() {
+        let round_unit_start: u32 = 0
+        while rounds < 16 {
+            rounds += 1
+            let r_pool = javac.tree.AstPool.new()
+            let r_units: Vec<javac.tree.CompilationUnit> = []
+            let r_maps: Vec<javac.util.LineMap> = []
+            let r_log = javac.util.Log.new()
+            parse_all_inputs(cur_inputs, mut r_pool, mut r_units, mut r_maps, mut r_log)
+            if r_log.has_errors() {
+                return TaskResult {
+                    log: move r_log,
+                    line_maps: move r_maps,
+                    classes: [],
+                    ast_dump: "",
+                    pretty_source: "",
+                    bytecode_dump: "",
+                    processing_rounds: rounds,
+                    generated_files: move all_generated,
+                }
+            }
+            let r_prog = javac.comp.analyze(r_pool, r_units, fm, task.options, mut r_log)
+            let elems = javac.model.Elements.from_program(r_prog)
+            let env = javac.processing.RoundEnvironment.from_program(rounds, false, r_prog, r_pool, round_unit_start)
+            let filer = javac.processing.Filer.new()
+            for proc in task.processors {
+                let pfn = proc.process_fn
+                let _ = pfn(env, elems, mut filer, mut log)
+            }
+            if log.has_errors() {
+                return TaskResult {
+                    log: move log,
+                    line_maps: move r_maps,
+                    classes: [],
+                    ast_dump: "",
+                    pretty_source: "",
+                    bytecode_dump: "",
+                    processing_rounds: rounds,
+                    generated_files: move all_generated,
+                }
+            }
+            if filer.generated_sources.is_empty() {
+                // Final processingOver=true notification round (JSR 269 §6).
+                let final_env = javac.processing.RoundEnvironment.from_program(rounds + 1, true, r_prog, r_pool, cur_inputs.len().to_u32())
+                let final_filer = javac.processing.Filer.new()
+                for proc in task.processors {
+                    let pfn = proc.process_fn
+                    let _ = pfn(final_env, elems, mut final_filer, mut log)
+                }
+                break
+            }
+            round_unit_start = cur_inputs.len().to_u32()
+            for gen in filer.generated_sources {
+                cur_inputs.push(SourceInput { file_name: gen.file_name.clone(), source: gen.source.clone() })
+                all_generated.push(gen.clone())
+            }
+        }
+    }
+
+    // Final compilation pass over original + processor-generated sources.
+    let pool = javac.tree.AstPool.new()
+    let units: Vec<javac.tree.CompilationUnit> = []
+    parse_all_inputs(cur_inputs, mut pool, mut units, mut maps, mut log)
+
+    let ast_dump = ""
+    if task.options.emit_ast {
+        let out = std.bytes.Bytes.new()
+        for unit in units { out.push_str(javac.tree.dump_unit(pool, unit)) }
+        ast_dump = out.to_str() ?? ""
+    }
+
+    let pretty_source = ""
+    if task.options.pretty_print {
+        let out = std.bytes.Bytes.new()
+        for unit in units { out.push_str(javac.tree.pretty_print_unit(pool, unit)) }
+        pretty_source = out.to_str() ?? ""
+    }
+
+    if log.has_errors() {
+        return TaskResult {
+            log: move log,
+            line_maps: move maps,
+            classes: [],
+            ast_dump: move ast_dump,
+            pretty_source: move pretty_source,
+            bytecode_dump: "",
+            processing_rounds: rounds,
+            generated_files: move all_generated,
+        }
+    }
+
+    let prog = javac.comp.analyze(pool, units, fm, task.options, mut log)
+    if log.has_errors() {
+        return TaskResult {
+            log: move log,
+            line_maps: move maps,
+            classes: [],
+            ast_dump: move ast_dump,
+            pretty_source: move pretty_source,
+            bytecode_dump: "",
+            processing_rounds: rounds,
+            generated_files: move all_generated,
+        }
+    }
+
+    let classes = javac.jvm.emit_program(pool, prog, units, maps, task.options)
+    let bytecode_dump = ""
+    if task.options.dump_bytecode {
+        let out = std.bytes.Bytes.new()
+        for c in classes {
+            let dumped = try {
+                let parsed = javac.jvm.read_binary_class(c.bytes)?
+                javac.jvm.format_classfile_dump(parsed)
+            } catch {
+                javac.jvm.ClassReadError { message } => "error decoding ${c.internal_name}: $message\n"
+            }
+            out.push_str(dumped)
+        }
+        bytecode_dump = out.to_str() ?? ""
+    }
+
+    TaskResult {
+        log: move log,
+        line_maps: move maps,
+        classes: move classes,
+        ast_dump: move ast_dump,
+        pretty_source: move pretty_source,
+        bytecode_dump: move bytecode_dump,
+        processing_rounds: rounds,
+        generated_files: move all_generated,
+    }
+}
+
+pub fn CompilationTask.call(task: CompilationTask) -> TaskResult needs { std.sys.Env, std.sys.Fs } {
+    let fm = javac.file.JavacFileManager.open(task.options)
+    task.call_with_fm(fm)
+}

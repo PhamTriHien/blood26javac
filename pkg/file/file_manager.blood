@@ -79,29 +79,26 @@ priv fn collect_jdk_homes(mut homes: Vec<str>) needs { std.sys.Env, std.sys.Fs }
     }
 }
 
-priv fn find_ct_sym_path(system_jdk: Option<str>, target_release: u16) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+/// Discover the best matching JDK home directory on the host using `--system`, `JAVA_HOME`,
+/// and standard install roots inspected via each JDK's JEP 220 `release` file (`JAVA_VERSION`).
+pub fn find_jdk_home(system_jdk: Option<str>, target_release: u16) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if system_jdk is .Some(home) {
-        let explicit = std.path.join(home, "lib/ct.sym")
-        let ok = std.sys.Fs.exists(explicit) catch { std.sys.IoError { .. } => false }
-        if ok {
-            return .Some(move explicit)
-        }
+        let ok = std.sys.Fs.exists(home) catch { std.sys.IoError { .. } => false }
+        if ok { return .Some(home.clone()) }
         return .None
     }
 
     let homes: Vec<str> = []
     collect_jdk_homes(mut homes)
 
-    let best_path: Option<str> = .None
+    let best_home: Option<str> = .None
     let best_major: u16 = 0
     for home in homes {
         let ct = std.path.join(home, "lib/ct.sym")
         let exists = std.sys.Fs.exists(ct) catch { std.sys.IoError { .. } => false }
-        if !exists {
-            continue
-        }
+        if !exists { continue }
         let major = parse_jdk_major_from_release(home)
-        let better = if best_path is .None {
+        let better = if best_home is .None {
             true
         } else if best_major < target_release {
             major > best_major
@@ -110,10 +107,17 @@ priv fn find_ct_sym_path(system_jdk: Option<str>, target_release: u16) -> Option
         }
         if better {
             best_major = major
-            best_path = .Some(move ct)
+            best_home = .Some(home.clone())
         }
     }
-    best_path
+    best_home
+}
+
+priv fn find_ct_sym_path(system_jdk: Option<str>, target_release: u16) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let Some(home) = find_jdk_home(system_jdk, target_release) else { return .None }
+    let ct = std.path.join(home, "lib/ct.sym")
+    let ok = std.sys.Fs.exists(ct) catch { std.sys.IoError { .. } => false }
+    if ok { .Some(move ct) } else { .None }
 }
 
 /// Initialize a `JavacFileManager` from `Options`, automatically indexing JDK `lib/ct.sym`

@@ -1,0 +1,109 @@
+namespace javac.api
+
+priv fn demo_builder_processor(
+    env: javac.processing.RoundEnvironment,
+    _elems: javac.model.Elements,
+    mut filer: javac.processing.Filer,
+    mut _log: javac.util.Log,
+) -> bool {
+    if env.processing_over { return false }
+    let targets = env.get_elements_annotated_with("GenerateGreeter")
+    for te in targets {
+        let gen_name = "${te.simple_name}Greeter"
+        let full_qname = if te.package_name.is_empty() { gen_name.clone() } else { "${te.package_name}.$gen_name" }
+        let pkg_line = if te.package_name.is_empty() { "" } else { "package ${te.package_name};\n" }
+        let src = "${pkg_line}public class $gen_name { public static String greet() { return \"Hello from ${te.simple_name}\"; } }\n"
+        filer.create_source_file(full_qname, src)
+    }
+    true
+}
+
+test "javac.model inspects TypeElement, ExecutableElement, VariableElement, and Types.is_subtype" {
+    provide { std.sys.MemFs } {
+        let src = """
+            package demo;
+            public class Animal { public int legs; }
+            public class Dog extends Animal { public String bark() { return "woof"; } }
+            """
+        let log = javac.util.Log.new()
+        let pool = javac.tree.AstPool.new()
+        let toks = javac.parser.tokenize(0, src, mut log)
+        let unit = javac.parser.parse_unit(0, "Animal.java", move toks, mut pool, mut log)
+        let prog = javac.comp.analyze(pool, [move unit], javac.file.JavacFileManager.empty(), javac.util.Options.default(), mut log)
+        assert !log.has_errors()
+
+        let elems = javac.model.Elements.from_program(prog)
+        let Some(dog) = elems.get_type_element("demo.Dog") else { assert false; return }
+        let Some(animal) = elems.get_type_element("demo.Animal") else { assert false; return }
+        assert dog.kind is .Class
+        assert dog.superclass_internal == "demo/Animal"
+        assert dog.methods.len() == 1 && dog.methods[0].name == "bark"
+        assert animal.fields.len() == 1 && animal.fields[0].name == "legs"
+
+        let types = javac.model.Types.from_program(prog)
+        let dog_tm = javac.model.TypeMirror.from_sem(.Class { internal_name: "demo/Dog" })
+        let animal_tm = javac.model.TypeMirror.from_sem(.Class { internal_name: "demo/Animal" })
+        assert types.is_subtype(dog_tm, animal_tm)
+        assert !types.is_subtype(animal_tm, dog_tm)
+    }
+}
+
+test "TreePretty prints formatted Java 26 source that re-parses cleanly" {
+    provide { std.sys.MemFs } {
+        let src = """
+            package demo;
+            public record Pair<A, B>(A first, B second) {}
+            """
+        let opts = javac.util.Options { pretty_print: true }
+        let task = CompilationTask.new([SourceInput { file_name: "Pair.java", source: src }], opts)
+        let res = task.call_with_fm(javac.file.JavacFileManager.empty())
+        assert res.ok()
+        assert res.pretty_source.contains("package demo;")
+        assert res.pretty_source.contains("public record Pair<A, B>(A first, B second)")
+
+        // Re-compile the pretty-printed output to confirm valid round-trip syntax!
+        let task2 = CompilationTask.new([SourceInput { file_name: "Pair.java", source: res.pretty_source }], javac.util.Options.default())
+        let res2 = task2.call_with_fm(javac.file.JavacFileManager.empty())
+        assert res2.ok()
+        assert res2.classes.len() == 1
+    }
+}
+
+test "multi-round AnnotationProcessor generates real Java source compiled in Round 2" {
+    provide { std.sys.MemFs } {
+        let src = """
+            package app;
+            @interface GenerateGreeter {}
+            @GenerateGreeter
+            public class User {
+                public static String msg() {
+                    return UserGreeter.greet();
+                }
+            }
+            """
+        let task = CompilationTask.new([SourceInput { file_name: "User.java", source: src }], javac.util.Options.default())
+        task.add_processor(javac.processing.AnnotationProcessor {
+            name: "GreeterProcessor",
+            supported_annotations: ["GenerateGreeter"],
+            process_fn: demo_builder_processor,
+        })
+        let res = task.call_with_fm(javac.file.JavacFileManager.empty())
+        assert res.ok()
+        assert res.processing_rounds == 2
+        assert res.generated_files.len() == 1
+        assert res.generated_files[0].qualified_name == "app.UserGreeter"
+        // Emits GenerateGreeter, User, AND processor-generated UserGreeter!
+        assert res.classes.len() == 3
+
+        let found_gen = false
+        for c in res.classes {
+            if c.internal_name == "app/UserGreeter" {
+                let parsed = javac.jvm.read_binary_class(c.bytes)?
+                assert parsed.this_class == "app/UserGreeter"
+                assert parsed.major_version == 70
+                found_gen = true
+            }
+        }
+        assert found_gen
+    }
+}
