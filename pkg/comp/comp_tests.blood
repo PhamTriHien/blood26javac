@@ -1,0 +1,110 @@
+namespace javac.comp
+
+priv fn mk_cls(name: str, super_name: str, methods: Vec<javac.code.MethodSymbol>) -> javac.code.ClassSymbol {
+    javac.code.ClassSymbol {
+        internal_name: name.clone(),
+        simple_name: name.clone(),
+        package_name: "",
+        kind: .Class,
+        flags: javac.code.FLAG_PUBLIC,
+        is_compact: false,
+        from_binary: false,
+        super_name: super_name.clone(),
+        interfaces: [],
+        permitted_subclasses: [],
+        record_components: [],
+        enum_constants: [],
+        fields: [],
+        methods: methods.clone(),
+        ctors: [],
+        type_decl_idx: 0,
+        unit_idx: 0,
+    }
+}
+
+test "compute_bridge_methods skips normal overloads and emits covariant override bridges" {
+    let st = javac.code.SymbolTable.new()
+    let base_m = javac.code.MethodSymbol {
+        name: "work",
+        param_types: [javac.code.SemType.object()],
+        return_type: javac.code.SemType.object(),
+        flags: javac.code.FLAG_PUBLIC,
+        is_varargs: false,
+    }
+    let overload_m = javac.code.MethodSymbol {
+        name: "work",
+        param_types: [javac.code.SemType.int()],
+        return_type: javac.code.SemType.void(),
+        flags: javac.code.FLAG_PUBLIC,
+        is_varargs: false,
+    }
+    let covar_m = javac.code.MethodSymbol {
+        name: "work",
+        param_types: [javac.code.SemType.object()],
+        return_type: javac.code.SemType.string(),
+        flags: javac.code.FLAG_PUBLIC,
+        is_varargs: false,
+    }
+    st.by_internal.insert("Base", 0)
+    st.classes.push(mk_cls("Base", "java/lang/Object", [base_m]))
+    let sub_overload = mk_cls("SubOverload", "Base", [overload_m])
+    let sub_covar = mk_cls("SubCovar", "Base", [covar_m])
+
+    assert compute_bridge_methods(st, sub_overload).is_empty()
+    let bridges = compute_bridge_methods(st, sub_covar)
+    assert bridges.len() == 1
+    assert bridges[0].name == "work"
+    assert bridges[0].bridge_ret == javac.code.SemType.object()
+    assert bridges[0].target_ret == javac.code.SemType.string()
+}
+
+test "check_method_flow catches uninitialized local reads and tracks branch mutations" {
+    let sp = javac.util.Span.empty()
+    let pool = javac.tree.AstPool.new()
+    let int_ty = pool.add_type(javac.tree.TypeNode { kind: .Primitive { prim: .Int }, span: sp })
+
+    // int x; return x; -> uninitialized error
+    let d1 = pool.add_stmt(javac.tree.StmtNode {
+        kind: .LocalVar {
+            flags: 0,
+            ty: int_ty,
+            decls: [javac.tree.VarDeclarator { name: "x", is_unnamed: false, extra_dims: 0, init: .None, span: sp }],
+        },
+        span: sp,
+    })
+    let rx = pool.add_expr(javac.tree.ExprNode { kind: .Ident { name: "x" }, span: sp })
+    let r1 = pool.add_stmt(javac.tree.StmtNode { kind: .Return { value: .Some(rx) }, span: sp })
+    let b1 = pool.add_stmt(javac.tree.StmtNode { kind: .Block { stmts: [d1, r1] }, span: sp })
+    let log1 = javac.util.Log.new()
+    let _ = check_method_flow(b1, [], javac.code.SemType.int(), pool, sp, mut log1)
+    assert log1.has_errors()
+
+    // int y; if (cond) { y = 1; } else { y = 2; } y = 3; return y;
+    // Assigned once on both branches, then reassigned -> mutated_locals contains "y" and no uninit error.
+    let d2 = pool.add_stmt(javac.tree.StmtNode {
+        kind: .LocalVar {
+            flags: 0,
+            ty: int_ty,
+            decls: [javac.tree.VarDeclarator { name: "y", is_unnamed: false, extra_dims: 0, init: .None, span: sp }],
+        },
+        span: sp,
+    })
+    let cond = pool.add_expr(javac.tree.ExprNode { kind: .BoolLit { value: true }, span: sp })
+    let y1 = pool.add_expr(javac.tree.ExprNode { kind: .Ident { name: "y" }, span: sp })
+    let one = pool.add_expr(javac.tree.ExprNode { kind: .IntLit { value: 1 }, span: sp })
+    let a1 = pool.add_stmt(javac.tree.StmtNode { kind: .Expr { expr: pool.add_expr(javac.tree.ExprNode { kind: .Assign { op: .Assign, target: y1, value: one }, span: sp }) }, span: sp })
+    let y2 = pool.add_expr(javac.tree.ExprNode { kind: .Ident { name: "y" }, span: sp })
+    let two = pool.add_expr(javac.tree.ExprNode { kind: .IntLit { value: 2 }, span: sp })
+    let a2 = pool.add_stmt(javac.tree.StmtNode { kind: .Expr { expr: pool.add_expr(javac.tree.ExprNode { kind: .Assign { op: .Assign, target: y2, value: two }, span: sp }) }, span: sp })
+    let if_s = pool.add_stmt(javac.tree.StmtNode { kind: .If { cond, then_branch: a1, else_branch: .Some(a2) }, span: sp })
+    let y3 = pool.add_expr(javac.tree.ExprNode { kind: .Ident { name: "y" }, span: sp })
+    let three = pool.add_expr(javac.tree.ExprNode { kind: .IntLit { value: 3 }, span: sp })
+    let a3 = pool.add_stmt(javac.tree.StmtNode { kind: .Expr { expr: pool.add_expr(javac.tree.ExprNode { kind: .Assign { op: .Assign, target: y3, value: three }, span: sp }) }, span: sp })
+    let yr = pool.add_expr(javac.tree.ExprNode { kind: .Ident { name: "y" }, span: sp })
+    let r2 = pool.add_stmt(javac.tree.StmtNode { kind: .Return { value: .Some(yr) }, span: sp })
+    let b2 = pool.add_stmt(javac.tree.StmtNode { kind: .Block { stmts: [d2, if_s, a3, r2] }, span: sp })
+    let log2 = javac.util.Log.new()
+    let fres = check_method_flow(b2, [], javac.code.SemType.int(), pool, sp, mut log2)
+    assert !log2.has_errors()
+    assert fres.mutated_locals.contains("y")
+}

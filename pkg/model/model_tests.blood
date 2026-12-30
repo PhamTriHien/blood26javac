@@ -1,0 +1,62 @@
+namespace javac.model
+
+priv fn make_sym(name: str, super_name: str, interfaces: Vec<str>, kind: javac.code.TypeDeclKind) -> javac.code.ClassSymbol {
+    javac.code.ClassSymbol {
+        internal_name: name.clone(),
+        simple_name: name.clone(),
+        package_name: "",
+        kind,
+        flags: javac.code.FLAG_PUBLIC,
+        is_compact: false,
+        from_binary: false,
+        super_name: super_name.clone(),
+        interfaces: interfaces.clone(),
+        permitted_subclasses: [],
+        record_components: [],
+        enum_constants: [],
+        fields: [],
+        methods: [],
+        ctors: [],
+        type_decl_idx: 0,
+        unit_idx: 0,
+    }
+}
+
+test "Types.is_subtype handles transitive interfaces, array covariance, null, and widening" {
+    let st = javac.code.SymbolTable.new()
+    st.by_internal.insert("A", 0)
+    st.classes.push(make_sym("A", "java/lang/Object", [], .Interface))
+    st.by_internal.insert("B", 1)
+    st.classes.push(make_sym("B", "java/lang/Object", ["A"], .Interface))
+    st.by_internal.insert("C", 2)
+    st.classes.push(make_sym("C", "java/lang/Object", ["B"], .Class))
+    st.by_internal.insert("D", 3)
+    st.classes.push(make_sym("D", "C", [], .Class))
+
+    let types = Types { symbols: st }
+    let t_a = TypeMirror.from_sem(.Class { internal_name: "A" })
+    let t_c = TypeMirror.from_sem(.Class { internal_name: "C" })
+    let t_d = TypeMirror.from_sem(.Class { internal_name: "D" })
+    let t_obj = TypeMirror.from_sem(javac.code.SemType.object())
+    let t_clone = TypeMirror.from_sem(.Class { internal_name: "java/lang/Cloneable" })
+    let t_ser = TypeMirror.from_sem(.Class { internal_name: "java/io/Serializable" })
+    let t_str_arr = TypeMirror.from_sem(.ClassArray { internal_name: "java/lang/String", dims: 1 })
+    let t_obj_arr = TypeMirror.from_sem(.ClassArray { internal_name: "java/lang/Object", dims: 1 })
+    let t_int_2d = TypeMirror.from_sem(.PrimArray { prim: .Int, dims: 2 })
+    let t_null = TypeMirror.from_sem(.Null)
+    let t_int = TypeMirror.from_sem(javac.code.SemType.int())
+    let t_long = TypeMirror.from_sem(javac.code.SemType.long())
+
+    assert types.is_subtype(t_c, t_a)
+    assert types.is_subtype(t_d, t_a)
+    assert !types.is_subtype(t_a, t_c)
+    assert types.is_subtype(t_str_arr, t_obj_arr)
+    assert types.is_subtype(t_str_arr, t_clone)
+    assert types.is_subtype(t_str_arr, t_ser)
+    assert types.is_subtype(t_str_arr, t_obj)
+    assert types.is_subtype(t_int_2d, t_obj_arr)
+    assert types.is_subtype(t_null, t_d)
+    assert types.is_subtype(t_null, t_str_arr)
+    assert types.is_subtype(t_int, t_long)
+    assert !types.is_subtype(t_long, t_int)
+}

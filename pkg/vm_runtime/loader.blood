@@ -1,0 +1,404 @@
+namespace vm.runtime
+
+pub struct LoadedField {
+    pub name: str
+    pub descriptor: str
+    pub access_flags: u16
+    pub is_static: bool
+    pub slot_idx: u64
+    pub constant_value: Option<javac.code.AnnoElementVal>
+}
+
+pub struct LoadedMethod {
+    pub name: str
+    pub descriptor: str
+    pub access_flags: u16
+    pub max_stack: u16
+    pub max_locals: u16
+    pub code: Vec<u8>
+    pub handlers: Vec<javac.code.BinaryExceptionHandler>
+    pub line_numbers: Vec<javac.code.BinaryLineNumber>
+    pub is_native: bool
+}
+
+pub struct LoadedClass {
+    pub name: str
+    pub super_name: str
+    pub interfaces: Vec<str>
+    pub access_flags: u16
+    pub source_file: Option<str>
+    pub is_builtin: bool
+    pub clinit_done: bool
+    pub cp: Vec<javac.code.CpConst>
+    pub bootstrap_methods: Vec<javac.code.BinaryBootstrapMethod>
+    pub instance_fields: Vec<LoadedField>
+    pub static_fields: Vec<LoadedField>
+    pub static_vals: Vec<JvmVal>
+    pub methods: Vec<LoadedMethod>
+    pub runtime_annotations: Vec<javac.code.CompiledAnnotation>
+}
+
+pub struct VmClassLoader {
+    pub classpath: Vec<javac.file.ClasspathEntry>
+    pub classes: Vec<LoadedClass>
+    pub by_name: Map<str, u32>
+    pub release: u16
+}
+
+priv fn make_builtin_class_fields(name: str, super_name: str, interfaces: Vec<str>, access_flags: u16, move instance_fields: Vec<LoadedField>) -> LoadedClass {
+    LoadedClass {
+        name: name.clone(),
+        super_name: super_name.clone(),
+        interfaces: interfaces.clone(),
+        access_flags,
+        source_file: .None,
+        is_builtin: true,
+        clinit_done: true,
+        cp: [],
+        bootstrap_methods: [],
+        instance_fields: move instance_fields,
+        static_fields: [],
+        static_vals: [],
+        methods: [],
+        runtime_annotations: [],
+    }
+}
+
+priv fn make_builtin_class(name: str, super_name: str, interfaces: Vec<str>, access_flags: u16) -> LoadedClass {
+    make_builtin_class_fields(name, super_name, interfaces, access_flags, [])
+}
+
+priv fn register_builtin(mut loader: VmClassLoader, move cls: LoadedClass) {
+    let c = move cls
+    if c.instance_fields.is_empty() && !c.super_name.is_empty() {
+        if loader.by_name.lookup(c.super_name) is .Some(sid) {
+            c.instance_fields = loader.classes[sid.to_u64()].instance_fields.clone()
+        }
+    }
+    let id = loader.classes.len().to_u32()
+    loader.by_name.insert(c.name.clone(), id)
+    loader.classes.push(move c)
+}
+
+pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release: u16) -> VmClassLoader {
+    let loader = VmClassLoader {
+        classpath: move classpath,
+        classes: [],
+        by_name: Map.new(),
+        release,
+    }
+    register_builtin(mut loader, make_builtin_class("java/lang/Object", "", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/String", "java/lang/Object", ["java/io/Serializable", "java/lang/Comparable", "java/lang/CharSequence"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/StringBuilder", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/System", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/io/PrintStream", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/IO", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Math", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Objects", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/Objects", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/Arrays", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/ArrayList", "java/lang/Object", ["java/util/List", "java/lang/Iterable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/List", "java/lang/Object", ["java/lang/Iterable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/lang/Iterable", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/Iterator", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/lang/AutoCloseable", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/io/Serializable", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/lang/Cloneable", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/lang/Comparable", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/lang/CharSequence", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/lang/Class", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class_fields("java/lang/Enum", "java/lang/Object", ["java/lang/Comparable", "java/io/Serializable"], 0x0421, [
+        LoadedField { name: "name", descriptor: "Ljava/lang/String;", access_flags: 0x0012, is_static: false, slot_idx: 0, constant_value: .None },
+        LoadedField { name: "ordinal", descriptor: "I", access_flags: 0x0012, is_static: false, slot_idx: 1, constant_value: .None },
+    ]))
+    register_builtin(mut loader, make_builtin_class("java/lang/Record", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/lang/Number", "java/lang/Object", ["java/io/Serializable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/lang/Integer", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Long", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Float", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Double", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Byte", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Short", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Boolean", "java/lang/Object", ["java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Character", "java/lang/Object", ["java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Void", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class_fields("java/lang/Throwable", "java/lang/Object", ["java/io/Serializable"], 0x0021, [
+        LoadedField { name: "detailMessage", descriptor: "Ljava/lang/String;", access_flags: 0x0002, is_static: false, slot_idx: 0, constant_value: .None },
+    ]))
+    register_builtin(mut loader, make_builtin_class("java/lang/Exception", "java/lang/Throwable", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/RuntimeException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/Error", "java/lang/Throwable", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/AssertionError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/NullPointerException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/ArithmeticException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/IndexOutOfBoundsException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/ArrayIndexOutOfBoundsException", "java/lang/IndexOutOfBoundsException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/ClassCastException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/IllegalArgumentException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/UnsupportedOperationException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/StringIndexOutOfBoundsException", "java/lang/IndexOutOfBoundsException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/NegativeArraySizeException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/NoClassDefFoundError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/NoSuchMethodError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/NoSuchFieldError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/MatchException", "java/lang/RuntimeException", [], 0x0031))
+    // Give Enum built-in instance fields: name (slot 0), ordinal (slot 1)
+    if loader.by_name.lookup("java/lang/Enum") is .Some(eid) {
+        let ei = eid.to_u64()
+        loader.classes[ei].instance_fields.push(LoadedField { name: "name", descriptor: "Ljava/lang/String;", access_flags: 0x0012, is_static: false, slot_idx: 0, constant_value: .None })
+        loader.classes[ei].instance_fields.push(LoadedField { name: "ordinal", descriptor: "I", access_flags: 0x0012, is_static: false, slot_idx: 1, constant_value: .None })
+    }
+    // Give Throwable built-in instance field: detailMessage (slot 0)
+    if loader.by_name.lookup("java/lang/Throwable") is .Some(tid) {
+        let ti = tid.to_u64()
+        loader.classes[ti].instance_fields.push(LoadedField { name: "detailMessage", descriptor: "Ljava/lang/String;", access_flags: 0x0002, is_static: false, slot_idx: 0, constant_value: .None })
+    }
+    // Give boxed wrapper classes a single `value` instance field at slot 0
+    let boxes: Vec<(str, str)> = [
+        ("java/lang/Integer", "I"),
+        ("java/lang/Long", "J"),
+        ("java/lang/Float", "F"),
+        ("java/lang/Double", "D"),
+        ("java/lang/Byte", "B"),
+        ("java/lang/Short", "S"),
+        ("java/lang/Boolean", "Z"),
+        ("java/lang/Character", "C"),
+    ]
+    for b in boxes {
+        if loader.by_name.lookup(b.0) is .Some(bid) {
+            loader.classes[bid.to_u64()].instance_fields.push(LoadedField { name: "value", descriptor: b.1.clone(), access_flags: 0x0012, is_static: false, slot_idx: 0, constant_value: .None })
+        }
+    }
+    loader
+}
+
+priv fn read_raw_class(loader: VmClassLoader, internal_name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let rel = "$internal_name.class"
+    for ent in loader.classpath {
+        match ent {
+            .Dir { path } => {
+                let full = std.path.join(path, rel)
+                let got: Option<Vec<u8>> = try {
+                    let b = std.sys.Fs.read(full)?
+                    .Some(move b)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if got is .Some(bytes) { return .Some(move bytes) }
+            }
+            .Jar { archive, is_multi_release } => {
+                if javac.file.read_class_from_jar(archive, is_multi_release, internal_name, loader.release) is .Some(bytes) {
+                    return .Some(move bytes)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn VmClassLoader.load_class_bytes(mut loader: VmClassLoader, bytes: [u8]) -> Option<u32> needs { std.sys.Fs } {
+    let bc_opt: Option<javac.code.BinaryClass> = try {
+        let bc = javac.jvm.read_binary_class(bytes)?
+        .Some(move bc)
+    } catch {
+        javac.jvm.ClassReadError { .. } => .None
+    }
+    let Some(bc) = bc_opt else { return .None }
+    if loader.by_name.lookup(bc.this_class) is .Some(existing) {
+        return .Some(existing)
+    }
+
+    let inst_fields: Vec<LoadedField> = []
+    if !bc.super_class.is_empty() {
+        if loader.load_class(bc.super_class) is .Some(sid) {
+            let sup_fields = loader.classes[sid.to_u64()].instance_fields.clone()
+            for sf in sup_fields {
+                inst_fields.push(sf.clone())
+            }
+        }
+    }
+
+    let stat_fields: Vec<LoadedField> = []
+    let stat_vals: Vec<JvmVal> = []
+    for bf in bc.fields {
+        let is_st = (bf.access_flags & 0x0008u16) != 0
+        if is_st {
+            let sslot = stat_fields.len()
+            let init_v: JvmVal = match bf.constant_value {
+                .Some(cv) => match cv {
+                    .IntVal { val, .. } => .Int { v: val }
+                    .LongVal { val } => .Long { v: val }
+                    .FloatVal { val } => .Float { v: val }
+                    .DoubleVal { val } => .Double { v: val }
+                    _ => default_val_for_desc(bf.descriptor)
+                }
+                .None => default_val_for_desc(bf.descriptor)
+            }
+            stat_fields.push(LoadedField {
+                name: bf.name.clone(),
+                descriptor: bf.descriptor.clone(),
+                access_flags: bf.access_flags,
+                is_static: true,
+                slot_idx: sslot,
+                constant_value: bf.constant_value.clone(),
+            })
+            stat_vals.push(init_v)
+        } else {
+            let islot = inst_fields.len()
+            inst_fields.push(LoadedField {
+                name: bf.name.clone(),
+                descriptor: bf.descriptor.clone(),
+                access_flags: bf.access_flags,
+                is_static: false,
+                slot_idx: islot,
+                constant_value: .None,
+            })
+        }
+    }
+
+    let methods: Vec<LoadedMethod> = []
+    for bm in bc.methods {
+        methods.push(LoadedMethod {
+            name: bm.name.clone(),
+            descriptor: bm.descriptor.clone(),
+            access_flags: bm.access_flags,
+            max_stack: bm.max_stack,
+            max_locals: bm.max_locals,
+            code: bm.code_bytes.clone(),
+            handlers: bm.exception_handlers.clone(),
+            line_numbers: bm.line_numbers.clone(),
+            is_native: (bm.access_flags & 0x0100u16) != 0,
+        })
+    }
+
+    let id = loader.classes.len().to_u32()
+    loader.by_name.insert(bc.this_class.clone(), id)
+    loader.classes.push(LoadedClass {
+        name: bc.this_class.clone(),
+        super_name: bc.super_class.clone(),
+        interfaces: bc.interfaces.clone(),
+        access_flags: bc.access_flags,
+        source_file: bc.source_file.clone(),
+        is_builtin: false,
+        clinit_done: false,
+        cp: bc.cp_entries.clone(),
+        bootstrap_methods: bc.bootstrap_methods.clone(),
+        instance_fields: move inst_fields,
+        static_fields: move stat_fields,
+        static_vals: move stat_vals,
+        methods: move methods,
+        runtime_annotations: bc.runtime_annotations.clone(),
+    })
+    .Some(id)
+}
+
+pub fn VmClassLoader.load_class(mut loader: VmClassLoader, internal_name: str) -> Option<u32> needs { std.sys.Fs } {
+    if loader.by_name.lookup(internal_name) is .Some(existing) {
+        return .Some(existing)
+    }
+    if read_raw_class(loader, internal_name) is .Some(bytes) {
+        return loader.load_class_bytes(bytes)
+    }
+    .None
+}
+
+pub fn VmClassLoader.find_method(loader: VmClassLoader, class_id: u32, name: str, desc: str) -> Option<(u32, u64)> {
+    let cur = class_id
+    let d: u32 = 0
+    while d < 64 {
+        let cls = loader.classes[cur.to_u64()]
+        for i in 0..cls.methods.len() {
+            if cls.methods[i].name == name && cls.methods[i].descriptor == desc {
+                return .Some((cur, i))
+            }
+        }
+        if cls.super_name.is_empty() { break }
+        let Some(next) = loader.by_name.lookup(cls.super_name) else { break }
+        if next == cur { break }
+        cur = next
+        d += 1
+    }
+    .None
+}
+
+pub fn VmClassLoader.find_instance_field_slot(loader: VmClassLoader, class_id: u32, name: str, desc: str) -> Option<u64> {
+    let cls = loader.classes[class_id.to_u64()]
+    let i = cls.instance_fields.len()
+    while i > 0 {
+        i -= 1
+        if cls.instance_fields[i].name == name && cls.instance_fields[i].descriptor == desc {
+            return .Some(cls.instance_fields[i].slot_idx)
+        }
+    }
+    .None
+}
+
+pub fn VmClassLoader.find_static_field(loader: VmClassLoader, class_id: u32, name: str, desc: str) -> Option<(u32, u64)> {
+    let cur = class_id
+    let d: u32 = 0
+    while d < 64 {
+        let cls = loader.classes[cur.to_u64()]
+        for i in 0..cls.static_fields.len() {
+            if cls.static_fields[i].name == name && cls.static_fields[i].descriptor == desc {
+                return .Some((cur, cls.static_fields[i].slot_idx))
+            }
+        }
+        if cls.super_name.is_empty() { break }
+        let Some(next) = loader.by_name.lookup(cls.super_name) else { break }
+        cur = next
+        d += 1
+    }
+    .None
+}
+
+pub fn VmClassLoader.is_assignable_to(loader: VmClassLoader, sub_name: str, target_name: str) -> bool {
+    if target_name == "java/lang/Object" || sub_name == target_name { return true }
+    if sub_name.starts_with("[") {
+        if target_name == "java/lang/Cloneable" || target_name == "java/io/Serializable" { return true }
+        return sub_name == target_name
+    }
+    let work: Vec<str> = [sub_name.clone()]
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(sub_name.clone())
+    let qi: u64 = 0
+    while qi < work.len() && qi < 256 {
+        let cur = work[qi].clone()
+        qi += 1
+        let Some(cid) = loader.by_name.lookup(cur) else { continue }
+        let cls = loader.classes[cid.to_u64()]
+        if cls.super_name == target_name { return true }
+        if !cls.super_name.is_empty() && !visited.contains(cls.super_name) {
+            let _ = visited.insert(cls.super_name.clone())
+            work.push(cls.super_name.clone())
+        }
+        for ifc in cls.interfaces {
+            if ifc == target_name { return true }
+            if !visited.contains(ifc) {
+                let _ = visited.insert(ifc.clone())
+                work.push(ifc.clone())
+            }
+        }
+    }
+    false
+}
+
+pub fn VmClassLoader.default_instance_fields(loader: VmClassLoader, class_id: u32) -> Vec<JvmVal> {
+    let cls = loader.classes[class_id.to_u64()]
+    let out: Vec<JvmVal> = Vec.with_capacity<JvmVal>(cls.instance_fields.len())
+    for f in cls.instance_fields {
+        out.push(default_val_for_desc(f.descriptor))
+    }
+    out
+}
+
+pub fn VmClassLoader.find_line_number(loader: VmClassLoader, class_id: u32, method_idx: u64, pc: u64) -> u16 {
+    let cls = loader.classes[class_id.to_u64()]
+    if method_idx >= cls.methods.len() { return 0 }
+    let best: u16 = 0
+    for ln in cls.methods[method_idx].line_numbers {
+        if ln.start_pc.to_u64() <= pc {
+            best = ln.line_number
+        }
+    }
+    best
+}

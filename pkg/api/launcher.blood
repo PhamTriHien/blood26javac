@@ -20,35 +20,30 @@ priv fn find_java_executable(system_jdk: Option<str>, target_release: u16) -> st
     "java"
 }
 
-priv fn detect_host_jdk_release(system_jdk: Option<str>, fallback: u16) -> u16 needs { std.sys.Env, std.sys.Fs } {
-    let Some(home) = javac.file.find_jdk_home(system_jdk, fallback) else { return fallback }
-    let rel_path = std.path.join(home, "release")
-    let text_opt: Option<str> = try {
-        let txt = std.sys.Fs.read_text(rel_path)?
-        .Some(move txt)
+priv fn remove_dir_recursive_quiet(path: str) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        let items = std.sys.Fs.list(path)?
+        .Some(move items)
     } catch {
         std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
     }
-    let Some(text) = text_opt else { return fallback }
-    for line in text.lines() {
-        if line.starts_with("JAVA_VERSION=\"") {
-            let start: u64 = 14
-            let end = start
-            while end < line.len() {
-                let b = line.byte(end)
-                if b >= '0' && b <= '9' { end += 1 } else { break }
-            }
-            if end > start {
-                let major: u64 = std.num.parse_u64(line[start..end]) catch {
-                    std.Malformed { .. } => 0
-                    std.Overflow { .. } => 0
-                }
-                if major >= 8 && major <= 26 { return major.to_u16() }
+    if entries_opt is .Some(entries) {
+        for ent in entries {
+            let child = std.path.join(path, ent.name)
+            if ent.kind is .Dir {
+                remove_dir_recursive_quiet(child)
+            } else {
+                let _ = try { std.sys.Fs.remove(child)?; true } catch { std.sys.IoError { .. } => false }
             }
         }
     }
-    fallback
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn detect_host_jdk_release(system_jdk: Option<str>, fallback: u16) -> u16 needs { std.sys.Env, std.sys.Fs } {
+    let Some(home) = javac.file.find_jdk_home(system_jdk, fallback) else { return fallback }
+    let parsed = javac.file.parse_jdk_major_from_release(home)
+    if parsed > 0 { parsed } else { fallback }
 }
 
 /// Port of `com.sun.tools.javac.launcher.SourceLauncher` (JEP 330 / JEP 458):
@@ -97,8 +92,9 @@ pub fn launch_source_files(
     }
 
     let pid = std.sys.Process.pid()
+    let nonce = std.perf.now_ns()
     let base_tmp = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "/tmp")
-    let out_dir = std.path.join(base_tmp, "blood26javac_run_$pid")
+    let out_dir = std.path.join(base_tmp, "blood26javac_run_${pid}_$nonce")
     let dir_ok = try {
         std.sys.Fs.make_dir_all(out_dir)?
         true
@@ -120,7 +116,11 @@ pub fn launch_source_files(
         if pdir is .Some(d) {
             let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch { std.sys.IoError { .. } => false }
         }
-        let _ = try { std.sys.Fs.write(out_path, c.bytes)?; true } catch { std.sys.IoError { .. } => false }
+        let wrote = try { std.sys.Fs.write(out_path, c.bytes)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote {
+            remove_dir_recursive_quiet(out_dir)
+            return LaunchResult { exit_code: 1, stdout: "", stderr: "cannot write temporary classfile '$out_path'", diagnostics: "" }
+        }
     }
 
     // Pick entry class: prefer the class matching the first source file's base name, else first emitted class.
@@ -171,6 +171,7 @@ pub fn launch_source_files(
     } catch {
         std.sys.IoError { .. } => .None
     }
+    remove_dir_recursive_quiet(out_dir)
     match run_out {
         .Some(o) => {
             let ec: u8 = match o.status {

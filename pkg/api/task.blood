@@ -172,6 +172,19 @@ pub fn CompilationTask.call_with_fm(
         pretty_source = out.to_str() ?? ""
     }
 
+    if (task.options.pretty_print || task.options.emit_ast) && !task.options.dump_bytecode {
+        return TaskResult {
+            log: move log,
+            line_maps: move maps,
+            classes: [],
+            ast_dump: move ast_dump,
+            pretty_source: move pretty_source,
+            bytecode_dump: "",
+            processing_rounds: rounds,
+            generated_files: move all_generated,
+        }
+    }
+
     if log.has_errors() {
         return TaskResult {
             log: move log,

@@ -1,0 +1,92 @@
+namespace javac.jvm
+
+test "f32_from_bits and f64_from_bits decode IEEE-754 special values accurately" {
+    assert f32_from_bits(0x0000_0000u32) == 0.0f32
+    let nz_f = f32_from_bits(0x8000_0000u32)
+    assert nz_f == 0.0f32 && (1.0f32 / nz_f) < 0.0f32
+    assert f32_from_bits(0x3F80_0000u32) == 1.0f32
+    assert f32_from_bits(0xC060_0000u32) == -3.5f32
+    let sub_f = f32_from_bits(0x0000_0001u32)
+    assert sub_f > 0.0f32 && sub_f < 1.0e-38f32
+    assert f32_from_bits(0x7F80_0000u32) == (1.0f32 / 0.0f32)
+    let nan_f = f32_from_bits(0x7FC0_0000u32)
+    assert nan_f != nan_f
+
+    assert f64_from_bits(0x0000_0000_0000_0000u64) == 0.0
+    let nz_d = f64_from_bits(0x8000_0000_0000_0000u64)
+    assert nz_d == 0.0 && (1.0 / nz_d) < 0.0
+    assert f64_from_bits(0x3FF0_0000_0000_0000u64) == 1.0
+    assert f64_from_bits(0xC00C_0000_0000_0000u64) == -3.5
+    let sub_d = f64_from_bits(0x0000_0000_0000_0001u64)
+    assert sub_d > 0.0 && sub_d < 1.0e-308
+    assert f64_from_bits(0x7FF0_0000_0000_0000u64) == (1.0 / 0.0)
+    let nan_d = f64_from_bits(0x7FF8_0000_0000_0000u64)
+    assert nan_d != nan_d
+}
+
+test "opcode_name covers dup2_x1, switch, monitor, wide, and multianewarray" {
+    assert opcode_name(OP_DUP2_X1) == "dup2_x1"
+    assert opcode_name(OP_TABLESWITCH) == "tableswitch"
+    assert opcode_name(OP_LOOKUPSWITCH) == "lookupswitch"
+    assert opcode_name(OP_MONITORENTER) == "monitorenter"
+    assert opcode_name(OP_MONITOREXIT) == "monitorexit"
+    assert opcode_name(OP_WIDE) == "wide"
+    assert opcode_name(OP_MULTIANEWARRAY) == "multianewarray"
+}
+
+test "Code emits OP_WIDE for slots >= 256 and merges StackMapTable frame via hierarchy LUB" {
+    let cp = PoolWriter.new()
+    let obj_cp = cp.add_class("java/lang/Object")
+    let base_cp = cp.add_class("demo/Base")
+    let a_cp = cp.add_class("demo/SubA")
+    let b_cp = cp.add_class("demo/SubB")
+    let sup: Map<str, str> = Map.new()
+    sup.insert("demo/SubA", "demo/Base")
+    sup.insert("demo/SubB", "demo/Base")
+    sup.insert("demo/Base", "java/lang/Object")
+
+    let cb = Code.new([.Integer, .Object { class_cp_idx: a_cp }])
+    cb.set_object_cp(obj_cp)
+    cb.set_hierarchy(cp, sup)
+
+    let join = cb.new_label()
+    let alt = cb.new_label()
+    cb.emit_load(0, javac.code.SemType.int(), mut cp)
+    cb.emit_jump(OP_IFEQ, alt)
+    cb.emit_iconst(1, mut cp)
+    cb.emit_store(300, javac.code.SemType.int(), mut cp)
+    cb.emit_load(300, javac.code.SemType.int(), mut cp)
+    cb.emit_iinc(300, 1)
+    let _ = cb.pop_vtype()
+    cb.emit_jump(OP_GOTO, join)
+
+    cb.mark_label(alt)
+    cb.set_local(1, .Object { class_cp_idx: b_cp })
+    cb.mark_label(join)
+    cb.emit_return(javac.code.SemType.void())
+
+    let info = cb.finish()
+    let saw_wide_store = false
+    let saw_wide_load = false
+    let saw_wide_iinc = false
+    for i in 0..info.code.len() {
+        if info.code[i] == OP_WIDE && i + 1 < info.code.len() {
+            if info.code[i + 1] == OP_ISTORE { saw_wide_store = true }
+            if info.code[i + 1] == OP_ILOAD { saw_wide_load = true }
+            if info.code[i + 1] == OP_IINC { saw_wide_iinc = true }
+        }
+    }
+    assert saw_wide_store
+    assert saw_wide_load
+    assert saw_wide_iinc
+
+    let saw_base_lub = false
+    for fr in info.frames {
+        if fr.locals.len() >= 2 {
+            if fr.locals[1] is .Object { class_cp_idx } {
+                if class_cp_idx == base_cp { saw_base_lub = true }
+            }
+        }
+    }
+    assert saw_base_lub
+}

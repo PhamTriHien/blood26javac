@@ -16,17 +16,280 @@ priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { ClassReadError } {
     r.u32_be() ?? { fail ClassReadError { message: "unexpected EOF reading u32" } }
 }
 
-priv fn cp_utf8_at(utf8s: Map<u16, str>, idx: u16) -> str {
-    utf8s.lookup(idx) ?? "#$idx"
+/// Exact IEEE-754 binary32 decoder from raw bits (zero FFI/externs).
+pub fn f32_from_bits(bits: u32) -> f32 {
+    let neg = (bits & 0x8000_0000u32) != 0
+    let exp_bits = ((bits >> 23) & 0xFFu32).to_i32()
+    let mant_bits = bits & 0x007F_FFFFu32
+    let mag: f64 = if exp_bits == 0xFF {
+        if mant_bits != 0 { 0.0 / 0.0 } else { 1.0 / 0.0 }
+    } else if exp_bits == 0 {
+        if mant_bits == 0 {
+            0.0
+        } else {
+            let v = mant_bits.to_f64()
+            for _ in 0..149 { v = v * 0.5 }
+            v
+        }
+    } else {
+        let v = (mant_bits | 0x0080_0000u32).to_f64()
+        let e = exp_bits - 150
+        if e > 0 {
+            for _ in 0..e { v = v * 2.0 }
+        } else if e < 0 {
+            for _ in 0..(-e) { v = v * 0.5 }
+        }
+        v
+    }
+    if neg { (-mag).to_f32() } else { mag.to_f32() }
 }
 
-priv fn cp_class_at(classes: Map<u16, u16>, utf8s: Map<u16, str>, idx: u16) -> str {
+/// Exact IEEE-754 binary64 decoder from raw bits (zero FFI/externs).
+pub fn f64_from_bits(bits: u64) -> f64 {
+    let neg = (bits & 0x8000_0000_0000_0000u64) != 0
+    let exp_bits = ((bits >> 52) & 0x7FFu64).to_i32()
+    let mant_bits = bits & 0x000F_FFFF_FFFF_FFFFu64
+    let mag: f64 = if exp_bits == 0x7FF {
+        if mant_bits != 0 { 0.0 / 0.0 } else { 1.0 / 0.0 }
+    } else if exp_bits == 0 {
+        if mant_bits == 0 {
+            0.0
+        } else {
+            let v = mant_bits.to_f64()
+            for _ in 0..1074 { v = v * 0.5 }
+            v
+        }
+    } else {
+        let v = (mant_bits | 0x0010_0000_0000_0000u64).to_f64()
+        let e = exp_bits - 1075
+        if e > 0 {
+            for _ in 0..e { v = v * 2.0 }
+        } else if e < 0 {
+            for _ in 0..(-e) { v = v * 0.5 }
+        }
+        v
+    }
+    if neg { -mag } else { mag }
+}
+
+priv enum RawCp {
+    Empty
+    Utf8 { val: str }
+    Int { val: i32 }
+    Float { val: f32 }
+    Long { val: i64 }
+    Double { val: f64 }
+    Class { name_idx: u16 }
+    StringRef { str_idx: u16 }
+    MemberRef { tag: u8, class_idx: u16, nat_idx: u16 }
+    NameAndType { name_idx: u16, desc_idx: u16 }
+    MethodHandle { ref_kind: u8, ref_idx: u16 }
+    MethodType { desc_idx: u16 }
+    Dyn { is_indy: bool, bsm_idx: u16, nat_idx: u16 }
+    Module { name_idx: u16 }
+    Package { name_idx: u16 }
+}
+
+priv fn raw_utf8_at(raw_cp: Vec<RawCp>, idx: u16) -> str {
+    let i = idx.to_u64()
+    if i < raw_cp.len() {
+        if raw_cp[i] is .Utf8 { val } {
+            return val.clone()
+        }
+    }
+    "#$idx"
+}
+
+priv fn raw_class_at(raw_cp: Vec<RawCp>, idx: u16) -> str {
     if idx == 0 { return "" }
-    if classes.lookup(idx) is .Some(nidx) { cp_utf8_at(utf8s, nidx) } else { "#$idx" }
+    let i = idx.to_u64()
+    if i < raw_cp.len() {
+        if raw_cp[i] is .Class { name_idx } {
+            return raw_utf8_at(raw_cp, name_idx)
+        }
+    }
+    "#$idx"
+}
+
+priv fn resolve_cp_entries(raw_cp: Vec<RawCp>) -> Vec<javac.code.CpConst> {
+    let out: Vec<javac.code.CpConst> = Vec.with_capacity<javac.code.CpConst>(raw_cp.len())
+    for item in raw_cp {
+        let entry: javac.code.CpConst = match item {
+            .Empty => .Empty
+            .Utf8 { val } => .Utf8 { val: val.clone() }
+            .Int { val } => .Int { val }
+            .Float { val } => .Float { val }
+            .Long { val } => .Long { val }
+            .Double { val } => .Double { val }
+            .Class { name_idx } => .Class { name: raw_utf8_at(raw_cp, name_idx) }
+            .StringRef { str_idx } => .StringConst { val: raw_utf8_at(raw_cp, str_idx) }
+            .Module { name_idx } => .Module { name: raw_utf8_at(raw_cp, name_idx) }
+            .Package { name_idx } => .Package { name: raw_utf8_at(raw_cp, name_idx) }
+            .NameAndType { name_idx, desc_idx } => .NameAndType {
+                name: raw_utf8_at(raw_cp, name_idx),
+                desc: raw_utf8_at(raw_cp, desc_idx),
+            }
+            .MethodType { desc_idx } => .MethodType { desc: raw_utf8_at(raw_cp, desc_idx) }
+            .MemberRef { tag, class_idx, nat_idx } => {
+                let owner = raw_class_at(raw_cp, class_idx)
+                let name = ""
+                let desc = ""
+                let ni = nat_idx.to_u64()
+                if ni < raw_cp.len() {
+                    if raw_cp[ni] is .NameAndType { name_idx, desc_idx } {
+                        name = raw_utf8_at(raw_cp, name_idx)
+                        desc = raw_utf8_at(raw_cp, desc_idx)
+                    }
+                }
+                if tag == CP_FIELDREF { .FieldRef { owner, name, desc } }
+                else if tag == CP_METHODREF { .MethodRef { owner, name, desc } }
+                else { .InterfaceMethodRef { owner, name, desc } }
+            }
+            .MethodHandle { ref_kind, ref_idx } => {
+                let owner = ""
+                let name = ""
+                let desc = ""
+                let ri = ref_idx.to_u64()
+                if ri < raw_cp.len() {
+                    if raw_cp[ri] is .MemberRef { class_idx, nat_idx, .. } {
+                        owner = raw_class_at(raw_cp, class_idx)
+                        let ni = nat_idx.to_u64()
+                        if ni < raw_cp.len() {
+                            if raw_cp[ni] is .NameAndType { name_idx, desc_idx } {
+                                name = raw_utf8_at(raw_cp, name_idx)
+                                desc = raw_utf8_at(raw_cp, desc_idx)
+                            }
+                        }
+                    }
+                }
+                .MethodHandle { ref_kind, owner, name, desc }
+            }
+            .Dyn { is_indy, bsm_idx, nat_idx } => {
+                let name = ""
+                let desc = ""
+                let ni = nat_idx.to_u64()
+                if ni < raw_cp.len() {
+                    if raw_cp[ni] is .NameAndType { name_idx, desc_idx } {
+                        name = raw_utf8_at(raw_cp, name_idx)
+                        desc = raw_utf8_at(raw_cp, desc_idx)
+                    }
+                }
+                if is_indy { .InvokeDynamic { bsm_idx, name, desc } }
+                else { .Dynamic { bsm_idx, name, desc } }
+            }
+        }
+        out.push(move entry)
+    }
+    out
+}
+
+priv fn decode_const_value(cp: Vec<javac.code.CpConst>, idx: u16) -> Option<javac.code.AnnoElementVal> {
+    let i = idx.to_u64()
+    if i >= cp.len() { return .None }
+    match cp[i] {
+        .Int { val } => .Some(.IntVal { tag: 'I', val })
+        .Long { val } => .Some(.LongVal { val })
+        .Float { val } => .Some(.FloatVal { val })
+        .Double { val } => .Some(.DoubleVal { val })
+        .StringConst { val } => .Some(.StrVal { val: val.clone() })
+        _ => .None
+    }
+}
+
+priv fn read_anno_element_value(mut r: std.bytes.Reader, cp: Vec<javac.code.CpConst>) -> Option<javac.code.AnnoElementVal> fails { ClassReadError } {
+    let tag = read_u8(mut r)?
+    if tag == 'B' || tag == 'C' || tag == 'I' || tag == 'S' || tag == 'Z' {
+        let idx = read_u16(mut r)?.to_u64()
+        if idx < cp.len() {
+            if cp[idx] is .Int { val } {
+                return .Some(.IntVal { tag, val })
+            }
+        }
+        .None
+    } else if tag == 'J' {
+        let idx = read_u16(mut r)?.to_u64()
+        if idx < cp.len() { if cp[idx] is .Long { val } { return .Some(.LongVal { val }) } }
+        .None
+    } else if tag == 'F' {
+        let idx = read_u16(mut r)?.to_u64()
+        if idx < cp.len() { if cp[idx] is .Float { val } { return .Some(.FloatVal { val }) } }
+        .None
+    } else if tag == 'D' {
+        let idx = read_u16(mut r)?.to_u64()
+        if idx < cp.len() { if cp[idx] is .Double { val } { return .Some(.DoubleVal { val }) } }
+        .None
+    } else if tag == 's' {
+        let idx = read_u16(mut r)?.to_u64()
+        if idx < cp.len() { if cp[idx] is .Utf8 { val } { return .Some(.StrVal { val: val.clone() }) } }
+        .None
+    } else if tag == 'e' {
+        let ti = read_u16(mut r)?.to_u64()
+        let ci = read_u16(mut r)?.to_u64()
+        let ed = if ti < cp.len() { if cp[ti] is .Utf8 { val } { val.clone() } else { "" } } else { "" }
+        let cn = if ci < cp.len() { if cp[ci] is .Utf8 { val } { val.clone() } else { "" } } else { "" }
+        .Some(.EnumVal { enum_desc: move ed, const_name: move cn })
+    } else if tag == 'c' {
+        let ci = read_u16(mut r)?.to_u64()
+        let cd = if ci < cp.len() { if cp[ci] is .Utf8 { val } { val.clone() } else { "" } } else { "" }
+        .Some(.ClassVal { desc: move cd })
+    } else if tag == '@' {
+        let _ = read_single_annotation(mut r, cp, true)?
+        .None
+    } else if tag == '[' {
+        let n = read_u16(mut r)?
+        let items: Vec<javac.code.AnnoElementVal> = []
+        for _ in 0..n.to_u64() {
+            if read_anno_element_value(mut r, cp)? is .Some(ev) {
+                items.push(move ev)
+            }
+        }
+        .Some(.ArrayVal { items: move items })
+    } else {
+        .None
+    }
+}
+
+priv fn read_single_annotation(mut r: std.bytes.Reader, cp: Vec<javac.code.CpConst>, visible: bool) -> javac.code.CompiledAnnotation fails { ClassReadError } {
+    let type_idx = read_u16(mut r)?.to_u64()
+    let type_desc = if type_idx < cp.len() { if cp[type_idx] is .Utf8 { val } { val.clone() } else { "" } } else { "" }
+    let np = read_u16(mut r)?
+    let pairs: Vec<(str, javac.code.AnnoElementVal)> = []
+    for _ in 0..np.to_u64() {
+        let en_idx = read_u16(mut r)?.to_u64()
+        let ename = if en_idx < cp.len() { if cp[en_idx] is .Utf8 { val } { val.clone() } else { "" } } else { "" }
+        if read_anno_element_value(mut r, cp)? is .Some(ev) {
+            pairs.push((move ename, move ev))
+        }
+    }
+    javac.code.CompiledAnnotation { type_desc: move type_desc, visible, pairs: move pairs }
+}
+
+priv fn read_annotations_attr(slice: [u8], cp: Vec<javac.code.CpConst>, visible: bool) -> Vec<javac.code.CompiledAnnotation> fails { ClassReadError } {
+    let ar = std.bytes.Reader.new(slice)
+    let cnt = read_u16(mut ar)?
+    let out: Vec<javac.code.CompiledAnnotation> = []
+    for _ in 0..cnt.to_u64() {
+        out.push(read_single_annotation(mut ar, cp, visible)?)
+    }
+    out
+}
+
+priv fn cp_utf8(cp: Vec<javac.code.CpConst>, idx: u16) -> str {
+    let i = idx.to_u64()
+    if i < cp.len() { if cp[i] is .Utf8 { val } { return val.clone() } }
+    "#$idx"
+}
+
+priv fn cp_class(cp: Vec<javac.code.CpConst>, idx: u16) -> str {
+    if idx == 0 { return "" }
+    let i = idx.to_u64()
+    if i < cp.len() { if cp[i] is .Class { name } { return name.clone() } }
+    "#$idx"
 }
 
 /// Port of `com.sun.tools.javac.jvm.ClassReader`: parses ANY real JVM `.class` or JDK `ct.sym` `.sig`
-/// binary into `javac.code.BinaryClass` (including CP tags 1..20, Record, PermittedSubclasses, Code, StackMapTable).
+/// binary into `javac.code.BinaryClass` (full CP tags 1..20, ConstantValue, RuntimeVisibleAnnotations,
+/// InnerClasses, Exceptions, ExceptionHandlers, LineNumberTable, BootstrapMethods, Record, PermittedSubclasses).
 pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassReadError } {
     let r = std.bytes.Reader.new(bytes)
     let magic = read_u32(mut r)?
@@ -37,58 +300,85 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
     let major = read_u16(mut r)?
     let cp_count = read_u16(mut r)?
 
-    let utf8s: Map<u16, str> = Map.new()
-    let classes: Map<u16, u16> = Map.new()
-    let modules: Map<u16, u16> = Map.new()
-    let idx: u16 = 1
-    while idx < cp_count {
+    let raw_cp: Vec<RawCp> = Vec.filled<RawCp>(cp_count.to_u64(), .Empty)
+    let idx: u32 = 1
+    let cp_limit = cp_count.to_u32()
+    while idx < cp_limit {
         let tag = read_u8(mut r)?
         if tag == CP_UTF8 {
             let len = read_u16(mut r)?
             let Some(raw) = r.take(len.to_u64()) else {
                 fail ClassReadError { message: "truncated UTF8 entry" }
             }
-            utf8s.insert(idx, javac.util.decode_mutf8(raw))
+            raw_cp[idx.to_u64()] = .Utf8 { val: javac.util.decode_mutf8(raw) }
             idx += 1
-        } else if tag == CP_INTEGER || tag == CP_FLOAT {
-            let _ = read_u32(mut r)?
+        } else if tag == CP_INTEGER {
+            let bits = read_u32(mut r)?
+            raw_cp[idx.to_u64()] = .Int { val: bits.to_i32() }
             idx += 1
-        } else if tag == CP_LONG || tag == CP_DOUBLE {
-            let _ = read_u32(mut r)?
-            let _ = read_u32(mut r)?
+        } else if tag == CP_FLOAT {
+            let bits = read_u32(mut r)?
+            raw_cp[idx.to_u64()] = .Float { val: f32_from_bits(bits) }
+            idx += 1
+        } else if tag == CP_LONG {
+            let hi = read_u32(mut r)?.to_u64()
+            let lo = read_u32(mut r)?.to_u64()
+            raw_cp[idx.to_u64()] = .Long { val: ((hi << 32) | lo).to_i64() }
+            idx += 2
+        } else if tag == CP_DOUBLE {
+            let hi = read_u32(mut r)?.to_u64()
+            let lo = read_u32(mut r)?.to_u64()
+            raw_cp[idx.to_u64()] = .Double { val: f64_from_bits((hi << 32) | lo) }
             idx += 2
         } else if tag == CP_CLASS {
-            let name_idx = read_u16(mut r)?
-            classes.insert(idx, name_idx)
+            raw_cp[idx.to_u64()] = .Class { name_idx: read_u16(mut r)? }
             idx += 1
         } else if tag == CP_MODULE {
-            let name_idx = read_u16(mut r)?
-            modules.insert(idx, name_idx)
+            raw_cp[idx.to_u64()] = .Module { name_idx: read_u16(mut r)? }
             idx += 1
-        } else if tag == CP_STRING || tag == CP_METHOD_TYPE || tag == CP_PACKAGE {
-            let _ = read_u16(mut r)?
+        } else if tag == CP_PACKAGE {
+            raw_cp[idx.to_u64()] = .Package { name_idx: read_u16(mut r)? }
             idx += 1
-        } else if tag == CP_FIELDREF || tag == CP_METHODREF || tag == CP_INTERFACE_METHODREF || tag == CP_NAME_AND_TYPE || tag == CP_DYNAMIC || tag == CP_INVOKE_DYNAMIC {
-            let _ = read_u16(mut r)?
-            let _ = read_u16(mut r)?
+        } else if tag == CP_STRING {
+            raw_cp[idx.to_u64()] = .StringRef { str_idx: read_u16(mut r)? }
+            idx += 1
+        } else if tag == CP_METHOD_TYPE {
+            raw_cp[idx.to_u64()] = .MethodType { desc_idx: read_u16(mut r)? }
+            idx += 1
+        } else if tag == CP_FIELDREF || tag == CP_METHODREF || tag == CP_INTERFACE_METHODREF {
+            let ci = read_u16(mut r)?
+            let ni = read_u16(mut r)?
+            raw_cp[idx.to_u64()] = .MemberRef { tag, class_idx: ci, nat_idx: ni }
+            idx += 1
+        } else if tag == CP_NAME_AND_TYPE {
+            let ni = read_u16(mut r)?
+            let di = read_u16(mut r)?
+            raw_cp[idx.to_u64()] = .NameAndType { name_idx: ni, desc_idx: di }
+            idx += 1
+        } else if tag == CP_DYNAMIC || tag == CP_INVOKE_DYNAMIC {
+            let bi = read_u16(mut r)?
+            let ni = read_u16(mut r)?
+            raw_cp[idx.to_u64()] = .Dyn { is_indy: tag == CP_INVOKE_DYNAMIC, bsm_idx: bi, nat_idx: ni }
             idx += 1
         } else if tag == CP_METHOD_HANDLE {
-            let _ = read_u8(mut r)?
-            let _ = read_u16(mut r)?
+            let rk = read_u8(mut r)?
+            let ri = read_u16(mut r)?
+            raw_cp[idx.to_u64()] = .MethodHandle { ref_kind: rk, ref_idx: ri }
             idx += 1
         } else {
             fail ClassReadError { message: "unknown constant pool tag $tag at #$idx" }
         }
     }
 
+    let cp = resolve_cp_entries(raw_cp)
     let access_flags = read_u16(mut r)?
-    let this_class = cp_class_at(classes, utf8s, read_u16(mut r)?)
-    let super_class = cp_class_at(classes, utf8s, read_u16(mut r)?)
+    let this_class = cp_class(cp, read_u16(mut r)?)
+    let super_class = cp_class(cp, read_u16(mut r)?)
 
     let iface_count = read_u16(mut r)?
     let interfaces: Vec<str> = []
     for _ in 0..iface_count.to_u64() {
-        interfaces.push(cp_class_at(classes, utf8s, read_u16(mut r)?))
+        interfaces.push(cp_class(cp, read_u16(mut r)?))
     }
 
     let field_count = read_u16(mut r)?
@@ -99,21 +389,30 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
         let fd_idx = read_u16(mut r)?
         let ac = read_u16(mut r)?
         let fsig: Option<str> = .None
+        let cval: Option<javac.code.AnnoElementVal> = .None
+        let fannos: Vec<javac.code.CompiledAnnotation> = []
         for _ in 0..ac.to_u64() {
             let an_idx = read_u16(mut r)?
             let alen = read_u32(mut r)?
-            let aname = cp_utf8_at(utf8s, an_idx)
+            let aname = cp_utf8(cp, an_idx)
             if aname == "Signature" && alen == 2 {
-                fsig = .Some(cp_utf8_at(utf8s, read_u16(mut r)?))
+                fsig = .Some(cp_utf8(cp, read_u16(mut r)?))
+            } else if aname == "ConstantValue" && alen == 2 {
+                cval = decode_const_value(cp, read_u16(mut r)?)
+            } else if aname == "RuntimeVisibleAnnotations" {
+                let Some(s) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated field annotations" } }
+                fannos = read_annotations_attr(s, cp, true)?
             } else if r.skip(alen.to_u64()) is .None {
                 fail ClassReadError { message: "truncated field attribute" }
             }
         }
         fields.push(javac.code.BinaryField {
             access_flags: fa,
-            name: cp_utf8_at(utf8s, fn_idx),
-            descriptor: cp_utf8_at(utf8s, fd_idx),
+            name: cp_utf8(cp, fn_idx),
+            descriptor: cp_utf8(cp, fd_idx),
             signature: move fsig,
+            constant_value: move cval,
+            runtime_annotations: move fannos,
         })
     }
 
@@ -129,10 +428,14 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
         let code_bytes: Vec<u8> = []
         let has_stack_map = false
         let msig: Option<str> = .None
+        let handlers: Vec<javac.code.BinaryExceptionHandler> = []
+        let lines: Vec<javac.code.BinaryLineNumber> = []
+        let m_exceptions: Vec<str> = []
+        let mannos: Vec<javac.code.CompiledAnnotation> = []
         for _ in 0..ac.to_u64() {
             let an_idx = read_u16(mut r)?
             let alen = read_u32(mut r)?
-            let aname = cp_utf8_at(utf8s, an_idx)
+            let aname = cp_utf8(cp, an_idx)
             if aname == "Code" {
                 let Some(attr_slice) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated Code attr" } }
                 let cr = std.bytes.Reader.new(attr_slice)
@@ -142,29 +445,62 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
                 let Some(cb) = cr.take(clen.to_u64()) else { fail ClassReadError { message: "truncated bytecode" } }
                 code_bytes = cb.to_vec()
                 let ex_len = read_u16(mut cr)?
-                if cr.skip(ex_len.to_u64() * 8) is .None { fail ClassReadError { message: "truncated exception table" } }
+                for _ in 0..ex_len.to_u64() {
+                    let spc = read_u16(mut cr)?
+                    let epc = read_u16(mut cr)?
+                    let hpc = read_u16(mut cr)?
+                    let ccp = read_u16(mut cr)?
+                    let cty: Option<str> = if ccp == 0 { .None } else { .Some(cp_class(cp, ccp)) }
+                    handlers.push(javac.code.BinaryExceptionHandler { start_pc: spc, end_pc: epc, handler_pc: hpc, catch_type: move cty })
+                }
                 let sub_ac = read_u16(mut cr)?
                 for _ in 0..sub_ac.to_u64() {
                     let san_idx = read_u16(mut cr)?
                     let salen = read_u32(mut cr)?
-                    if cp_utf8_at(utf8s, san_idx) == "StackMapTable" { has_stack_map = true }
-                    if cr.skip(salen.to_u64()) is .None { fail ClassReadError { message: "truncated code sub-attr" } }
+                    let saname = cp_utf8(cp, san_idx)
+                    if saname == "StackMapTable" {
+                        has_stack_map = true
+                        if cr.skip(salen.to_u64()) is .None { fail ClassReadError { message: "truncated StackMapTable" } }
+                    } else if saname == "LineNumberTable" {
+                        let Some(ls) = cr.take(salen.to_u64()) else { fail ClassReadError { message: "truncated LineNumberTable" } }
+                        let lr = std.bytes.Reader.new(ls)
+                        let lcnt = read_u16(mut lr)?
+                        for _ in 0..lcnt.to_u64() {
+                            let spc = read_u16(mut lr)?
+                            let ln = read_u16(mut lr)?
+                            lines.push(javac.code.BinaryLineNumber { start_pc: spc, line_number: ln })
+                        }
+                    } else if cr.skip(salen.to_u64()) is .None {
+                        fail ClassReadError { message: "truncated code sub-attr" }
+                    }
                 }
             } else if aname == "Signature" && alen == 2 {
-                msig = .Some(cp_utf8_at(utf8s, read_u16(mut r)?))
+                msig = .Some(cp_utf8(cp, read_u16(mut r)?))
+            } else if aname == "Exceptions" {
+                let Some(es) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated Exceptions" } }
+                let er = std.bytes.Reader.new(es)
+                let ecnt = read_u16(mut er)?
+                for _ in 0..ecnt.to_u64() { m_exceptions.push(cp_class(cp, read_u16(mut er)?)) }
+            } else if aname == "RuntimeVisibleAnnotations" {
+                let Some(s) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated method annotations" } }
+                mannos = read_annotations_attr(s, cp, true)?
             } else if r.skip(alen.to_u64()) is .None {
                 fail ClassReadError { message: "truncated method attribute" }
             }
         }
         methods.push(javac.code.BinaryMethod {
             access_flags: ma,
-            name: cp_utf8_at(utf8s, mn_idx),
-            descriptor: cp_utf8_at(utf8s, md_idx),
+            name: cp_utf8(cp, mn_idx),
+            descriptor: cp_utf8(cp, md_idx),
             max_stack,
             max_locals,
             code_bytes: move code_bytes,
             has_stack_map,
             signature: move msig,
+            exception_handlers: move handlers,
+            line_numbers: move lines,
+            exceptions: move m_exceptions,
+            runtime_annotations: move mannos,
         })
     }
 
@@ -174,46 +510,112 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
     let record_components: Vec<javac.code.BinaryField> = []
     let class_sig: Option<str> = .None
     let module_name: Option<str> = .None
+    let source_file: Option<str> = .None
+    let class_annos: Vec<javac.code.CompiledAnnotation> = []
+    let has_runtime_retention = false
+    let inner_classes: Vec<javac.code.BinaryInnerClass> = []
+    let bsms: Vec<javac.code.BinaryBootstrapMethod> = []
     for _ in 0..cattr_count.to_u64() {
         let an_idx = read_u16(mut r)?
         let alen = read_u32(mut r)?
-        let aname = cp_utf8_at(utf8s, an_idx)
+        let aname = cp_utf8(cp, an_idx)
         class_attributes.push(aname.clone())
         if aname == "Signature" && alen == 2 {
-            class_sig = .Some(cp_utf8_at(utf8s, read_u16(mut r)?))
+            class_sig = .Some(cp_utf8(cp, read_u16(mut r)?))
+        } else if aname == "SourceFile" && alen == 2 {
+            source_file = .Some(cp_utf8(cp, read_u16(mut r)?))
+        } else if aname == "RuntimeVisibleAnnotations" {
+            let Some(s) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated class annotations" } }
+            let annos = read_annotations_attr(s, cp, true)?
+            for a in move annos {
+                if a.type_desc == "Ljava/lang/annotation/Retention;" {
+                    for pair in a.pairs {
+                        if pair.0 == "value" {
+                            if pair.1 is .EnumVal { const_name, .. } {
+                                if const_name == "RUNTIME" {
+                                    has_runtime_retention = true
+                                }
+                            }
+                        }
+                    }
+                }
+                class_annos.push(move a)
+            }
+        } else if aname == "InnerClasses" {
+            let Some(is) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated InnerClasses" } }
+            let ir = std.bytes.Reader.new(is)
+            let cnt = read_u16(mut ir)?
+            for _ in 0..cnt.to_u64() {
+                let ic = cp_class(cp, read_u16(mut ir)?)
+                let oc = cp_class(cp, read_u16(mut ir)?)
+                let nidx = read_u16(mut ir)?
+                let iname = if nidx == 0 { "" } else { cp_utf8(cp, nidx) }
+                let af = read_u16(mut ir)?
+                inner_classes.push(javac.code.BinaryInnerClass { inner_class: move ic, outer_class: move oc, inner_name: move iname, access_flags: af })
+            }
+        } else if aname == "BootstrapMethods" {
+            let Some(bs) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated BootstrapMethods" } }
+            let br = std.bytes.Reader.new(bs)
+            let cnt = read_u16(mut br)?
+            for _ in 0..cnt.to_u64() {
+                let ref_cp = read_u16(mut br)?.to_u64()
+                let nargs = read_u16(mut br)?
+                let bargs: Vec<u16> = []
+                for _ in 0..nargs.to_u64() { bargs.push(read_u16(mut br)?) }
+                let rk: u8 = 0
+                let own = ""
+                let nm = ""
+                let ds = ""
+                if ref_cp < cp.len() {
+                    if cp[ref_cp] is .MethodHandle { ref_kind, owner, name, desc } {
+                        rk = ref_kind
+                        own = owner.clone()
+                        nm = name.clone()
+                        ds = desc.clone()
+                    }
+                }
+                bsms.push(javac.code.BinaryBootstrapMethod { ref_kind: rk, owner: move own, name: move nm, desc: move ds, args: move bargs })
+            }
         } else if aname == "Module" && alen >= 2 {
             let Some(ms) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated Module" } }
             let mr = std.bytes.Reader.new(ms)
-            let mod_cp = read_u16(mut mr)?
-            if modules.lookup(mod_cp) is .Some(mn_utf8) {
-                module_name = .Some(cp_utf8_at(utf8s, mn_utf8))
+            let mod_cp = read_u16(mut mr)?.to_u64()
+            if mod_cp < cp.len() {
+                if cp[mod_cp] is .Module { name } {
+                    module_name = .Some(name.clone())
+                }
             }
         } else if aname == "PermittedSubclasses" {
             let Some(ps) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated PermittedSubclasses" } }
             let pr = std.bytes.Reader.new(ps)
             let cnt = read_u16(mut pr)?
             for _ in 0..cnt.to_u64() {
-                permitted_subclasses.push(cp_class_at(classes, utf8s, read_u16(mut pr)?))
+                permitted_subclasses.push(cp_class(cp, read_u16(mut pr)?))
             }
         } else if aname == "Record" {
             let Some(rs) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated Record" } }
             let rr = std.bytes.Reader.new(rs)
             let cnt = read_u16(mut rr)?
             for _ in 0..cnt.to_u64() {
-                let cn = cp_utf8_at(utf8s, read_u16(mut rr)?)
-                let cd = cp_utf8_at(utf8s, read_u16(mut rr)?)
+                let cn = cp_utf8(cp, read_u16(mut rr)?)
+                let cd = cp_utf8(cp, read_u16(mut rr)?)
                 let cac = read_u16(mut rr)?
                 let rcsig: Option<str> = .None
+                let rcannos: Vec<javac.code.CompiledAnnotation> = []
                 for _ in 0..cac.to_u64() {
                     let ran_idx = read_u16(mut rr)?
                     let calen = read_u32(mut rr)?
-                    if cp_utf8_at(utf8s, ran_idx) == "Signature" && calen == 2 {
-                        rcsig = .Some(cp_utf8_at(utf8s, read_u16(mut rr)?))
+                    let raname = cp_utf8(cp, ran_idx)
+                    if raname == "Signature" && calen == 2 {
+                        rcsig = .Some(cp_utf8(cp, read_u16(mut rr)?))
+                    } else if raname == "RuntimeVisibleAnnotations" {
+                        let Some(s) = rr.take(calen.to_u64()) else { fail ClassReadError { message: "truncated record component annotations" } }
+                        rcannos = read_annotations_attr(s, cp, true)?
                     } else if rr.skip(calen.to_u64()) is .None {
                         fail ClassReadError { message: "truncated record component attr" }
                     }
                 }
-                record_components.push(javac.code.BinaryField { access_flags: ACC_PRIVATE | ACC_FINAL, name: move cn, descriptor: move cd, signature: move rcsig })
+                record_components.push(javac.code.BinaryField { access_flags: ACC_PRIVATE | ACC_FINAL, name: move cn, descriptor: move cd, signature: move rcsig, runtime_annotations: move rcannos })
             }
         } else if r.skip(alen.to_u64()) is .None {
             fail ClassReadError { message: "truncated class attribute" }
@@ -236,18 +638,33 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
         record_components: move record_components,
         signature: move class_sig,
         module_name: move module_name,
+        source_file: move source_file,
+        runtime_annotations: move class_annos,
+        has_runtime_retention,
+        inner_classes: move inner_classes,
+        cp_entries: move cp,
+        bootstrap_methods: move bsms,
     }
 }
 
 priv fn opcode_operand_len(op: u8) -> u64 {
     match op {
-        16 | 18 | 21 | 22 | 23 | 24 | 25 | 54 | 55 | 56 | 57 | 58 | 188 => 1
+        16 | 18 | 21 | 22 | 23 | 24 | 25 | 54 | 55 | 56 | 57 | 58 | 169 | 188 => 1
         17 | 19 | 20 | 132 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 |
-        162 | 163 | 164 | 165 | 166 | 167 | 178 | 179 | 180 | 181 | 182 | 183 | 184 |
+        162 | 163 | 164 | 165 | 166 | 167 | 168 | 178 | 179 | 180 | 181 | 182 | 183 | 184 |
         187 | 189 | 192 | 193 | 198 | 199 => 2
-        185 | 186 | 200 => 4
+        197 => 3
+        185 | 186 | 200 | 201 => 4
         _ => 0
     }
+}
+
+priv fn read_code_i32_be(bytes: [u8], at: u64) -> i32 {
+    let u = (bytes[at].to_u32() << 24) |
+        (bytes[at + 1].to_u32() << 16) |
+        (bytes[at + 2].to_u32() << 8) |
+        bytes[at + 3].to_u32()
+    u.to_i32()
 }
 
 pub fn format_classfile_dump(parsed: javac.code.BinaryClass) -> str {
@@ -299,17 +716,44 @@ pub fn format_classfile_dump(parsed: javac.code.BinaryClass) -> str {
             out.push_u64(pc)
             out.push_str(": ")
             out.push_str(opcode_name(op))
-            let olen = opcode_operand_len(op)
-            if olen == 1 && pc + 1 < m.code_bytes.len() {
+            if op == 170 {
+                let pad = (4 - ((pc + 1) % 4)) % 4
+                let base = pc + 1 + pad
+                if base + 12 <= m.code_bytes.len() {
+                    let lo = read_code_i32_be(m.code_bytes, base + 4)
+                    let hi = read_code_i32_be(m.code_bytes, base + 8)
+                    let count = if hi >= lo { (hi - lo).to_u64() + 1 } else { 0 }
+                    out.push_byte('\n')
+                    pc = base + 12 + count * 4
+                } else { out.push_byte('\n'); break }
+            } else if op == 171 {
+                let pad = (4 - ((pc + 1) % 4)) % 4
+                let base = pc + 1 + pad
+                if base + 8 <= m.code_bytes.len() {
+                    let npairs = read_code_i32_be(m.code_bytes, base + 4).to_u64()
+                    out.push_byte('\n')
+                    pc = base + 8 + npairs * 8
+                } else { out.push_byte('\n'); break }
+            } else if op == 196 && pc + 1 < m.code_bytes.len() {
+                let sub = m.code_bytes[pc + 1]
+                let wlen: u64 = if sub == 132 { 5 } else { 3 }
                 out.push_byte(' ')
-                out.push_u64(m.code_bytes[pc + 1].to_u64())
-            } else if olen >= 2 && pc + 2 < m.code_bytes.len() {
-                let v: u16 = (m.code_bytes[pc + 1].to_u16() << 8) | m.code_bytes[pc + 2].to_u16()
-                out.push_str(" #")
-                out.push_u64(v.to_u64())
+                out.push_str(opcode_name(sub))
+                out.push_byte('\n')
+                pc += 1 + wlen
+            } else {
+                let olen = opcode_operand_len(op)
+                if olen == 1 && pc + 1 < m.code_bytes.len() {
+                    out.push_byte(' ')
+                    out.push_u64(m.code_bytes[pc + 1].to_u64())
+                } else if olen >= 2 && pc + 2 < m.code_bytes.len() {
+                    let v: u16 = (m.code_bytes[pc + 1].to_u16() << 8) | m.code_bytes[pc + 2].to_u16()
+                    out.push_str(" #")
+                    out.push_u64(v.to_u64())
+                }
+                out.push_byte('\n')
+                pc += 1 + olen
             }
-            out.push_byte('\n')
-            pc += 1 + olen
         }
     }
     out.to_str() ?? ""

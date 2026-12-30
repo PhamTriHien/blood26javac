@@ -1215,14 +1215,14 @@ priv fn check_class_body(
                 } else { false }
                 let pnames: Vec<str> = []
                 for prm in decl.params { if !prm.is_unnamed { pnames.push(prm.name.clone()) } }
-                if td.kind is .Record && decl.params.is_empty() {
+                if decl.is_compact {
                     let rcs = prog.symbols.classes[ci].record_components.clone()
                     for rc in rcs { pnames.push(rc.name.clone()) }
                 }
                 let flow_res = check_method_flow(decl.body, pnames, javac.code.SemType.void(), pool, decl.span, mut log)
                 let cctx = make_check_ctx(sym_unit_idx, ci.to_u32(), owner_internal, super_internal, javac.code.SemType.void(), false, true, has_explicit, td.type_params, cls_bounds, move flow_res.mutated_locals)
                 cctx.push_scope()
-                if td.kind is .Record && decl.params.is_empty() {
+                if decl.is_compact {
                     let rcs = prog.symbols.classes[ci].record_components.clone()
                     for rc in rcs { cctx.declare_full(rc.name, rc.ty, rc.gen_type, false, false, false, decl.span, mut log) }
                 } else {
@@ -1590,8 +1590,9 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
 
             if anon_body is .Some(anon_decl_idx) {
                 // Synthesize anonymous subclass `Outer$1`, `Outer$2`, ...
-                ctx.anon_seq += 1
-                let anon_num = ctx.anon_seq
+                let owner_ci = ctx.class_idx.to_u64()
+                prog.symbols.classes[owner_ci].next_anon_seq += 1
+                let anon_num = prog.symbols.classes[owner_ci].next_anon_seq
                 let anon_internal = "${ctx.owner_internal}$$${anon_num}"
                 let outer_locals = ctx.collect_outer_locals()
                 let owner_fields: Set<str> = Set.new()
@@ -1675,14 +1676,15 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
                 obj_ty
             }
         }
-        .NewArray { elem_ty, dims, init } => {
+        .NewArray { elem_ty, dims, empty_dims, init } => {
             let base = resolve_ast_type_full(pool, elem_ty, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
             for d in dims {
                 let dt = check_expr(d, pool, units, fm, opts, mut ctx, mut prog, mut log)
                 if !is_integral_or_boxed(dt) && !(dt is .Error) { log.error(node.span, "array dimension must be an integral type") }
             }
             for e in init { let _ = check_expr(e, pool, units, fm, opts, mut ctx, mut prog, mut log) }
-            base.with_array_dims(if !dims.is_empty() { dims.len().to_u32() } else { 1 })
+            let total_dims: u32 = dims.len().to_u32() + empty_dims
+            base.with_array_dims(if total_dims > 0 { total_dims } else { 1 })
         }
         .ArrayInit { elems } => {
             let elem_ty = javac.code.SemType.object()
@@ -1766,6 +1768,11 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
                 }
             }
             if body_stmt is .Some(bs) {
+                let lp_names: Vec<str> = []
+                for cn in cap.names { lp_names.push(cn.clone()) }
+                for pn in pnames { lp_names.push(pn.clone()) }
+                let lf = check_method_flow(bs, lp_names, spec_ret, pool, node.span, mut log)
+                lctx.mutated_locals = move lf.mutated_locals
                 check_stmt(bs, pool, units, fm, opts, mut lctx, mut prog, mut log)
             }
             lctx.pop_scope()
@@ -2091,8 +2098,9 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
         .Block { stmts } => { ctx.push_scope(); for s in stmts { check_stmt(s, pool, units, fm, opts, mut ctx, mut prog, mut log) }; ctx.pop_scope() }
         .LocalType { type_idx } => {
             let ltd = pool.type_decls[type_idx.to_u64()]
-            ctx.anon_seq += 1
-            let lnum = ctx.anon_seq
+            let owner_ci = ctx.class_idx.to_u64()
+            prog.symbols.classes[owner_ci].next_anon_seq += 1
+            let lnum = prog.symbols.classes[owner_ci].next_anon_seq
             let local_internal = "${ctx.owner_internal}$$${lnum}${ltd.name}"
             let local_cidx = prog.symbols.classes.len().to_u32()
             prog.symbols.by_internal.insert(local_internal.clone(), local_cidx)
@@ -2246,8 +2254,17 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
             check_stmt(body, pool, units, fm, opts, mut ctx, mut prog, mut log)
             for c in catches {
                 ctx.push_scope()
-                let ex_ty = if !c.types.is_empty() { resolve_ast_type_full(pool, c.types[0], ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0 } else { javac.code.SemType.Class { internal_name: "java/lang/Throwable" } }
-                for ct_id in c.types { let _ = resolve_ast_type_full(pool, ct_id, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types) }
+                let ex_ty: javac.code.SemType = if !c.types.is_empty() {
+                    let first_ty = resolve_ast_type_full(pool, c.types[0], ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
+                    let lub_name = first_ty.jvm_class_name()
+                    for ci_t in 1..c.types.len() {
+                        let next_ty = resolve_ast_type_full(pool, c.types[ci_t], ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
+                        lub_name = prog.symbols.common_superclass(lub_name, next_ty.jvm_class_name())
+                    }
+                    .Class { internal_name: move lub_name }
+                } else {
+                    .Class { internal_name: "java/lang/Throwable" }
+                }
                 ctx.declare(c.name, ex_ty, false, c.is_unnamed, c.span, mut log)
                 check_stmt(c.body, pool, units, fm, opts, mut ctx, mut prog, mut log)
                 ctx.pop_scope()
@@ -2274,6 +2291,13 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
             }
             ctx.seen_explicit_ctor = true
             ctx.in_ctor_prologue = false
+        }
+        .Synchronized { lock, body } => {
+            let lt = check_expr(lock, pool, units, fm, opts, mut ctx, mut prog, mut log)
+            if !lt.is_reference() && !(lt is .Error) {
+                log.error(snode.span, "synchronized lock expression must be a reference type")
+            }
+            check_stmt(body, pool, units, fm, opts, mut ctx, mut prog, mut log)
         }
     }
 }

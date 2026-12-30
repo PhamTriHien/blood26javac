@@ -1,7 +1,7 @@
 namespace javac.file
 
 /// Indexed view over a real JDK `lib/ct.sym` archive for a target Java release.
-/// Resolves EVERY public JDK API class (`.sig` binary classfiles) across all JDK modules.
+/// Matches exact non-hyphenated release sections so removed APIs never leak into newer releases.
 pub struct CtSymIndex {
     pub archive: ZipArchive
     pub target_release_char: u8
@@ -23,16 +23,13 @@ priv fn release_char_rank(ch: u8) -> u16 {
     }
 }
 
-/// Best release rank <= `target_rank` present inside a `ct.sym` prefix like `"MNOP"`.
-priv fn best_rank_in_prefix(prefix: str, target_rank: u16) -> u16 {
-    let best: u16 = 0
+priv fn prefix_contains_char(prefix: str, target_ch: u8) -> bool {
     for i in 0..prefix.len() {
-        let r = release_char_rank(prefix.byte(i))
-        if r <= target_rank && r > best {
-            best = r
+        if prefix.byte(i) == target_ch {
+            return true
         }
     }
-    best
+    false
 }
 
 priv fn simple_name_of(internal_name: str) -> str {
@@ -45,10 +42,36 @@ priv fn simple_name_of(internal_name: str) -> str {
     internal_name[start..internal_name.len()].clone()
 }
 
+priv fn is_direct_java_lang(internal_name: str) -> bool {
+    internal_name.starts_with("java/lang/") && !internal_name[10..internal_name.len()].contains("/")
+}
+
+priv fn find_effective_release_char(entry_names: Vec<str>, target_release: u16) -> u8 {
+    let best_rank: u16 = 0
+    let best_ch: u8 = javac.code.ct_sym_release_char(target_release)
+    for ename in entry_names {
+        if !ename.ends_with(".sig") || ename.len() <= 4 {
+            continue
+        }
+        let s1 = ename.find("/") ?? 0
+        if s1 == 0 { continue }
+        let rel_prefix = ename[0..s1]
+        if rel_prefix.contains("-") { continue }
+        for i in 0..rel_prefix.len() {
+            let ch = rel_prefix.byte(i)
+            let r = release_char_rank(ch)
+            if r > 0 && r <= target_release && r > best_rank {
+                best_rank = r
+                best_ch = ch
+            }
+        }
+    }
+    best_ch
+}
+
 priv fn index_ctsym_archive(move archive: ZipArchive, target_release: u16) -> CtSymIndex {
-    let target_ch = javac.code.ct_sym_release_char(target_release)
+    let effective_ch = find_effective_release_char(archive.entry_names, target_release)
     let class_to_entry: Map<str, str> = Map.new()
-    let class_to_rank: Map<str, u16> = Map.new()
     let class_to_module: Map<str, str> = Map.new()
     let module_simple_index: Map<str, str> = Map.new()
 
@@ -66,35 +89,34 @@ priv fn index_ctsym_archive(move archive: ZipArchive, target_release: u16) -> Ct
             continue
         }
         let rel_prefix = ename[0..s1]
-        let rank = best_rank_in_prefix(rel_prefix, target_release)
-        if rank == 0 {
+        // Exact non-hyphenated release match (mirrors OpenJDK JDKPlatformProvider).
+        if rel_prefix.contains("-") || !prefix_contains_char(rel_prefix, effective_ch) {
             continue
         }
         let mod_name = ename[(s1 + 1)..s2]
         let internal_name = ename[(s2 + 1)..(ename.len() - 4)]
+        if internal_name == "module-info" {
+            continue
+        }
 
-        let prev_rank = class_to_rank.lookup(internal_name) ?? 0
-        if rank >= prev_rank {
-            let owned_internal = internal_name.clone()
-            class_to_rank.insert(owned_internal.clone(), rank)
-            class_to_entry.insert(owned_internal.clone(), ename.clone())
-            class_to_module.insert(owned_internal.clone(), mod_name.clone())
+        let owned_internal = internal_name.clone()
+        class_to_entry.insert(owned_internal.clone(), ename.clone())
+        class_to_module.insert(owned_internal.clone(), mod_name.clone())
 
-            // Index top-level public classes (skip `$` inner classes) for `import module M;` lookup.
-            if !owned_internal.contains("$") {
-                let sname = simple_name_of(owned_internal)
-                let mkey = "$mod_name:$sname"
-                // Prefer `java/lang/*` over other packages when a module exports colliding names.
-                if !module_simple_index.contains(mkey) || owned_internal.starts_with("java/lang/") {
-                    module_simple_index.insert(move mkey, owned_internal)
-                }
+        // Index top-level public classes (skip `$` inner classes) for `import module M;` lookup.
+        if !owned_internal.contains("$") {
+            let sname = simple_name_of(owned_internal)
+            let mkey = "$mod_name:$sname"
+            // Prefer direct `java/lang/*` (not subpackages) over colliding names.
+            if !module_simple_index.contains(mkey) || is_direct_java_lang(owned_internal) {
+                module_simple_index.insert(move mkey, owned_internal)
             }
         }
     }
 
     CtSymIndex {
         archive: move archive,
-        target_release_char: target_ch,
+        target_release_char: effective_ch,
         class_to_entry: move class_to_entry,
         class_to_module: move class_to_module,
         module_simple_index: move module_simple_index,

@@ -232,3 +232,24 @@ test "emits StringConcatFactory, ObjectMethods, tableswitch, lookupswitch, and c
         assert saw_lookup
     }
 }
+
+test "pretty_print and emit_ast succeed without emitting classfiles" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let src = "public class OnlyPrint { public static int v() { return 1; } }"
+            let p_opts = javac.util.Options { pretty_print: true, dump_bytecode: false }
+            let p_task = javac.api.CompilationTask.new([javac.api.SourceInput { file_name: "OnlyPrint.java", source: src.clone() }], p_opts)
+            let p_res = p_task.call()
+            assert p_res.ok()
+            assert p_res.classes.is_empty()
+            assert !p_res.pretty_source.is_empty()
+
+            let a_opts = javac.util.Options { emit_ast: true, dump_bytecode: false }
+            let a_task = javac.api.CompilationTask.new([javac.api.SourceInput { file_name: "OnlyPrint.java", source: src }], a_opts)
+            let a_res = a_task.call()
+            assert a_res.ok()
+            assert a_res.classes.is_empty()
+            assert !a_res.ast_dump.is_empty()
+        }
+    }
+}

@@ -2,7 +2,6 @@ namespace javac.parser
 
 test "UnicodeReader handles JLS 3.3 escapes, multiple u, and even/odd backslashes" {
     let log = javac.util.Log.new()
-    // `\u0069\uuuu006e\u0074` decodes to `int`, while `\\u0041` inside string stays literal `\u0041`.
     let src = "\\u0069\\uuuu006e\\u0074 x = 1; String s = \"\\\\u0041\";"
     let toks = tokenize(0, src, mut log)
     assert !log.has_errors()
@@ -28,4 +27,87 @@ test "parses JLS 26 compact file, module import, sealed records, and primitive p
     assert !log.has_errors()
     assert unit.is_compact_source
     assert pool.type_decls[unit.type_indices[0].to_u64()].name == "Compact"
+}
+
+test "hex literals ending in f or d are never truncated" {
+    let log = javac.util.Log.new()
+    let src = "class H { int a = 0xFF; int b = 0xF; int c = 0x0D; int d = 0x7FFFFFFF; double e = 1.; double f = 0x1.0p2; }"
+    let toks = tokenize(0, src, mut log)
+    let pool = javac.tree.AstPool.new()
+    let _ = parse_unit(0, "H.java", move toks, mut pool, mut log)
+    assert !log.has_errors()
+    let td = pool.type_decls[0]
+    let vals: Vec<i64> = []
+    for m in td.members {
+        if m is .Field { decl } {
+            if decl.decls[0].init is .Some(eid) {
+                if pool.exprs[eid.raw.to_u64()].kind is .IntLit { value } {
+                    vals.push(value)
+                }
+            }
+        }
+    }
+    assert vals.len() == 4
+    assert vals[0] == 255
+    assert vals[1] == 15
+    assert vals[2] == 13
+    assert vals[3] == 2147483647
+}
+
+test "nested generic for-loop, synchronized, record var, yield paren, package-info, and import module.Foo" {
+    let log = javac.util.Log.new()
+    let src = """
+        @Deprecated
+        package foo;
+        import module.Foo;
+        class T {
+            void m(Object lock, int x) {
+                int record = 5;
+                record = record + 1;
+                synchronized (lock) {
+                    int[][] a = new int[3][];
+                    int r = switch (x) {
+                        case 1 -> { yield (x + 1); }
+                        default -> 0;
+                    };
+                    for (java.util.Map<String, java.util.List<Integer>> map = null; map != null; ) {}
+                }
+            }
+        }
+        """
+    let toks = tokenize(0, src, mut log)
+    let pool = javac.tree.AstPool.new()
+    let unit = parse_unit(0, "T.java", move toks, mut pool, mut log)
+    assert !log.has_errors()
+    assert unit.package_name == .Some("foo")
+    assert unit.package_annotations.len() == 1
+    assert unit.imports.len() == 1 && !unit.imports[0].is_module && unit.imports[0].path == "module.Foo"
+}
+
+test "parse_member recovers cleanly without infinite loop on invalid tokens" {
+    let log = javac.util.Log.new()
+    let src = "class Broken { return; 123 ) int ok() { return 1; } }"
+    let toks = tokenize(0, src, mut log)
+    let pool = javac.tree.AstPool.new()
+    let _ = parse_unit(0, "Broken.java", move toks, mut pool, mut log)
+    assert log.has_errors()
+    assert pool.type_decls.len() == 1
+}
+
+test "new int[3][] preserves empty_dims count" {
+    let log = javac.util.Log.new()
+    let src = "class A { int[][] x = new int[3][]; }"
+    let toks = tokenize(0, src, mut log)
+    let pool = javac.tree.AstPool.new()
+    let _ = parse_unit(0, "A.java", move toks, mut pool, mut log)
+    assert !log.has_errors()
+    if pool.type_decls[0].members[0] is .Field { decl } {
+        if decl.decls[0].init is .Some(eid) {
+            if pool.exprs[eid.raw.to_u64()].kind is .NewArray { dims, empty_dims, .. } {
+                assert dims.len() == 1 && empty_dims == 1
+                return
+            }
+        }
+    }
+    assert false
 }

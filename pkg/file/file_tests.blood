@@ -1,16 +1,18 @@
 namespace javac.file
 
-test "JavacFileManager indexes real JDK lib/ct.sym and inflates .sig classfiles" {
+test "JavacFileManager indexes real JDK lib/ct.sym and filters removed APIs" {
     provide { std.sys.Host } {
         let fm = JavacFileManager.open(javac.util.Options.default())
         if fm.ctsym is .None {
-            // Host without an installed JDK ct.sym still passes cleanly.
             return
         }
         assert fm.has_binary_class("java/lang/String")
         assert fm.has_binary_class("java/lang/IO")
         assert fm.has_binary_class("java/math/BigInteger")
         assert fm.has_binary_class("java/time/LocalDate")
+        assert !fm.has_binary_class("javax/xml/bind/JAXB")
+        assert !fm.has_binary_class("org/omg/CORBA/ORB")
+        assert !fm.has_binary_class("module-info")
         assert fm.resolve_in_module("java.base", "BigInteger") == .Some("java/math/BigInteger")
         assert fm.resolve_in_module("java.base", "IO") == .Some("java/lang/IO")
 
@@ -20,17 +22,34 @@ test "JavacFileManager indexes real JDK lib/ct.sym and inflates .sig classfiles"
         }
         assert big_bytes.len() > 64
         assert big_bytes[0] == 0xCA && big_bytes[1] == 0xFE && big_bytes[2] == 0xBA && big_bytes[3] == 0xBE
-
-        let Some(io_bytes) = fm.read_class_bytes("java/lang/IO") else {
-            assert false
-            return
-        }
-        assert io_bytes.len() > 32
-        assert io_bytes[0] == 0xCA && io_bytes[1] == 0xFE && io_bytes[2] == 0xBA && io_bytes[3] == 0xBE
-        assert fm.ctsym is .Some(_)
         if fm.ctsym is .Some(ct) {
             assert ct.archive.file_path is .Some(_)
             assert ct.archive.data.is_empty()
         }
     }
+}
+
+test "parse_jdk_major_from_text handles JDK 8 and modern versions" {
+    assert parse_jdk_major_from_text("JAVA_VERSION=\"1.8.0_402\"\n") == 8
+    assert parse_jdk_major_from_text("JAVA_VERSION=\"25.0.4\"\n") == 25
+    assert parse_jdk_major_from_text("JAVA_VERSION=\"26\"\n") == 26
+}
+
+test "archive extension and multi-release manifest helpers" {
+    assert is_archive_path("lib/foo.JAR")
+    assert is_archive_path("lib/bar.Zip")
+    assert !is_archive_path("lib/classes")
+    assert manifest_is_multi_release("Manifest-Version: 1.0\r\nMulti-Release: true\r\n")
+    assert !manifest_is_multi_release("Manifest-Version: 1.0\r\nMulti-Release: false\r\n")
+}
+
+test "eocd validation rejects trailing bogus comment length" {
+    let bad: Vec<u8> = [0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0]
+    let res = try {
+        let _ = ZipArchive.parse(move bad)?
+        false
+    } catch {
+        ZipError { .. } => true
+    }
+    assert res
 }

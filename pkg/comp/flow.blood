@@ -201,10 +201,12 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
             let s_then = st.clone_state()
             flow_stmt(then_branch, pool, mut s_then, mut log)
             union_into(mut st.mutated, s_then.mutated)
+            union_into(mut st.assigned_once, s_then.assigned_once)
             if else_branch is .Some(eb) {
                 let s_else = st.clone_state()
                 flow_stmt(eb, pool, mut s_else, mut log)
                 union_into(mut st.mutated, s_else.mutated)
+                union_into(mut st.assigned_once, s_else.assigned_once)
                 if s_then.alive && s_else.alive {
                     st.assigned = intersect_sets(s_then.assigned, s_else.assigned)
                     st.alive = true
@@ -225,6 +227,7 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
             let bs = st.clone_state()
             flow_stmt(body, pool, mut bs, mut log)
             union_into(mut st.mutated, bs.mutated)
+            union_into(mut st.assigned_once, bs.assigned_once)
             if is_const_true && !contains_break(body, pool) {
                 st.alive = false
             }
@@ -243,6 +246,7 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
             flow_stmt(body, pool, mut bs, mut log)
             for u in update { flow_expr(u, pool, mut bs, mut log) }
             union_into(mut st.mutated, bs.mutated)
+            union_into(mut st.assigned_once, bs.assigned_once)
             if cond is .None && !contains_break(body, pool) {
                 st.alive = false
             }
@@ -259,6 +263,7 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
             }
             flow_stmt(body, pool, mut bs, mut log)
             union_into(mut st.mutated, bs.mutated)
+            union_into(mut st.assigned_once, bs.assigned_once)
         }
         .Switch { selector, cases } => {
             flow_expr(selector, pool, mut st, mut log)
@@ -277,6 +282,7 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
                     flow_stmt(s, pool, mut cs, mut log)
                 }
                 union_into(mut st.mutated, cs.mutated)
+                union_into(mut st.assigned_once, cs.assigned_once)
                 if cs.alive { all_terminate = false }
             }
             if has_default && all_terminate && !any_break {
@@ -304,6 +310,7 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
             let try_st = st.clone_state()
             flow_stmt(body, pool, mut try_st, mut log)
             union_into(mut st.mutated, try_st.mutated)
+            union_into(mut st.assigned_once, try_st.assigned_once)
             let merged_alive = try_st.alive
             let merged_assigned = try_st.assigned.clone()
             for c in catches {
@@ -316,6 +323,7 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
                 }
                 flow_stmt(c.body, pool, mut cs, mut log)
                 union_into(mut st.mutated, cs.mutated)
+                union_into(mut st.assigned_once, cs.assigned_once)
                 if cs.alive {
                     if merged_alive {
                         merged_assigned = intersect_sets(merged_assigned, cs.assigned)
@@ -332,6 +340,7 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
                 fs.alive = true
                 flow_stmt(fb, pool, mut fs, mut log)
                 union_into(mut st.mutated, fs.mutated)
+                union_into(mut st.assigned_once, fs.assigned_once)
                 union_into(mut st.assigned, fs.assigned)
                 if !fs.alive { st.alive = false }
             }
@@ -343,6 +352,10 @@ priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: Flow
         .Labeled { body, .. } => flow_stmt(body, pool, mut st, mut log)
         .ExplicitCtorCall { args, .. } => {
             for a in args { flow_expr(a, pool, mut st, mut log) }
+        }
+        .Synchronized { lock, body } => {
+            flow_expr(lock, pool, mut st, mut log)
+            flow_stmt(body, pool, mut st, mut log)
         }
     }
 }

@@ -8,3 +8,4 @@ upstream/
 *.o
 *.obj
 /blood26javac
+/blood26java

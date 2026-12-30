@@ -242,6 +242,13 @@ pub fn compute_bridge_methods(
                 }
                 let cdesc = javac.code.method_descriptor(cm.param_types, cm.return_type)
                 if cdesc == adesc { continue }
+                let same_params = for i in 0..am.param_types.len() {
+                    if cm.param_types[i] != am.param_types[i] { break false }
+                } else { true }
+                let has_gen_override = am.gen_sig is .Some(_) || asym.class_sig is .Some(_)
+                if !same_params && !has_gen_override {
+                    continue
+                }
                 let compat = for i in 0..am.param_types.len() {
                     if cm.param_types[i] != am.param_types[i] {
                         if !(cm.param_types[i].is_reference() && am.param_types[i].is_reference()) {
@@ -250,7 +257,11 @@ pub fn compute_bridge_methods(
                     }
                 } else { true }
                 if !compat { continue }
-                if cm.return_type != am.return_type {
+                if same_params {
+                    if !(cm.return_type.is_reference() && am.return_type.is_reference()) {
+                        continue
+                    }
+                } else if cm.return_type != am.return_type {
                     if !(cm.return_type.is_reference() && am.return_type.is_reference()) {
                         continue
                     }

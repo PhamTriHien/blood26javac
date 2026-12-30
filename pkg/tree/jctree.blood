@@ -140,7 +140,7 @@ pub enum ExprKind {
     ArrayAccess { target: ExprId, index: ExprId }
     Call { callee: Option<ExprId>, name: str, args: Vec<ExprId>, type_args: Vec<TypeId> = [] }
     NewObject { ty: TypeId, args: Vec<ExprId>, anon_body: Option<u32> = .None }
-    NewArray { elem_ty: TypeId, dims: Vec<ExprId>, init: Vec<ExprId> }
+    NewArray { elem_ty: TypeId, dims: Vec<ExprId>, empty_dims: u32 = 0, init: Vec<ExprId> }
     ArrayInit { elems: Vec<ExprId> }
     SwitchExpr { selector: ExprId, cases: Vec<SwitchCase> }
     Lambda { params: Vec<LambdaParam>, body_expr: Option<ExprId>, body_stmt: Option<StmtId> }
@@ -191,6 +191,7 @@ pub enum StmtKind {
     Labeled { label: str, body: StmtId }
     ExplicitCtorCall { is_this: bool, args: Vec<ExprId> }
     LocalType { type_idx: u32 }
+    Synchronized { lock: ExprId, body: StmtId }
 }
 
 pub struct StmtNode {
@@ -251,6 +252,7 @@ pub struct ConstructorDecl {
     pub params: Vec<Param>
     pub throws_types: Vec<TypeId>
     pub body: StmtId
+    pub is_compact: bool = false
     pub span: javac.util.Span
 }
 
@@ -320,6 +322,7 @@ pub struct CompilationUnit {
     pub file_id: u32
     pub file_name: str
     pub package_name: Option<str>
+    pub package_annotations: Vec<Annotation> = []
     pub imports: Vec<ImportDecl>
     pub type_indices: Vec<u32>
     pub is_compact_source: bool

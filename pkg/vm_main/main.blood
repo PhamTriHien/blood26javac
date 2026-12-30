@@ -1,0 +1,152 @@
+namespace vm.main
+
+pub const VM_VERSION_STRING: str = "blood26java 26.2.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn split_cp(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() { return out }
+    if raw.contains(";") {
+        for part in raw.split(";") {
+            let t = part.trim()
+            if !t.is_empty() { out.push(move t) }
+        }
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == ':' {
+            let is_drive = i == start + 1 && is_ascii_alpha(raw.byte(start)) && i + 1 < n && (raw.byte(i + 1) == '\\' || raw.byte(i + 1) == '/')
+            if !is_drive {
+                let seg = raw[start..i].trim()
+                if !seg.is_empty() { out.push(move seg) }
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    if start < n {
+        let tail = raw[start..n].trim()
+        if !tail.is_empty() { out.push(move tail) }
+    }
+    out
+}
+
+priv fn read_manifest_main_class(jar_path: str) -> Option<str> needs { std.sys.Fs } {
+    let z = try {
+        javac.file.ZipArchive.open_jar_filtered(jar_path, ".class")?
+    } catch {
+        javac.file.ZipError { .. } => { return .None }
+    }
+    let Some(bytes) = z.read_entry_fs("META-INF/MANIFEST.MF") else { return .None }
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.lines() {
+        let tr = line.trim()
+        if tr.starts_with("Main-Class:") {
+            let val = tr[11..tr.len()].trim()
+            if !val.is_empty() { return .Some(val) }
+        }
+    }
+    .None
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn usage_text() -> str {
+    """
+    Usage: blood26java [options] <MainClass> [args...]
+           blood26java [options] -jar <app.jar> [args...]
+    Options:
+      -cp, -classpath <path>   Classpath entries (.jar archives, dir/*, or directories)
+      -jar <file.jar>          Execute Main-Class declared in META-INF/MANIFEST.MF
+      --gc-stats               Print heap allocation, GC cycle, and instruction counts
+      -version, --version      Print runtime version information
+      -h, --help               Print this help message
+    """
+}
+
+pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let cp_raw: Vec<str> = []
+    let jar_file: Option<str> = .None
+    let main_class: Option<str> = .None
+    let prog_args: Vec<str> = []
+    let show_help = false
+    let show_version = false
+    let gc_stats = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if main_class is .Some(_) || jar_file is .Some(_) {
+            prog_args.push(a.clone())
+            i += 1
+        } else if a == "-h" || a == "-help" || a == "--help" {
+            show_help = true; i += 1
+        } else if a == "-version" || a == "--version" || a == "-V" {
+            show_version = true; i += 1
+        } else if a == "--gc-stats" {
+            gc_stats = true; i += 1
+        } else if a == "-cp" || a == "-classpath" || a == "--class-path" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: $a requires a classpath argument")
+                return 2
+            }
+            for e in split_cp(args[i + 1]) { cp_raw.push(e.clone()) }
+            i += 2
+        } else if a == "-jar" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: -jar requires a jar file path")
+                return 2
+            }
+            jar_file = .Some(args[i + 1].clone())
+            cp_raw.push(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option '$a'")
+            return 2
+        } else {
+            main_class = .Some(a.clone())
+            i += 1
+        }
+    }
+
+    if show_version { write_stdout("$VM_VERSION_STRING\n"); return 0 }
+    if show_help || (main_class is .None && jar_file is .None) {
+        write_stdout(usage_text())
+        return if show_help { 0 } else { 2 }
+    }
+
+    if cp_raw.is_empty() { cp_raw.push(".") }
+    let target_main: str = match jar_file {
+        .Some(jf) => match read_manifest_main_class(jf) {
+            .Some(mc) => mc
+            .None => {
+                std.sys.Stdio.eprintln("error: no Main-Class manifest attribute in '$jf'")
+                return 1
+            }
+        }
+        .None => main_class ?? ""
+    }
+
+    let entries = javac.file.open_classpath_entries(cp_raw)
+    let vm = vm.exec.Vm.new(move entries, 26, true, 4096)
+    let res = vm.run_main(target_main.replace(".", "/"), prog_args)
+    if !res.stderr.is_empty() { std.sys.Stdio.eprintln(res.stderr) }
+    if gc_stats {
+        std.sys.Stdio.eprintln("[blood26java] insns=${res.instructions_executed} allocs=${res.total_allocs} gc_runs=${res.gc_runs}")
+    }
+    res.exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_vm_cli(std.os.args())
+    }
+}

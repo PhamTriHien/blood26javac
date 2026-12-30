@@ -1,5 +1,7 @@
 namespace javac.util
 
+pub const NO_FILE_ID: u32 = 0xFFFF_FFFFu32
+
 /// Byte-offset span inside a single `.java` compilation unit (`Position.java`).
 @derive(Copy, Eq, Show)
 pub struct Span {
@@ -9,7 +11,7 @@ pub struct Span {
 }
 
 pub fn Span.empty() -> Span {
-    Span { file_id: 0, start: 0, end: 0 }
+    Span { file_id: NO_FILE_ID, start: 0, end: 0 }
 }
 
 pub fn Span.new(file_id: u32, start: u32, end: u32) -> Span {
@@ -17,6 +19,8 @@ pub fn Span.new(file_id: u32, start: u32, end: u32) -> Span {
 }
 
 pub fn Span.merge(a: Span, b: Span) -> Span {
+    if a.file_id == NO_FILE_ID { return b }
+    if b.file_id == NO_FILE_ID { return a }
     let lo = if a.start < b.start { a.start } else { b.start }
     let hi = if a.end > b.end { a.end } else { b.end }
     Span { file_id: a.file_id, start: lo, end: hi }
@@ -36,13 +40,27 @@ pub struct LineMap {
 }
 
 pub fn LineMap.new(file_name: str, source: str) -> LineMap {
-    let starts: Vec<u32> = [0]
-    let i: u64 = 0
+    let i: u64 = if source.len() >= 3 && source.byte(0) == 0xEFu8 && source.byte(1) == 0xBBu8 && source.byte(2) == 0xBFu8 {
+        3
+    } else {
+        0
+    }
+    let starts: Vec<u32> = [i.to_u32()]
     while i < source.len() {
-        if source.byte(i) == '\n' {
-            starts.push((i + 1).to_u32())
+        let b = source.byte(i)
+        if b == '\r' {
+            if i + 1 < source.len() && source.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            starts.push(i.to_u32())
+        } else if b == '\n' {
+            i += 1
+            starts.push(i.to_u32())
+        } else {
+            i += 1
         }
-        i += 1
     }
     LineMap {
         file_name: file_name.clone(),
@@ -62,8 +80,17 @@ pub fn LineMap.locate(m: LineMap, offset: u32) -> LineCol {
             hi = mid
         }
     }
-    let line_start = m.line_starts[lo]
-    let col = if offset >= line_start { offset - line_start + 1 } else { 1 }
+    let line_start = m.line_starts[lo].to_u64()
+    let off = offset.to_u64()
+    let limit = if off <= m.source.len() { off } else { m.source.len() }
+    let col: u32 = 1
+    let cur = line_start
+    while cur < limit {
+        if (m.source.byte(cur) & 0xC0u8) != 0x80u8 {
+            col += 1
+        }
+        cur += 1
+    }
     LineCol { line: (lo + 1).to_u32(), col }
 }
 

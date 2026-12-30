@@ -287,6 +287,10 @@ priv fn scan_capture_stmt(
         .ExplicitCtorCall { args, .. } => {
             for a in args { scan_capture_expr(a, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
         }
+        .Synchronized { lock, body } => {
+            scan_capture_expr(lock, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_stmt(body, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        }
     }
 }
 

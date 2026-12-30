@@ -11,5 +11,8 @@ Workspace {
         "pkg/processing",
         "pkg/api",
         "pkg/main",
+        "pkg/vm_runtime",
+        "pkg/vm_exec",
+        "pkg/vm_main",
     ]
 }

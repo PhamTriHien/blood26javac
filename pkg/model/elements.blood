@@ -211,24 +211,57 @@ pub fn Types.from_program(prog: javac.code.TypedProgram) -> Types {
     Types { symbols: prog.symbols.clone() }
 }
 
+priv fn is_class_subtype_of(symbols: javac.code.SymbolTable, sub: str, sup: str) -> bool {
+    if sup == "java/lang/Object" || sub == sup { return true }
+    let work: Vec<str> = [sub.clone()]
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(sub.clone())
+    let qi: u64 = 0
+    while qi < work.len() && qi < 512 {
+        let cur = work[qi].clone()
+        qi += 1
+        let Some(ci) = symbols.find_class(cur) else { continue }
+        let s = symbols.classes[ci.to_u64()]
+        if s.super_name == sup { return true }
+        if !s.super_name.is_empty() && !visited.contains(s.super_name) {
+            let _ = visited.insert(s.super_name.clone())
+            work.push(s.super_name.clone())
+        }
+        for ifc in s.interfaces {
+            if ifc == sup { return true }
+            if !visited.contains(ifc) {
+                let _ = visited.insert(ifc.clone())
+                work.push(ifc.clone())
+            }
+        }
+    }
+    false
+}
+
 pub fn Types.is_subtype(types: Types, sub: TypeMirror, sup: TypeMirror) -> bool {
     if sub.sem == sup.sem { return true }
     if sub.sem is .Null && sup.sem.is_reference() { return true }
     match (sub.sem, sup.sem) {
         (.Class { internal_name: a }, .Class { internal_name: b }) => {
-            if b == "java/lang/Object" || a == b { return true }
-            let cur = a.clone()
-            let d: u32 = 0
-            while d < 32 {
-                let Some(ci) = types.symbols.find_class(cur) else { break }
-                let s = types.symbols.classes[ci.to_u64()]
-                for ifc in s.interfaces { if ifc == b { return true } }
-                if s.super_name == b { return true }
-                if s.super_name == "java/lang/Object" || s.super_name == cur { break }
-                cur = s.super_name.clone()
-                d += 1
+            is_class_subtype_of(types.symbols, a, b)
+        }
+        (.PrimArray { dims: sd, .. }, .Class { internal_name: b }) => {
+            b == "java/lang/Object" || b == "java/lang/Cloneable" || b == "java/io/Serializable" || (sd > 0 && false)
+        }
+        (.ClassArray { dims: sd, .. }, .Class { internal_name: b }) => {
+            b == "java/lang/Object" || b == "java/lang/Cloneable" || b == "java/io/Serializable" || (sd > 0 && false)
+        }
+        (.ClassArray { internal_name: sa, dims: sd }, .ClassArray { internal_name: sb, dims: td }) => {
+            if sd == td {
+                is_class_subtype_of(types.symbols, sa, sb)
+            } else if sd > td {
+                sb == "java/lang/Object" || sb == "java/lang/Cloneable" || sb == "java/io/Serializable"
+            } else {
+                false
             }
-            false
+        }
+        (.PrimArray { dims: sd, .. }, .ClassArray { internal_name: sb, dims: td }) => {
+            sd > td && (sb == "java/lang/Object" || sb == "java/lang/Cloneable" || sb == "java/io/Serializable")
         }
         (.Prim { prim: sp }, .Prim { prim: tp }) => javac.code.is_widening_primitive(sp, tp)
         _ => false

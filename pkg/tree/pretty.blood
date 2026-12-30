@@ -18,6 +18,26 @@ priv fn write_flags(mut out: std.bytes.Bytes, flags: u64) {
     if javac.code.has_flag(flags, javac.code.FLAG_NON_SEALED) { out.push_str("non-sealed ") }
 }
 
+priv fn write_escaped_scalar(cp: u32, quote: u8, mut out: std.bytes.Bytes) {
+    if cp == 10u32 { out.push_str("\\n") }
+    else if cp == 13u32 { out.push_str("\\r") }
+    else if cp == 9u32 { out.push_str("\\t") }
+    else if cp == 8u32 { out.push_str("\\b") }
+    else if cp == 12u32 { out.push_str("\\f") }
+    else if cp == 92u32 { out.push_str("\\\\") }
+    else if cp == quote.to_u32() { out.push_byte('\\'); out.push_byte(quote) }
+    else { let _ = out.push_scalar(cp) }
+}
+
+priv fn write_escaped_str(s: str, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        write_escaped_scalar(dec.c, '"', mut out)
+        i += dec.len
+    }
+}
+
 priv fn write_expr(pool: AstPool, eid: ExprId, mut out: std.bytes.Bytes) {
     let node = pool.exprs[eid.raw.to_u64()]
     match node.kind {
@@ -25,9 +45,9 @@ priv fn write_expr(pool: AstPool, eid: ExprId, mut out: std.bytes.Bytes) {
         .LongLit { value } => { out.push_i64(value); out.push_byte('L') }
         .FloatLit { value } => { out.push_str(std.text.show(value)); out.push_byte('f') }
         .DoubleLit { value } => out.push_str(std.text.show(value))
-        .CharLit { value } => { out.push_byte('\''); let _ = out.push_scalar(value); out.push_byte('\'') }
+        .CharLit { value } => { out.push_byte('\''); write_escaped_scalar(value, '\'', mut out); out.push_byte('\'') }
         .BoolLit { value } => out.push_str(if value { "true" } else { "false" })
-        .StringLit { value } => { out.push_byte('"'); out.push_str(value); out.push_byte('"') }
+        .StringLit { value } => { out.push_byte('"'); write_escaped_str(value, mut out); out.push_byte('"') }
         .NullLit => out.push_str("null")
         .Ident { name } => out.push_str(name)
         .This => out.push_str("this")
@@ -96,12 +116,15 @@ priv fn write_expr(pool: AstPool, eid: ExprId, mut out: std.bytes.Bytes) {
             out.push_byte(')')
             if anon_body is .Some(_) { out.push_str(" { /* anonymous */ }") }
         }
-        .NewArray { elem_ty, dims, init } => {
+        .NewArray { elem_ty, dims, empty_dims, init } => {
             out.push_str("new "); out.push_str(format_type_node(pool, elem_ty))
             if !dims.is_empty() {
                 for d in dims { out.push_byte('['); write_expr(pool, d, mut out); out.push_byte(']') }
+                for _ in 0..empty_dims { out.push_str("[]") }
             } else {
-                out.push_str("[] { ")
+                let rank: u32 = if empty_dims > 0 { empty_dims } else { 1 }
+                for _ in 0..rank { out.push_str("[]") }
+                out.push_str(" { ")
                 for i in 0..init.len() { if i > 0 { out.push_str(", ") }; write_expr(pool, init[i], mut out) }
                 out.push_str(" }")
             }
@@ -218,6 +241,10 @@ priv fn write_stmt(pool: AstPool, sid: StmtId, depth: u32, mut out: std.bytes.By
             for i in 0..args.len() { if i > 0 { out.push_str(", ") }; write_expr(pool, args[i], mut out) }
             out.push_str(");\n")
         }
+        .Synchronized { lock, body } => {
+            write_indent(mut out, depth); out.push_str("synchronized ("); write_expr(pool, lock, mut out); out.push_str(")\n")
+            write_stmt(pool, body, depth, mut out)
+        }
     }
 }
 
@@ -322,8 +349,18 @@ priv fn write_type_decl(pool: AstPool, tidx: u32, depth: u32, mut out: std.bytes
                 out.push_str(decl.name); out.push_byte('(')
                 for i in 0..decl.params.len() {
                     if i > 0 { out.push_str(", ") }
-                    out.push_str(format_type_node(pool, decl.params[i].ty))
-                    if decl.params[i].is_varargs { out.push_str("...") }
+                    if decl.params[i].is_varargs {
+                        let ptn = pool.types[decl.params[i].ty.raw.to_u64()]
+                        if ptn.kind is .Array { elem, dims } {
+                            out.push_str(format_type_node(pool, elem))
+                            if dims > 1 { for _ in 0..(dims - 1) { out.push_str("[]") } }
+                        } else {
+                            out.push_str(format_type_node(pool, decl.params[i].ty))
+                        }
+                        out.push_str("...")
+                    } else {
+                        out.push_str(format_type_node(pool, decl.params[i].ty))
+                    }
                     out.push_byte(' '); out.push_str(decl.params[i].name)
                 }
                 out.push_byte(')')
@@ -333,13 +370,17 @@ priv fn write_type_decl(pool: AstPool, tidx: u32, depth: u32, mut out: std.bytes
             }
             .Constructor { decl } => {
                 write_indent(mut out, depth + 1); write_flags(mut out, decl.flags)
-                out.push_str(decl.name); out.push_byte('(')
-                for i in 0..decl.params.len() {
-                    if i > 0 { out.push_str(", ") }
-                    out.push_str(format_type_node(pool, decl.params[i].ty))
-                    out.push_byte(' '); out.push_str(decl.params[i].name)
+                out.push_str(decl.name)
+                if !decl.is_compact {
+                    out.push_byte('(')
+                    for i in 0..decl.params.len() {
+                        if i > 0 { out.push_str(", ") }
+                        out.push_str(format_type_node(pool, decl.params[i].ty))
+                        out.push_byte(' '); out.push_str(decl.params[i].name)
+                    }
+                    out.push_byte(')')
                 }
-                out.push_str(")\n")
+                out.push_byte('\n')
                 write_stmt(pool, decl.body, depth + 1, mut out)
             }
             .InitBlock { decl } => {
@@ -355,6 +396,7 @@ priv fn write_type_decl(pool: AstPool, tidx: u32, depth: u32, mut out: std.bytes
 /// Port of `com.sun.tools.javac.tree.Pretty`: reconstruct formatted Java 26 source from `AstPool`.
 pub fn pretty_print_unit(pool: AstPool, unit: CompilationUnit) -> str {
     let out = std.bytes.Bytes.new()
+    write_annotations(pool, unit.package_annotations, 0, mut out)
     if unit.package_name is .Some(pkg) {
         out.push_str("package "); out.push_str(pkg); out.push_str(";\n\n")
     }

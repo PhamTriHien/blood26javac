@@ -124,7 +124,13 @@ pub fn compile_annotations(
                 }
             }
         }
-        let vis = is_runtime_visible_annotation(internal, runtime_visible_set)
+        let vis = is_runtime_visible_annotation(internal, runtime_visible_set) || (
+            if st.find_class(internal) is .Some(ci) {
+                st.classes[ci.to_u64()].has_runtime_retention
+            } else {
+                false
+            }
+        )
         out.push(javac.code.CompiledAnnotation {
             type_desc: "L$internal;",
             visible: vis,

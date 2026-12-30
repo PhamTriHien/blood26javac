@@ -1,0 +1,78 @@
+namespace vm.runtime
+
+/// Tagged 64-bit runtime value stored in JVM operand stacks, locals, fields, and reference arrays.
+@derive(Copy)
+pub enum JvmVal {
+    Int { v: i32 }
+    Long { v: i64 }
+    Float { v: f32 }
+    Double { v: f64 }
+    Ref { id: u32 }
+    Null
+}
+
+pub fn JvmVal.as_int(val: JvmVal) -> i32 {
+    match val {
+        .Int { v } => v
+        .Long { v } => v.to_i32()
+        .Float { v } => v.to_i32()
+        .Double { v } => v.to_i32()
+        _ => 0
+    }
+}
+
+pub fn JvmVal.as_long(val: JvmVal) -> i64 {
+    match val {
+        .Long { v } => v
+        .Int { v } => v.to_i64()
+        .Float { v } => v.to_i64()
+        .Double { v } => v.to_i64()
+        _ => 0i64
+    }
+}
+
+pub fn JvmVal.as_float(val: JvmVal) -> f32 {
+    match val {
+        .Float { v } => v
+        .Double { v } => v.to_f32()
+        .Int { v } => v.to_f32()
+        .Long { v } => v.to_f32()
+        _ => 0.0f32
+    }
+}
+
+pub fn JvmVal.as_double(val: JvmVal) -> f64 {
+    match val {
+        .Double { v } => v
+        .Float { v } => v.to_f64()
+        .Int { v } => v.to_f64()
+        .Long { v } => v.to_f64()
+        _ => 0.0
+    }
+}
+
+pub fn JvmVal.is_null(val: JvmVal) -> bool {
+    val is .Null
+}
+
+pub fn JvmVal.is_wide(val: JvmVal) -> bool {
+    val is .Long { .. } || val is .Double { .. }
+}
+
+pub fn JvmVal.ref_eq(a: JvmVal, b: JvmVal) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Ref { id: x }, .Ref { id: y }) => x == y
+        _ => false
+    }
+}
+
+pub fn default_val_for_desc(desc: str) -> JvmVal {
+    if desc.is_empty() { return .Null }
+    let b = desc.byte(0)
+    if b == 'Z' || b == 'B' || b == 'S' || b == 'C' || b == 'I' { .Int { v: 0 } }
+    else if b == 'J' { .Long { v: 0i64 } }
+    else if b == 'F' { .Float { v: 0.0f32 } }
+    else if b == 'D' { .Double { v: 0.0 } }
+    else { .Null }
+}

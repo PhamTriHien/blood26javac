@@ -56,6 +56,58 @@ pub enum AnnoElementVal {
     ArrayVal { items: Vec<AnnoElementVal> }
 }
 
+/// Decoded JVMS Constant Pool entry used by `ClassReader`, `blood26javac`, and `blood26java`.
+pub enum CpConst {
+    Empty
+    Utf8 { val: str }
+    Int { val: i32 }
+    Float { val: f32 }
+    Long { val: i64 }
+    Double { val: f64 }
+    Class { name: str }
+    StringConst { val: str }
+    FieldRef { owner: str, name: str, desc: str }
+    MethodRef { owner: str, name: str, desc: str }
+    InterfaceMethodRef { owner: str, name: str, desc: str }
+    NameAndType { name: str, desc: str }
+    MethodHandle { ref_kind: u8, owner: str, name: str, desc: str }
+    MethodType { desc: str }
+    InvokeDynamic { bsm_idx: u16, name: str, desc: str }
+    Dynamic { bsm_idx: u16, name: str, desc: str }
+    Module { name: str }
+    Package { name: str }
+}
+
+@derive(Eq, Show)
+pub struct BinaryExceptionHandler {
+    pub start_pc: u16
+    pub end_pc: u16
+    pub handler_pc: u16
+    pub catch_type: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct BinaryLineNumber {
+    pub start_pc: u16
+    pub line_number: u16
+}
+
+@derive(Eq, Show)
+pub struct BinaryInnerClass {
+    pub inner_class: str
+    pub outer_class: str
+    pub inner_name: str
+    pub access_flags: u16
+}
+
+pub struct BinaryBootstrapMethod {
+    pub ref_kind: u8
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub args: Vec<u16>
+}
+
 @derive(Eq, Show)
 pub struct CompiledAnnotation {
     pub type_desc: str
@@ -143,6 +195,8 @@ pub struct BinaryField {
     pub name: str
     pub descriptor: str
     pub signature: Option<str> = .None
+    pub constant_value: Option<AnnoElementVal> = .None
+    pub runtime_annotations: Vec<CompiledAnnotation> = []
 }
 
 /// Decoded binary method from a JVM `.class` or JDK `ct.sym` `.sig` file.
@@ -155,6 +209,10 @@ pub struct BinaryMethod {
     pub code_bytes: Vec<u8>
     pub has_stack_map: bool
     pub signature: Option<str> = .None
+    pub exception_handlers: Vec<BinaryExceptionHandler> = []
+    pub line_numbers: Vec<BinaryLineNumber> = []
+    pub exceptions: Vec<str> = []
+    pub runtime_annotations: Vec<CompiledAnnotation> = []
 }
 
 /// Decoded binary JVM class produced by `javac.jvm.ClassReader`.
@@ -174,6 +232,12 @@ pub struct BinaryClass {
     pub record_components: Vec<BinaryField>
     pub signature: Option<str> = .None
     pub module_name: Option<str> = .None
+    pub source_file: Option<str> = .None
+    pub runtime_annotations: Vec<CompiledAnnotation> = []
+    pub has_runtime_retention: bool = false
+    pub inner_classes: Vec<BinaryInnerClass> = []
+    pub cp_entries: Vec<CpConst> = []
+    pub bootstrap_methods: Vec<BinaryBootstrapMethod> = []
 }
 
 pub struct FieldSymbol {
@@ -231,6 +295,8 @@ pub struct ClassSymbol {
     pub enclosing_method: Option<(str, str)> = .None
     pub captured_vars: Vec<(str, SemType)> = []
     pub has_outer_this: bool = false
+    pub has_runtime_retention: bool = false
+    pub next_anon_seq: u32 = 0
 }
 
 /// Compiler symbol table (`com.sun.tools.javac.code.Symtab`) storing both
@@ -251,6 +317,38 @@ pub fn SymbolTable.new() -> SymbolTable {
 
 pub fn SymbolTable.find_class(st: SymbolTable, internal_name: str) -> Option<u32> {
     st.by_internal.lookup(internal_name)
+}
+
+/// Compute the least upper bound superclass internal name of `a` and `b` using `st`.
+pub fn SymbolTable.common_superclass(st: SymbolTable, a: str, b: str) -> str {
+    if a == b { return a.clone() }
+    if a.is_empty() || b.is_empty() || a == "java/lang/Object" || b == "java/lang/Object" {
+        return "java/lang/Object"
+    }
+    let ancestors: Set<str> = Set.new()
+    let cur = a.clone()
+    let d: u32 = 0
+    while d < 64 {
+        let _ = ancestors.insert(cur.clone())
+        if cur == "java/lang/Object" { break }
+        let Some(ci) = st.find_class(cur) else { break }
+        let nxt = st.classes[ci.to_u64()].super_name.clone()
+        if nxt.is_empty() || nxt == cur { break }
+        cur = move nxt
+        d += 1
+    }
+    let cur_b = b.clone()
+    let db: u32 = 0
+    while db < 64 {
+        if ancestors.contains(cur_b) { return cur_b }
+        if cur_b == "java/lang/Object" { break }
+        let Some(ci) = st.find_class(cur_b) else { break }
+        let nxt = st.classes[ci.to_u64()].super_name.clone()
+        if nxt.is_empty() || nxt == cur_b { break }
+        cur_b = move nxt
+        db += 1
+    }
+    "java/lang/Object"
 }
 
 priv fn simple_from_internal(internal_name: str) -> (str, str) {
@@ -400,6 +498,7 @@ pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -
         type_params: move cls_tparams,
         signature: bc.signature.clone(),
         class_sig: move class_sig,
+        has_runtime_retention: bc.has_runtime_retention,
     })
     cidx
 }

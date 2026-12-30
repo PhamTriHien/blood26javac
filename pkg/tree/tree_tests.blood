@@ -1,0 +1,90 @@
+namespace javac.tree
+
+test "pretty_print_unit escapes strings/chars, formats varargs, synchronized, empty_dims, and compact record ctor" {
+    let sp = javac.util.Span.empty()
+    let pool = AstPool.new()
+
+    let str_ty = pool.add_type(TypeNode { kind: .Named { name: "String", type_args: [] }, span: sp })
+    let int_ty = pool.add_type(TypeNode { kind: .Primitive { prim: .Int }, span: sp })
+    let void_ty = pool.add_type(TypeNode { kind: .Primitive { prim: .Void }, span: sp })
+    let obj_ty = pool.add_type(TypeNode { kind: .Named { name: "Object", type_args: [] }, span: sp })
+
+    let esc_str = pool.add_expr(ExprNode { kind: .StringLit { value: "a\nb\"c\\d" }, span: sp })
+    let esc_char = pool.add_expr(ExprNode { kind: .CharLit { value: 39u32 }, span: sp })
+    let dim_two = pool.add_expr(ExprNode { kind: .IntLit { value: 2 }, span: sp })
+    let new_arr = pool.add_expr(ExprNode {
+        kind: .NewArray { elem_ty: int_ty, dims: [dim_two], empty_dims: 1, init: [] },
+        span: sp,
+    })
+    let lock_id = pool.add_expr(ExprNode { kind: .Ident { name: "lock" }, span: sp })
+    let body_empty = pool.add_stmt(StmtNode { kind: .Block { stmts: [] }, span: sp })
+    let sync_stmt = pool.add_stmt(StmtNode { kind: .Synchronized { lock: lock_id, body: body_empty }, span: sp })
+    let s1 = pool.add_stmt(StmtNode { kind: .LocalVar { flags: 0, ty: str_ty, decls: [VarDeclarator { name: "s", is_unnamed: false, extra_dims: 0, init: .Some(esc_str), span: sp }] }, span: sp })
+    let s2 = pool.add_stmt(StmtNode { kind: .LocalVar { flags: 0, ty: int_ty, decls: [VarDeclarator { name: "c", is_unnamed: false, extra_dims: 0, init: .Some(esc_char), span: sp }] }, span: sp })
+    let s3 = pool.add_stmt(StmtNode { kind: .Expr { expr: new_arr }, span: sp })
+    let mbody = pool.add_stmt(StmtNode { kind: .Block { stmts: [s1, s2, s3, sync_stmt] }, span: sp })
+
+    let va_param = Param { flags: 0, ty: str_ty, name: "args", is_unnamed: false, is_varargs: true, span: sp }
+    let lock_param = Param { flags: 0, ty: obj_ty, name: "lock", is_unnamed: false, is_varargs: false, span: sp }
+    let method = Member.Method {
+        decl: MethodDecl {
+            flags: javac.code.FLAG_PUBLIC,
+            annotations: [],
+            type_params: [],
+            return_ty: void_ty,
+            name: "run",
+            params: [lock_param, va_param],
+            throws_types: [],
+            body: .Some(mbody),
+            span: sp,
+        },
+    }
+    let rec_comp = Param { flags: 0, ty: int_ty, name: "x", is_unnamed: false, is_varargs: false, span: sp }
+    let compact_ctor = Member.Constructor {
+        decl: ConstructorDecl {
+            flags: javac.code.FLAG_PUBLIC,
+            annotations: [],
+            name: "Box",
+            params: [],
+            throws_types: [],
+            body: body_empty,
+            is_compact: true,
+            span: sp,
+        },
+    }
+    let td_idx = pool.add_type_decl(TypeDecl {
+        kind: .Record,
+        flags: javac.code.FLAG_PUBLIC,
+        annotations: [],
+        name: "Box",
+        is_compact: false,
+        type_params: [],
+        record_components: [rec_comp],
+        extends_types: [],
+        implements_types: [],
+        permits_types: [],
+        enum_constants: [],
+        members: [compact_ctor, method],
+        nested_types: [],
+        span: sp,
+    })
+
+    let unit = CompilationUnit {
+        file_id: 0,
+        file_name: "Box.java",
+        package_name: .Some("demo"),
+        imports: [],
+        type_indices: [td_idx],
+        is_compact_source: false,
+    }
+    let printed = pretty_print_unit(pool, unit)
+    assert printed.contains("public record Box(int x)")
+    assert printed.contains("public Box\n")
+    assert !printed.contains("public Box(")
+    assert printed.contains("String... args")
+    assert !printed.contains("String[]... args")
+    assert printed.contains("\"a\\nb\\\"c\\\\d\"")
+    assert printed.contains("'\\''")
+    assert printed.contains("new int[2][]")
+    assert printed.contains("synchronized (lock)")
+}

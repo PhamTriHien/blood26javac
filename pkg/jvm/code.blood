@@ -30,6 +30,8 @@ pub struct Code {
     pub frames: Vec<StackMapFrame>
     pub last_line: u16
     pub object_cp: u16
+    pub cp_to_class: Map<u16, str> = Map.new()
+    pub super_map: Map<str, str> = Map.new()
 }
 
 pub fn Code.new(init_locals: Vec<VType>) -> Code {
@@ -52,6 +54,26 @@ pub fn Code.new(init_locals: Vec<VType>) -> Code {
 
 pub fn Code.set_object_cp(mut cb: Code, obj_cp: u16) {
     cb.object_cp = obj_cp
+}
+
+pub fn Code.register_class_cp(mut cb: Code, cp_idx: u16, internal_name: str) {
+    cb.cp_to_class.insert(cp_idx, internal_name.clone())
+}
+
+pub fn Code.set_hierarchy(mut cb: Code, cp: PoolWriter, super_map: Map<str, str>) {
+    cb.super_map = super_map.clone()
+    for i in 0..cp.entries.len() {
+        if cp.entries[i] is .Class { name_idx } {
+            if name_idx > 0 {
+                let ni = name_idx.to_u64() - 1
+                if ni < cp.entries.len() {
+                    if cp.entries[ni] is .Utf8 { text } {
+                        cb.cp_to_class.insert((i + 1).to_u16(), text.clone())
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn vtype_of_sem(ty: javac.code.SemType, mut cp: PoolWriter) -> VType {
@@ -91,27 +113,73 @@ priv fn compress_locals(slots: Vec<VType>) -> Vec<VType> {
     out
 }
 
-priv fn merge_vtype(a: VType, b: VType, object_cp: u16) -> VType {
+priv fn lub_class_name(a: str, b: str, super_map: Map<str, str>) -> str {
+    if a == b { return a.clone() }
+    if a.is_empty() || b.is_empty() || a == "java/lang/Object" || b == "java/lang/Object" {
+        return "java/lang/Object"
+    }
+    let ancs: Set<str> = Set.new()
+    let cur = a.clone()
+    let d: u32 = 0
+    while d < 64 {
+        let _ = ancs.insert(cur.clone())
+        if cur == "java/lang/Object" { break }
+        let Some(nxt) = super_map.lookup(cur) else { break }
+        if nxt.is_empty() || nxt == cur { break }
+        cur = move nxt
+        d += 1
+    }
+    let cb = b.clone()
+    let db: u32 = 0
+    while db < 64 {
+        if ancs.contains(cb) { return cb }
+        if cb == "java/lang/Object" { break }
+        let Some(nxt) = super_map.lookup(cb) else { break }
+        if nxt.is_empty() || nxt == cb { break }
+        cb = move nxt
+        db += 1
+    }
+    "java/lang/Object"
+}
+
+priv fn merge_vtype_ctx(a: VType, b: VType, object_cp: u16, cp_to_class: Map<u16, str>, super_map: Map<str, str>) -> VType {
     if a == b { return a }
     if a is .Null && (b is .Object { .. }) { return b }
     if b is .Null && (a is .Object { .. }) { return a }
-    if (a is .Object { .. }) && (b is .Object { .. }) && object_cp > 0 {
-        return .Object { class_cp_idx: object_cp }
+    match (a, b) {
+        (.Object { class_cp_idx: ca }, .Object { class_cp_idx: cb }) => {
+            if cp_to_class.lookup(ca) is .Some(na) {
+                if cp_to_class.lookup(cb) is .Some(nb) {
+                    let lub = lub_class_name(na, nb, super_map)
+                    if lub == na { return a }
+                    if lub == nb { return b }
+                    // Find existing cp index matching `lub` if present
+                    let found_cp: Option<u16> = .None
+                    cp_to_class.for_each(|k, v| {
+                        if v == lub { found_cp = .Some(k) }
+                    })
+                    if found_cp is .Some(idx) {
+                        return .Object { class_cp_idx: idx }
+                    }
+                }
+            }
+            if object_cp > 0 { .Object { class_cp_idx: object_cp } } else { .Top }
+        }
+        _ => .Top
     }
-    .Top
 }
 
-priv fn merge_locals(a: Vec<VType>, b: Vec<VType>, object_cp: u16) -> Vec<VType> {
+priv fn merge_locals_ctx(a: Vec<VType>, b: Vec<VType>, object_cp: u16, cp_to_class: Map<u16, str>, super_map: Map<str, str>) -> Vec<VType> {
     let n = if a.len() < b.len() { a.len() } else { b.len() }
     let out: Vec<VType> = Vec.with_capacity<VType>(n)
-    for i in 0..n { out.push(merge_vtype(a[i], b[i], object_cp)) }
+    for i in 0..n { out.push(merge_vtype_ctx(a[i], b[i], object_cp, cp_to_class, super_map)) }
     out
 }
 
-priv fn merge_stacks(a: Vec<VType>, b: Vec<VType>, object_cp: u16) -> Vec<VType> {
+priv fn merge_stacks_ctx(a: Vec<VType>, b: Vec<VType>, object_cp: u16, cp_to_class: Map<u16, str>, super_map: Map<str, str>) -> Vec<VType> {
     let n = if a.len() < b.len() { a.len() } else { b.len() }
     let out: Vec<VType> = Vec.with_capacity<VType>(n)
-    for i in 0..n { out.push(merge_vtype(a[i], b[i], object_cp)) }
+    for i in 0..n { out.push(merge_vtype_ctx(a[i], b[i], object_cp, cp_to_class, super_map)) }
     out
 }
 
@@ -172,12 +240,12 @@ priv fn Code.record_incoming(mut cb: Code, lbl: u32) {
     let cur_l = cb.local_slots.clone()
     let cur_s = cb.stack_types.clone()
     if cb.labels[li].incoming_locals is .Some(prev_l) {
-        cb.labels[li].incoming_locals = .Some(merge_locals(prev_l, cur_l, cb.object_cp))
+        cb.labels[li].incoming_locals = .Some(merge_locals_ctx(prev_l, cur_l, cb.object_cp, cb.cp_to_class, cb.super_map))
     } else {
         cb.labels[li].incoming_locals = .Some(move cur_l)
     }
     if cb.labels[li].incoming_stack is .Some(prev_s) {
-        cb.labels[li].incoming_stack = .Some(merge_stacks(prev_s, cur_s, cb.object_cp))
+        cb.labels[li].incoming_stack = .Some(merge_stacks_ctx(prev_s, cur_s, cb.object_cp, cb.cp_to_class, cb.super_map))
     } else {
         cb.labels[li].incoming_stack = .Some(move cur_s)
     }
@@ -231,8 +299,8 @@ pub fn Code.mark_label(mut cb: Code, lbl: u32) {
             if cb.labels[li].incoming_stack is .Some(inc_s) { cb.stack_types = inc_s.clone() }
             cb.reachable = true
         } else {
-            if cb.labels[li].incoming_locals is .Some(inc_l) { cb.local_slots = merge_locals(cb.local_slots, inc_l, cb.object_cp) }
-            if cb.labels[li].incoming_stack is .Some(inc_s) { cb.stack_types = merge_stacks(cb.stack_types, inc_s, cb.object_cp) }
+            if cb.labels[li].incoming_locals is .Some(inc_l) { cb.local_slots = merge_locals_ctx(cb.local_slots, inc_l, cb.object_cp, cb.cp_to_class, cb.super_map) }
+            if cb.labels[li].incoming_stack is .Some(inc_s) { cb.stack_types = merge_stacks_ctx(cb.stack_types, inc_s, cb.object_cp, cb.cp_to_class, cb.super_map) }
         }
         cb.frames.push(StackMapFrame { pc, locals: compress_locals(cb.local_slots), stack: cb.stack_types.clone() })
     }
@@ -298,29 +366,52 @@ pub fn Code.emit_ldc_class(mut cb: Code, internal_name: str, mut cp: PoolWriter)
     cb.push_vtype(.Object { class_cp_idx: cp.add_class("java/lang/Class") })
 }
 
+pub fn Code.emit_iinc(mut cb: Code, slot: u16, delta: i32) {
+    if slot <= 255 && delta >= -128 && delta <= 127 {
+        cb.code.push_byte(OP_IINC)
+        cb.code.push_byte(slot.to_u8())
+        cb.code.push_byte(delta.to_u8())
+    } else {
+        cb.code.push_byte(OP_WIDE)
+        cb.code.push_byte(OP_IINC)
+        cb.code.push_u16_be(slot)
+        cb.code.push_u16_be(delta.to_u16())
+    }
+}
+
 pub fn Code.emit_load(mut cb: Code, slot: u16, ty: javac.code.SemType, mut cp: PoolWriter) {
     match ty {
         .Prim { prim } => match prim {
             .Boolean | .Byte | .Short | .Char | .Int => {
-                if slot <= 3 { cb.code.push_byte(OP_ILOAD_0 + slot.to_u8()) } else { cb.code.push_byte(OP_ILOAD); cb.code.push_byte(slot.to_u8()) }
+                if slot <= 3 { cb.code.push_byte(OP_ILOAD_0 + slot.to_u8()) }
+                else if slot <= 255 { cb.code.push_byte(OP_ILOAD); cb.code.push_byte(slot.to_u8()) }
+                else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_ILOAD); cb.code.push_u16_be(slot) }
                 cb.push_vtype(.Integer)
             }
             .Long => {
-                if slot <= 3 { cb.code.push_byte(OP_LLOAD_0 + slot.to_u8()) } else { cb.code.push_byte(OP_LLOAD); cb.code.push_byte(slot.to_u8()) }
+                if slot <= 3 { cb.code.push_byte(OP_LLOAD_0 + slot.to_u8()) }
+                else if slot <= 255 { cb.code.push_byte(OP_LLOAD); cb.code.push_byte(slot.to_u8()) }
+                else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_LLOAD); cb.code.push_u16_be(slot) }
                 cb.push_vtype(.Long)
             }
             .Float => {
-                if slot <= 3 { cb.code.push_byte(OP_FLOAD_0 + slot.to_u8()) } else { cb.code.push_byte(OP_FLOAD); cb.code.push_byte(slot.to_u8()) }
+                if slot <= 3 { cb.code.push_byte(OP_FLOAD_0 + slot.to_u8()) }
+                else if slot <= 255 { cb.code.push_byte(OP_FLOAD); cb.code.push_byte(slot.to_u8()) }
+                else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_FLOAD); cb.code.push_u16_be(slot) }
                 cb.push_vtype(.Float)
             }
             .Double => {
-                if slot <= 3 { cb.code.push_byte(OP_DLOAD_0 + slot.to_u8()) } else { cb.code.push_byte(OP_DLOAD); cb.code.push_byte(slot.to_u8()) }
+                if slot <= 3 { cb.code.push_byte(OP_DLOAD_0 + slot.to_u8()) }
+                else if slot <= 255 { cb.code.push_byte(OP_DLOAD); cb.code.push_byte(slot.to_u8()) }
+                else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_DLOAD); cb.code.push_u16_be(slot) }
                 cb.push_vtype(.Double)
             }
             .Void => ()
         }
         _ => {
-            if slot <= 3 { cb.code.push_byte(OP_ALOAD_0 + slot.to_u8()) } else { cb.code.push_byte(OP_ALOAD); cb.code.push_byte(slot.to_u8()) }
+            if slot <= 3 { cb.code.push_byte(OP_ALOAD_0 + slot.to_u8()) }
+            else if slot <= 255 { cb.code.push_byte(OP_ALOAD); cb.code.push_byte(slot.to_u8()) }
+            else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_ALOAD); cb.code.push_u16_be(slot) }
             if slot == 0 && !cb.local_slots.is_empty() && (cb.local_slots[0] is .UninitializedThis) {
                 cb.push_vtype(.UninitializedThis)
             } else {
@@ -336,21 +427,31 @@ pub fn Code.emit_store(mut cb: Code, slot: u16, ty: javac.code.SemType, mut cp: 
     match ty {
         .Prim { prim } => match prim {
             .Boolean | .Byte | .Short | .Char | .Int => {
-                if slot <= 3 { cb.code.push_byte(OP_ISTORE_0 + slot.to_u8()) } else { cb.code.push_byte(OP_ISTORE); cb.code.push_byte(slot.to_u8()) }
+                if slot <= 3 { cb.code.push_byte(OP_ISTORE_0 + slot.to_u8()) }
+                else if slot <= 255 { cb.code.push_byte(OP_ISTORE); cb.code.push_byte(slot.to_u8()) }
+                else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_ISTORE); cb.code.push_u16_be(slot) }
             }
             .Long => {
-                if slot <= 3 { cb.code.push_byte(OP_LSTORE_0 + slot.to_u8()) } else { cb.code.push_byte(OP_LSTORE); cb.code.push_byte(slot.to_u8()) }
+                if slot <= 3 { cb.code.push_byte(OP_LSTORE_0 + slot.to_u8()) }
+                else if slot <= 255 { cb.code.push_byte(OP_LSTORE); cb.code.push_byte(slot.to_u8()) }
+                else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_LSTORE); cb.code.push_u16_be(slot) }
             }
             .Float => {
-                if slot <= 3 { cb.code.push_byte(OP_FSTORE_0 + slot.to_u8()) } else { cb.code.push_byte(OP_FSTORE); cb.code.push_byte(slot.to_u8()) }
+                if slot <= 3 { cb.code.push_byte(OP_FSTORE_0 + slot.to_u8()) }
+                else if slot <= 255 { cb.code.push_byte(OP_FSTORE); cb.code.push_byte(slot.to_u8()) }
+                else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_FSTORE); cb.code.push_u16_be(slot) }
             }
             .Double => {
-                if slot <= 3 { cb.code.push_byte(OP_DSTORE_0 + slot.to_u8()) } else { cb.code.push_byte(OP_DSTORE); cb.code.push_byte(slot.to_u8()) }
+                if slot <= 3 { cb.code.push_byte(OP_DSTORE_0 + slot.to_u8()) }
+                else if slot <= 255 { cb.code.push_byte(OP_DSTORE); cb.code.push_byte(slot.to_u8()) }
+                else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_DSTORE); cb.code.push_u16_be(slot) }
             }
             .Void => ()
         }
         _ => {
-            if slot <= 3 { cb.code.push_byte(OP_ASTORE_0 + slot.to_u8()) } else { cb.code.push_byte(OP_ASTORE); cb.code.push_byte(slot.to_u8()) }
+            if slot <= 3 { cb.code.push_byte(OP_ASTORE_0 + slot.to_u8()) }
+            else if slot <= 255 { cb.code.push_byte(OP_ASTORE); cb.code.push_byte(slot.to_u8()) }
+            else { cb.code.push_byte(OP_WIDE); cb.code.push_byte(OP_ASTORE); cb.code.push_u16_be(slot) }
         }
     }
 }

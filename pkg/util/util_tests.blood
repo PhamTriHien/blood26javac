@@ -1,0 +1,48 @@
+namespace javac.util
+
+test "span_empty_and_merge_use_sentinel" {
+    let e = Span.empty()
+    assert e.file_id == NO_FILE_ID
+    let s = Span.new(2, 10, 20)
+    assert Span.merge(e, s) == s
+    assert Span.merge(s, e) == s
+    let s2 = Span.new(2, 5, 12)
+    assert Span.merge(s, s2) == Span.new(2, 5, 20)
+}
+
+test "linemap_lf_crlf_cr_utf8_bom" {
+    let lm = LineMap.new("A.java", "a\r\nb\rc\néx")
+    assert lm.locate(0) == LineCol { line: 1, col: 1 }
+    assert lm.locate(3) == LineCol { line: 2, col: 1 }
+    assert lm.locate(5) == LineCol { line: 3, col: 1 }
+    // 'é' is 2 UTF-8 bytes at offset 7..9, so 'x' at offset 9 is column 2
+    assert lm.locate(9) == LineCol { line: 4, col: 2 }
+
+    let bom_src = "\u{FEFF}hi\nthere"
+    let bom_lm = LineMap.new("Bom.java", bom_src)
+    assert bom_lm.locate(3) == LineCol { line: 1, col: 1 }
+    assert bom_lm.line_text(1) == "hi"
+    assert bom_lm.line_text(2) == "there"
+}
+
+test "log_empty_span_not_attributed_to_file0" {
+    let log = Log.new()
+    log.error(Span.empty(), "global failure")
+    let maps: Vec<LineMap> = [LineMap.new("First.java", "class First {}")]
+    let text = log.format_all(maps)
+    assert !text.contains("First.java")
+    assert text.contains("error: global failure")
+}
+
+test "convert_mutf8_roundtrip_and_nul" {
+    let enc = encode_mutf8("a\u{0000}b")
+    assert enc.len() == 4
+    assert enc[1] == 0xC0u8 && enc[2] == 0x80u8
+    let dec = decode_mutf8(enc)
+    assert dec.len() == 3
+    assert dec.byte(0) == 'a' && dec.byte(1) == 0 && dec.byte(2) == 'b'
+
+    let emoji = "hi😀"
+    let e2 = encode_mutf8(emoji)
+    assert decode_mutf8(e2) == emoji
+}

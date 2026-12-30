@@ -36,7 +36,7 @@ priv fn skip_ws_and_comments(mut s: Scanner, mut log: javac.util.Log) {
             s.pos += 1
         } else if b == '/' && s.peek_at(1) == '/' {
             s.pos += 2
-            while !s.eof() && s.peek() != '\n' { s.pos += 1 }
+            while !s.eof() && s.peek() != '\n' && s.peek() != '\r' { s.pos += 1 }
         } else if b == '/' && s.peek_at(1) == '*' {
             let start = s.pos
             s.pos += 2
@@ -115,7 +115,7 @@ priv fn strip_text_block_indent(raw: str) -> str {
     for idx in 0..lines.len() {
         let line = lines[idx]
         let ws: u64 = 0
-        while ws < line.len() && (line.byte(ws) == ' ' || line.byte(ws) == '\t') { ws += 1 }
+        while ws < line.len() && (line.byte(ws) == ' ' || line.byte(ws) == '\t' || line.byte(ws) == 12) { ws += 1 }
         if ws != line.len() || idx == last_idx {
             if ws < min_indent { min_indent = ws }
         }
@@ -128,7 +128,7 @@ priv fn strip_text_block_indent(raw: str) -> str {
         let line = lines[idx]
         let start = if min_indent < line.len() { min_indent } else { line.len() }
         let end = line.len()
-        while end > start && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '\t') { end -= 1 }
+        while end > start && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '\t' || line.byte(end - 1) == 12) { end -= 1 }
         if start < end { out.push_str_range(line, start, end - start) }
     }
     out.to_str() ?? ""
@@ -136,7 +136,7 @@ priv fn strip_text_block_indent(raw: str) -> str {
 
 priv fn scan_text_block(mut s: Scanner, mut log: javac.util.Log, start: u64) -> Token {
     s.pos += 3
-    while !s.eof() && (s.peek() == ' ' || s.peek() == '\t') { s.pos += 1 }
+    while !s.eof() && (s.peek() == ' ' || s.peek() == '\t' || s.peek() == 12) { s.pos += 1 }
     if s.eof() {
         log.error(s.make_span(start, s.pos), "unclosed text block")
         return Token { kind: .Error, text: "", span: s.make_span(start, s.pos) }
@@ -238,21 +238,39 @@ priv fn scan_char(mut s: Scanner, mut log: javac.util.Log, start: u64) -> Token 
 
 priv fn scan_number(mut s: Scanner, mut log: javac.util.Log, start: u64) -> Token {
     let is_float = false
+    let is_hex = false
+    let is_bin = false
     if s.peek() == '0' && (s.peek_at(1) == 'x' || s.peek_at(1) == 'X') {
+        is_hex = true
         s.pos += 2
         while !s.eof() && (is_hex_digit(s.peek()) || s.peek() == '_') { s.pos += 1 }
+        if !s.eof() && s.peek() == '.' {
+            is_float = true
+            s.pos += 1
+            while !s.eof() && (is_hex_digit(s.peek()) || s.peek() == '_') { s.pos += 1 }
+        }
+        if !s.eof() && (s.peek() == 'p' || s.peek() == 'P') {
+            is_float = true
+            s.pos += 1
+            if !s.eof() && (s.peek() == '+' || s.peek() == '-') { s.pos += 1 }
+            if s.eof() || !is_ascii_digit(s.peek()) {
+                log.error(s.make_span(start, s.pos), "malformed hex floating-point exponent")
+            }
+            while !s.eof() && (is_ascii_digit(s.peek()) || s.peek() == '_') { s.pos += 1 }
+        }
     } else if s.peek() == '0' && (s.peek_at(1) == 'b' || s.peek_at(1) == 'B') {
+        is_bin = true
         s.pos += 2
         while !s.eof() && (s.peek() == '0' || s.peek() == '1' || s.peek() == '_') { s.pos += 1 }
     } else {
         while !s.eof() && (is_ascii_digit(s.peek()) || s.peek() == '_') { s.pos += 1 }
-        if !s.eof() && s.peek() == '.' && is_ascii_digit(s.peek_at(1)) {
-            is_float = true
-            s.pos += 1
-            while !s.eof() && (is_ascii_digit(s.peek()) || s.peek() == '_') { s.pos += 1 }
-        } else if !s.eof() && s.peek() == '.' && (s.peek_at(1) == 'f' || s.peek_at(1) == 'F' || s.peek_at(1) == 'd' || s.peek_at(1) == 'D' || s.peek_at(1) == 'e' || s.peek_at(1) == 'E') {
-            is_float = true
-            s.pos += 1
+        if !s.eof() && s.peek() == '.' {
+            let after_dot = s.peek_at(1)
+            if is_ascii_digit(after_dot) || (after_dot != '.' && !is_ident_start(after_dot)) || after_dot == 'e' || after_dot == 'E' || after_dot == 'f' || after_dot == 'F' || after_dot == 'd' || after_dot == 'D' {
+                is_float = true
+                s.pos += 1
+                while !s.eof() && (is_ascii_digit(s.peek()) || s.peek() == '_') { s.pos += 1 }
+            }
         }
         if !s.eof() && (s.peek() == 'e' || s.peek() == 'E') {
             is_float = true
@@ -265,8 +283,8 @@ priv fn scan_number(mut s: Scanner, mut log: javac.util.Log, start: u64) -> Toke
         }
     }
     let kind: TokenKind = if !s.eof() && (s.peek() == 'l' || s.peek() == 'L') { s.pos += 1; .LongLit }
-    else if !s.eof() && (s.peek() == 'f' || s.peek() == 'F') { s.pos += 1; .FloatLit }
-    else if !s.eof() && (s.peek() == 'd' || s.peek() == 'D') { s.pos += 1; .DoubleLit }
+    else if (!is_bin && (!is_hex || is_float)) && !s.eof() && (s.peek() == 'f' || s.peek() == 'F') { s.pos += 1; .FloatLit }
+    else if (!is_bin && (!is_hex || is_float)) && !s.eof() && (s.peek() == 'd' || s.peek() == 'D') { s.pos += 1; .DoubleLit }
     else if is_float { .DoubleLit }
     else { .IntLit }
 

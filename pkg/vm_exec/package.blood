@@ -1,0 +1,11 @@
+Package {
+    name: "vm.exec"
+    version: "26.2.0"
+    deps: [
+        Dep { name: "javac.util" }
+        Dep { name: "javac.code" }
+        Dep { name: "javac.file" }
+        Dep { name: "javac.jvm" }
+        Dep { name: "vm.runtime" }
+    ]
+}

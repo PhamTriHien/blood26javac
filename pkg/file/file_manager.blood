@@ -1,22 +1,74 @@
 namespace javac.file
 
+/// Single ordered `-classpath` entry (preserving exact left-to-right shadowing order).
+pub enum ClasspathEntry {
+    Dir { path: str }
+    Jar { archive: ZipArchive, is_multi_release: bool }
+}
+
 /// Port of `com.sun.tools.javac.file.JavacFileManager` backing on-demand binary class loading
-/// from JDK `lib/ct.sym`, `-classpath` `.jar`/`.zip` archives, and class directories.
+/// from JDK `lib/ct.sym`, `-classpath` `.jar`/`.zip` archives (including MR-JARs), and class directories.
 pub struct JavacFileManager {
     pub ctsym: Option<CtSymIndex>
-    pub jar_archives: Vec<ZipArchive>
-    pub class_dirs: Vec<str>
+    pub classpath_entries: Vec<ClasspathEntry>
+    pub target_release: u16
 }
 
 pub fn JavacFileManager.empty() -> JavacFileManager {
     JavacFileManager {
         ctsym: .None,
-        jar_archives: [],
-        class_dirs: [],
+        classpath_entries: [],
+        target_release: 26,
     }
 }
 
-priv fn parse_jdk_major_from_release(jdk_home: str) -> u16 needs { std.sys.Fs } {
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let sl = s.len()
+    let su = suffix.len()
+    if sl < su { return false }
+    let base = sl - su
+    for i in 0..su {
+        if ascii_lower_byte(s.byte(base + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_archive_path(p: str) -> bool {
+    ends_with_ascii_ci(p, ".jar") || ends_with_ascii_ci(p, ".zip")
+}
+
+pub fn manifest_is_multi_release(text: str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() >= 18 && ascii_lower_byte(trimmed.byte(0)) == 'm' {
+            if ends_with_ascii_ci(trimmed, "true") && trimmed.contains(":") {
+                let colon = trimmed.find(":") ?? 0
+                let key = trimmed[0..colon].trim()
+                if key.len() == 13 && ends_with_ascii_ci(key, "multi-release") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_multi_release_jar(z: ZipArchive) -> bool needs { std.sys.Fs } {
+    if z.read_entry_fs("META-INF/MANIFEST.MF") is .Some(bytes) {
+        let text = std.text.from_utf8_lossy(bytes)
+        return manifest_is_multi_release(text)
+    }
+    false
+}
+
+/// Parse JDK major version from a JEP 220 `release` file (correctly mapping JDK 8 `1.8.0_*` -> `8`).
+pub fn parse_jdk_major_from_release(jdk_home: str) -> u16 needs { std.sys.Fs } {
     let rel_path = std.path.join(jdk_home, "release")
     let text_opt: Option<str> = try {
         let txt = std.sys.Fs.read_text(rel_path)?
@@ -26,22 +78,35 @@ priv fn parse_jdk_major_from_release(jdk_home: str) -> u16 needs { std.sys.Fs } 
         std.Malformed { .. } => .None
     }
     let Some(text) = text_opt else { return 0 }
+    parse_jdk_major_from_text(text)
+}
+
+pub fn parse_jdk_major_from_text(text: str) -> u16 {
     for line in text.lines() {
         if line.starts_with("JAVA_VERSION=\"") {
             let start: u64 = 14
             let end = start
-            while end < line.len() {
-                let b = line.byte(end)
-                if b >= '0' && b <= '9' {
-                    end += 1
-                } else {
-                    break
-                }
+            while end < line.len() && line.byte(end) >= '0' && line.byte(end) <= '9' {
+                end += 1
             }
             if end > start {
                 let major: u64 = std.num.parse_u64(line[start..end]) catch {
                     std.Malformed { .. } => 0
                     std.Overflow { .. } => 0
+                }
+                if major == 1 && end + 1 < line.len() && line.byte(end) == '.' {
+                    let s2 = end + 1
+                    let e2 = s2
+                    while e2 < line.len() && line.byte(e2) >= '0' && line.byte(e2) <= '9' {
+                        e2 += 1
+                    }
+                    if e2 > s2 {
+                        let minor: u64 = std.num.parse_u64(line[s2..e2]) catch {
+                            std.Malformed { .. } => 0
+                            std.Overflow { .. } => 0
+                        }
+                        if minor > 0 { return minor.to_u16() }
+                    }
                 }
                 return major.to_u16()
             }
@@ -120,8 +185,53 @@ priv fn find_ct_sym_path(system_jdk: Option<str>, target_release: u16) -> Option
     if ok { .Some(move ct) } else { .None }
 }
 
+priv fn push_jar_entry(mut entries: Vec<ClasspathEntry>, path: str) needs { std.sys.Fs } {
+    let parsed: Option<ZipArchive> = try {
+        let z = ZipArchive.open_jar_filtered(path, ".class")?
+        .Some(move z)
+    } catch {
+        ZipError { .. } => .None
+    }
+    if parsed is .Some(z) {
+        let is_mr = is_multi_release_jar(z)
+        entries.push(.Jar { archive: move z, is_multi_release: is_mr })
+    }
+}
+
+/// Expand a classpath list (supporting `dir/*` wildcards and preserving left-to-right order).
+pub fn open_classpath_entries(cp: Vec<str>) -> Vec<ClasspathEntry> needs { std.sys.Fs } {
+    let entries: Vec<ClasspathEntry> = []
+    for entry in cp {
+        if entry == "*" || entry.ends_with("/*") || entry.ends_with("\\*") {
+            let dir = if entry == "*" {
+                "."
+            } else {
+                entry[0 .. entry.len() - 2].clone()
+            }
+            let items_opt: Option<Vec<std.sys.DirEntry>> = try {
+                let items = std.sys.Fs.list(dir)?
+                .Some(move items)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if items_opt is .Some(items) {
+                for it in items {
+                    if is_archive_path(it.name) {
+                        push_jar_entry(mut entries, std.path.join(dir, it.name))
+                    }
+                }
+            }
+        } else if is_archive_path(entry) {
+            push_jar_entry(mut entries, entry)
+        } else if !entry.is_empty() {
+            entries.push(.Dir { path: entry.clone() })
+        }
+    }
+    entries
+}
+
 /// Initialize a `JavacFileManager` from `Options`, automatically indexing JDK `lib/ct.sym`
-/// and every `-classpath` `.jar` archive / directory.
+/// and every `-classpath` entry in strict left-to-right order.
 pub fn JavacFileManager.open(options: javac.util.Options) -> JavacFileManager needs { std.sys.Env, std.sys.Fs } {
     let ctsym: Option<CtSymIndex> = .None
     if find_ct_sym_path(options.system_jdk, options.release) is .Some(ct_path) {
@@ -132,73 +242,111 @@ pub fn JavacFileManager.open(options: javac.util.Options) -> JavacFileManager ne
             ZipError { .. } => .None
         }
     }
-
-    let jars: Vec<ZipArchive> = []
-    let dirs: Vec<str> = []
-    for entry in options.classpath {
-        if entry.ends_with(".jar") || entry.ends_with(".zip") {
-            let parsed: Option<ZipArchive> = try {
-                let z = ZipArchive.open_file_filtered(entry, ".class")?
-                .Some(move z)
-            } catch {
-                ZipError { .. } => .None
-            }
-            if parsed is .Some(z) {
-                jars.push(move z)
-            }
-        } else if !entry.is_empty() {
-            dirs.push(entry.clone())
-        }
-    }
-
+    let entries = open_classpath_entries(options.classpath)
     JavacFileManager {
         ctsym: move ctsym,
-        jar_archives: move jars,
-        class_dirs: move dirs,
+        classpath_entries: move entries,
+        target_release: options.release,
     }
 }
 
-/// Load raw `.class` / `.sig` bytes for an internal class name (e.g. `java/math/BigInteger` or `com/app/Util`).
+priv fn is_core_jdk_internal(internal_name: str) -> bool {
+    internal_name.starts_with("java/") || internal_name.starts_with("javax/") || internal_name.starts_with("jdk/")
+}
+
+pub fn read_class_from_jar(jar: ZipArchive, is_mr: bool, internal_name: str, target_release: u16) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if is_mr && target_release >= 9 {
+        let v = target_release
+        while v >= 9 {
+            let mr_path = "META-INF/versions/$v/$internal_name.class"
+            if jar.entries.contains(mr_path) {
+                return jar.read_entry_fs(mr_path)
+            }
+            v -= 1
+        }
+    }
+    jar.read_entry_fs("$internal_name.class")
+}
+
+pub fn has_class_in_jar(jar: ZipArchive, is_mr: bool, internal_name: str, target_release: u16) -> bool {
+    if is_mr && target_release >= 9 {
+        let v = target_release
+        while v >= 9 {
+            if jar.entries.contains("META-INF/versions/$v/$internal_name.class") {
+                return true
+            }
+            v -= 1
+        }
+    }
+    jar.entries.contains("$internal_name.class")
+}
+
+/// Load raw `.class` / `.sig` bytes honoring platform-first core packages and left-to-right `-cp`.
 pub fn JavacFileManager.read_class_bytes(fm: JavacFileManager, internal_name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let is_core = is_core_jdk_internal(internal_name)
+    if is_core {
+        if fm.ctsym is .Some(ct) {
+            if ct.read_class_bytes(internal_name) is .Some(b) {
+                return .Some(move b)
+            }
+        }
+    }
     let rel_class = "$internal_name.class"
-    // 1. User classpath directories first
-    for dir in fm.class_dirs {
-        let full = std.path.join(dir, rel_class)
-        let got: Option<Vec<u8>> = try {
-            let bytes = std.sys.Fs.read(full)?
-            .Some(move bytes)
-        } catch {
-            std.sys.IoError { .. } => .None
-        }
-        if got is .Some(b) {
-            return .Some(move b)
+    for ent in fm.classpath_entries {
+        match ent {
+            .Dir { path } => {
+                let full = std.path.join(path, rel_class)
+                let got: Option<Vec<u8>> = try {
+                    let bytes = std.sys.Fs.read(full)?
+                    .Some(move bytes)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if got is .Some(b) {
+                    return .Some(move b)
+                }
+            }
+            .Jar { archive, is_multi_release } => {
+                if read_class_from_jar(archive, is_multi_release, internal_name, fm.target_release) is .Some(b) {
+                    return .Some(move b)
+                }
+            }
         }
     }
-    // 2. User classpath JAR archives
-    for jar in fm.jar_archives {
-        if jar.read_entry_fs(rel_class) is .Some(b) {
-            return .Some(move b)
+    if !is_core {
+        if fm.ctsym is .Some(ct) {
+            return ct.read_class_bytes(internal_name)
         }
-    }
-    // 3. JDK `lib/ct.sym` platform symbols
-    if fm.ctsym is .Some(ct) {
-        return ct.read_class_bytes(internal_name)
     }
     .None
 }
 
 pub fn JavacFileManager.has_binary_class(fm: JavacFileManager, internal_name: str) -> bool needs { std.sys.Fs } {
+    let is_core = is_core_jdk_internal(internal_name)
+    if is_core {
+        if fm.ctsym is .Some(ct) {
+            if ct.has_class(internal_name) { return true }
+        }
+    }
     let rel_class = "$internal_name.class"
-    for dir in fm.class_dirs {
-        let full = std.path.join(dir, rel_class)
-        let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
-        if exists { return true }
+    for ent in fm.classpath_entries {
+        match ent {
+            .Dir { path } => {
+                let full = std.path.join(path, rel_class)
+                let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+                if exists { return true }
+            }
+            .Jar { archive, is_multi_release } => {
+                if has_class_in_jar(archive, is_multi_release, internal_name, fm.target_release) {
+                    return true
+                }
+            }
+        }
     }
-    for jar in fm.jar_archives {
-        if jar.entries.contains(rel_class) { return true }
-    }
-    if fm.ctsym is .Some(ct) {
-        if ct.has_class(internal_name) { return true }
+    if !is_core {
+        if fm.ctsym is .Some(ct) {
+            if ct.has_class(internal_name) { return true }
+        }
     }
     false
 }

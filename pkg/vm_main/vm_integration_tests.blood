@@ -1,0 +1,69 @@
+namespace vm.main
+
+priv fn compile_and_exec(src: str, main_class: str, gc_threshold: u64) -> vm.exec.VmRunResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let opts = javac.util.Options.default()
+    let inputs: Vec<javac.api.SourceInput> = [javac.api.SourceInput { file_name: "$main_class.java", source: src.clone() }]
+    let task = javac.api.CompilationTask.new(inputs, opts)
+    let cres = task.call()
+    assert cres.ok()
+    let vm = vm.exec.Vm.new([], 26, false, gc_threshold)
+    for c in cres.classes {
+        let _ = vm.loader.load_class_bytes(c.bytes)
+    }
+    vm.run_main(main_class, [])
+}
+
+test "blood26java executes core Java, 0xFF, finally unwinding, synchronized, and multianewarray directly" {
+    provide { std.sys.Host } {
+        let src = """
+            public class CoreVm {
+                static int fib(int n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+                static int withFinally() {
+                    try { return 10; } finally { System.out.println("fin"); }
+                }
+                public static void main(String[] args) {
+                    int hex = 0xFF;
+                    int[][] grid = new int[2][3];
+                    grid[1][2] = 42;
+                    Object lock = new Object();
+                    int s = 0;
+                    synchronized (lock) { s = fib(10) + grid[1][2]; }
+                    int f = withFinally();
+                    System.out.println("hex=" + hex + ",sum=" + s + ",f=" + f);
+                }
+            }
+            """
+        let res = compile_and_exec(src, "CoreVm", 4096)
+        assert res.exit_code == 0
+        assert res.stdout == "fin\nhex=255,sum=97,f=10\n"
+    }
+}
+
+test "blood26java executes record ObjectMethods, StringConcatFactory, enum static init, and Mark-Sweep GC" {
+    provide { std.sys.Host } {
+        let src = """
+            record Point(int x, int y) {}
+            enum Color {
+                RED, GREEN;
+                static int INIT = 7;
+                static { INIT = INIT + 3; }
+            }
+            public class ModernVm {
+                public static void main(String[] args) {
+                    Point p1 = new Point(3, 4);
+                    Point p2 = new Point(3, 4);
+                    int live = 0;
+                    for (int i = 0; i < 600; i++) {
+                        Point tmp = new Point(i, i + 1);
+                        if (tmp.x() == 599) live = tmp.y();
+                    }
+                    System.out.println(p1.toString() + " eq=" + p1.equals(p2) + " enum=" + Color.GREEN.name() + ":" + Color.INIT + " live=" + live);
+                }
+            }
+            """
+        let res = compile_and_exec(src, "ModernVm", 256)
+        assert res.exit_code == 0
+        assert res.gc_runs > 0
+        assert res.stdout == "Point[x=3, y=4] eq=true enum=GREEN:10 live=600\n"
+    }
+}

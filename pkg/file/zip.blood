@@ -3,9 +3,9 @@ namespace javac.file
 @derive(Copy, Eq, Show)
 pub struct ZipEntry {
     pub comp_method: u16
-    pub comp_size: u32
-    pub uncomp_size: u32
-    pub local_header_offset: u32
+    pub comp_size: u64
+    pub uncomp_size: u64
+    pub local_header_offset: u64
 }
 
 pub struct ZipError {
@@ -13,8 +13,8 @@ pub struct ZipError {
 }
 
 /// Pure-Blood ZIP/JAR/`ct.sym` archive reader backed by `std.compress.deflate.inflate_raw`.
-/// Supports both in-memory buffers (`parse`) and file-backed lazy Central Directory indexing
-/// (`open_file_filtered` + `read_entry_fs`).
+/// Supports standard ZIP and ZIP64 records, both in-memory (`parse`) and file-backed lazy
+/// Central Directory indexing (`open_file_filtered` + `read_entry_fs`).
 pub struct ZipArchive {
     pub data: Vec<u8>
     pub file_path: Option<str> = .None
@@ -33,6 +33,10 @@ priv fn u32_le(d: [u8], at: u64) -> u32 {
         (d[at + 3].to_u32() << 24)
 }
 
+priv fn u64_le(d: [u8], at: u64) -> u64 {
+    u32_le(d, at).to_u64() | (u32_le(d, at + 4).to_u64() << 32)
+}
+
 priv fn slice_ends_with(d: [u8], start: u64, end: u64, suffix: str) -> bool {
     let slen = suffix.len()
     if slen == 0 { return true }
@@ -44,6 +48,15 @@ priv fn slice_ends_with(d: [u8], start: u64, end: u64, suffix: str) -> bool {
     true
 }
 
+priv fn slice_eq_str(d: [u8], start: u64, end: u64, target: str) -> bool {
+    let tlen = target.len()
+    if end < start || (end - start) != tlen { return false }
+    for i in 0..tlen {
+        if d[start + i] != target.byte(i) { return false }
+    }
+    true
+}
+
 priv fn find_eocd_offset(d: [u8]) -> Option<u64> {
     let n = d.len()
     if n < 22 { return .None }
@@ -51,7 +64,10 @@ priv fn find_eocd_offset(d: [u8]) -> Option<u64> {
     let scan = n - 22
     loop {
         if u32_le(d, scan) == 0x06054B50u32 {
-            return .Some(scan)
+            let comment_len = u16_le(d, scan + 20).to_u64()
+            if scan + 22 + comment_len == n {
+                return .Some(scan)
+            }
         }
         if scan == min_pos {
             return .None
@@ -60,11 +76,53 @@ priv fn find_eocd_offset(d: [u8]) -> Option<u64> {
     }
 }
 
+priv fn parse_zip64_extra(
+    cd_data: [u8],
+    extra_start: u64,
+    extra_len: u64,
+    need_uncomp: bool,
+    need_comp: bool,
+    need_loc: bool,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let end = extra_start + extra_len
+    let pos = extra_start
+    while pos + 4 <= end && pos + 4 <= cd_data.len() {
+        let header_id = u16_le(cd_data, pos)
+        let sz = u16_le(cd_data, pos + 2).to_u64()
+        let body = pos + 4
+        let body_end = body + sz
+        if body_end > end || body_end > cd_data.len() {
+            break
+        }
+        if header_id == 0x0001u16 {
+            let cur = body
+            let out_u: Option<u64> = .None
+            let out_c: Option<u64> = .None
+            let out_l: Option<u64> = .None
+            if need_uncomp && cur + 8 <= body_end {
+                out_u = .Some(u64_le(cd_data, cur))
+                cur += 8
+            }
+            if need_comp && cur + 8 <= body_end {
+                out_c = .Some(u64_le(cd_data, cur))
+                cur += 8
+            }
+            if need_loc && cur + 8 <= body_end {
+                out_l = .Some(u64_le(cd_data, cur))
+            }
+            return (out_u, out_c, out_l)
+        }
+        pos = body_end
+    }
+    (.None, .None, .None)
+}
+
 priv fn parse_cd_entries(
     cd_data: [u8],
     cd_start: u64,
     cd_count: u64,
     required_suffix: str,
+    keep_manifest: bool,
 ) -> (Map<str, ZipEntry>, Vec<str>) {
     let n = cd_data.len()
     let entries: Map<str, ZipEntry> = Map.new()
@@ -76,18 +134,36 @@ priv fn parse_cd_entries(
             break
         }
         let comp_method = u16_le(cd_data, pos + 10)
-        let comp_size = u32_le(cd_data, pos + 20)
-        let uncomp_size = u32_le(cd_data, pos + 24)
+        let comp_size32 = u32_le(cd_data, pos + 20)
+        let uncomp_size32 = u32_le(cd_data, pos + 24)
         let name_len = u16_le(cd_data, pos + 28).to_u64()
         let extra_len = u16_le(cd_data, pos + 30).to_u64()
         let comment_len = u16_le(cd_data, pos + 32).to_u64()
-        let local_off = u32_le(cd_data, pos + 42)
+        let local_off32 = u32_le(cd_data, pos + 42)
         if pos + 46 + name_len > n {
             break
         }
-        if slice_ends_with(cd_data, pos + 46, pos + 46 + name_len, required_suffix) {
-            let name = std.text.from_utf8_lossy(cd_data[pos + 46 .. pos + 46 + name_len])
-            names.push(name.clone())
+        let name_start = pos + 46
+        let name_end = name_start + name_len
+        let wanted = slice_ends_with(cd_data, name_start, name_end, required_suffix)
+            || (keep_manifest && slice_eq_str(cd_data, name_start, name_end, "META-INF/MANIFEST.MF"))
+        if wanted {
+            let need_u = uncomp_size32 == 0xFFFFFFFFu32
+            let need_c = comp_size32 == 0xFFFFFFFFu32
+            let need_l = local_off32 == 0xFFFFFFFFu32
+            let comp_size = comp_size32.to_u64()
+            let uncomp_size = uncomp_size32.to_u64()
+            let local_off = local_off32.to_u64()
+            if need_u || need_c || need_l {
+                let (z_u, z_c, z_l) = parse_zip64_extra(cd_data, name_end, extra_len, need_u, need_c, need_l)
+                if z_u is .Some(v) { uncomp_size = v }
+                if z_c is .Some(v) { comp_size = v }
+                if z_l is .Some(v) { local_off = v }
+            }
+            let name = std.text.from_utf8_lossy(cd_data[name_start..name_end])
+            if !entries.contains(name) {
+                names.push(name.clone())
+            }
             entries.insert(move name, ZipEntry {
                 comp_method,
                 comp_size,
@@ -95,17 +171,18 @@ priv fn parse_cd_entries(
                 local_header_offset: local_off,
             })
         }
-        pos += 46 + name_len + extra_len + comment_len
+        pos = name_end + extra_len + comment_len
         parsed += 1
     }
     (move entries, move names)
 }
 
-priv fn inflate_entry_payload(comp_method: u16, slice: [u8], uncomp_size: u32) -> Option<Vec<u8>> {
+priv fn inflate_entry_payload(comp_method: u16, slice: [u8], uncomp_size: u64) -> Option<Vec<u8>> {
     if comp_method == 0 {
         .Some(slice.to_vec())
     } else if comp_method == 8 {
-        let cap = uncomp_size.to_u64() + 64
+        let max_cap: u64 = 256u64 * 1024u64 * 1024u64
+        let cap = if uncomp_size > max_cap { max_cap } else { uncomp_size + 64 }
         try {
             let inflated = std.compress.deflate.inflate_raw(slice, cap)?
             .Some(move inflated)
@@ -122,7 +199,26 @@ priv fn inflate_entry_payload(comp_method: u16, slice: [u8], uncomp_size: u32) -
     }
 }
 
-/// Parse a ZIP/JAR/ct.sym archive from raw bytes by scanning EOCD and Central Directory.
+priv fn resolve_zip64_cd_bounds(
+    buf: [u8],
+    rel_eocd: u64,
+    cd_count: u64,
+    cd_size: u64,
+    cd_offset: u64,
+) -> Option<(u64, u64, u64)> {
+    if cd_count != 0xFFFFu64 && cd_size != 0xFFFFFFFFu64 && cd_offset != 0xFFFFFFFFu64 {
+        return .Some((cd_count, cd_size, cd_offset))
+    }
+    if rel_eocd < 20 { return .None }
+    let loc_pos = rel_eocd - 20
+    if u32_le(buf, loc_pos) != 0x07064B50u32 { return .None }
+    let eocd64_off = u64_le(buf, loc_pos + 8)
+    if eocd64_off + 56 > buf.len() { return .None }
+    if u32_le(buf, eocd64_off) != 0x06064B50u32 { return .None }
+    .Some((u64_le(buf, eocd64_off + 32), u64_le(buf, eocd64_off + 40), u64_le(buf, eocd64_off + 48)))
+}
+
+/// Parse a ZIP/JAR/ct.sym archive from raw bytes by scanning EOCD/ZIP64-EOCD and Central Directory.
 pub fn ZipArchive.parse(move data: Vec<u8>) -> ZipArchive fails { ZipError } {
     if data.len() < 22 {
         fail ZipError { message: "archive too small for ZIP EOCD" }
@@ -130,9 +226,13 @@ pub fn ZipArchive.parse(move data: Vec<u8>) -> ZipArchive fails { ZipError } {
     let Some(eocd_pos) = find_eocd_offset(data) else {
         fail ZipError { message: "missing ZIP End-Of-Central-Directory signature" }
     }
-    let cd_count = u16_le(data, eocd_pos + 10).to_u64()
-    let cd_offset = u32_le(data, eocd_pos + 16).to_u64()
-    let (entries, names) = parse_cd_entries(data, cd_offset, cd_count, "")
+    let raw_count = u16_le(data, eocd_pos + 10).to_u64()
+    let raw_size = u32_le(data, eocd_pos + 12).to_u64()
+    let raw_off = u32_le(data, eocd_pos + 16).to_u64()
+    let Some((cd_count, _cd_size, cd_offset)) = resolve_zip64_cd_bounds(data, eocd_pos, raw_count, raw_size, raw_off) else {
+        fail ZipError { message: "invalid ZIP64 End-Of-Central-Directory record" }
+    }
+    let (entries, names) = parse_cd_entries(data, cd_offset, cd_count, "", false)
     ZipArchive {
         data: move data,
         file_path: .None,
@@ -141,10 +241,7 @@ pub fn ZipArchive.parse(move data: Vec<u8>) -> ZipArchive fails { ZipError } {
     }
 }
 
-/// Index a ZIP/JAR/ct.sym file on disk by reading ONLY its EOCD tail and Central Directory
-/// (avoiding copying multi-tens-of-MB archives into RAM) and filtering entries by raw byte suffix
-/// before allocating any strings.
-pub fn ZipArchive.open_file_filtered(path: str, required_suffix: str) -> ZipArchive needs { std.sys.Fs } fails { ZipError } {
+priv fn open_file_filtered_impl(path: str, required_suffix: str, keep_manifest: bool) -> ZipArchive needs { std.sys.Fs } fails { ZipError } {
     let st: std.sys.Stat = try {
         std.sys.Fs.stat(path)?
     } catch {
@@ -178,6 +275,45 @@ pub fn ZipArchive.open_file_filtered(path: str, required_suffix: str) -> ZipArch
     let cd_count = u16_le(tail, rel_eocd + 10).to_u64()
     let cd_size = u32_le(tail, rel_eocd + 12).to_u64()
     let cd_offset = u32_le(tail, rel_eocd + 16).to_u64()
+    if cd_count == 0xFFFFu64 || cd_size == 0xFFFFFFFFu64 || cd_offset == 0xFFFFFFFFu64 {
+        let abs_eocd = tail_off + rel_eocd
+        if abs_eocd < 20 {
+            std.sys.Fs.close_quiet(move fd)
+            fail ZipError { message: "missing ZIP64 EOCD locator" }
+        }
+        let loc_opt: Option<Vec<u8>> = try {
+            let l = std.sys.Fs.read_exact_at(fd, abs_eocd - 20, 20)?
+            .Some(move l)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let Some(loc) = loc_opt else {
+            std.sys.Fs.close_quiet(move fd)
+            fail ZipError { message: "cannot read ZIP64 EOCD locator" }
+        }
+        if u32_le(loc, 0) != 0x07064B50u32 {
+            std.sys.Fs.close_quiet(move fd)
+            fail ZipError { message: "invalid ZIP64 EOCD locator signature" }
+        }
+        let eocd64_off = u64_le(loc, 8)
+        let e64_opt: Option<Vec<u8>> = try {
+            let b = std.sys.Fs.read_exact_at(fd, eocd64_off, 56)?
+            .Some(move b)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let Some(e64) = e64_opt else {
+            std.sys.Fs.close_quiet(move fd)
+            fail ZipError { message: "cannot read ZIP64 EOCD record" }
+        }
+        if u32_le(e64, 0) != 0x06064B50u32 {
+            std.sys.Fs.close_quiet(move fd)
+            fail ZipError { message: "invalid ZIP64 EOCD signature" }
+        }
+        cd_count = u64_le(e64, 32)
+        cd_size = u64_le(e64, 40)
+        cd_offset = u64_le(e64, 48)
+    }
     if cd_offset + cd_size > file_len {
         std.sys.Fs.close_quiet(move fd)
         fail ZipError { message: "invalid ZIP Central Directory bounds" }
@@ -197,7 +333,7 @@ pub fn ZipArchive.open_file_filtered(path: str, required_suffix: str) -> ZipArch
     let Some(cd_bytes) = cd_opt else {
         fail ZipError { message: "cannot read Central Directory from '$path'" }
     }
-    let (entries, names) = parse_cd_entries(cd_bytes, 0, cd_count, required_suffix)
+    let (entries, names) = parse_cd_entries(cd_bytes, 0, cd_count, required_suffix, keep_manifest)
     ZipArchive {
         data: [],
         file_path: .Some(path.clone()),
@@ -206,10 +342,20 @@ pub fn ZipArchive.open_file_filtered(path: str, required_suffix: str) -> ZipArch
     }
 }
 
+/// Index a ZIP/JAR/ct.sym file on disk by reading ONLY its EOCD tail and Central Directory.
+pub fn ZipArchive.open_file_filtered(path: str, required_suffix: str) -> ZipArchive needs { std.sys.Fs } fails { ZipError } {
+    open_file_filtered_impl(path, required_suffix, false)?
+}
+
+/// Index a JAR file lazily on disk keeping both `required_suffix` entries and `META-INF/MANIFEST.MF`.
+pub fn ZipArchive.open_jar_filtered(path: str, required_suffix: str) -> ZipArchive needs { std.sys.Fs } fails { ZipError } {
+    open_file_filtered_impl(path, required_suffix, true)?
+}
+
 /// Extract and decompress one entry from an in-memory `ZipArchive` (Stored=0 or Deflate=8).
 pub fn ZipArchive.read_entry(z: ZipArchive, name: str) -> Option<Vec<u8>> {
     let Some(ent) = z.entries.lookup(name) else { return .None }
-    let lfh = ent.local_header_offset.to_u64()
+    let lfh = ent.local_header_offset
     if lfh + 30 > z.data.len() {
         return .None
     }
@@ -219,7 +365,7 @@ pub fn ZipArchive.read_entry(z: ZipArchive, name: str) -> Option<Vec<u8>> {
     let name_len = u16_le(z.data, lfh + 26).to_u64()
     let extra_len = u16_le(z.data, lfh + 28).to_u64()
     let payload_start = lfh + 30 + name_len + extra_len
-    let comp_len = ent.comp_size.to_u64()
+    let comp_len = ent.comp_size
     if payload_start + comp_len > z.data.len() {
         return .None
     }
@@ -240,7 +386,7 @@ pub fn ZipArchive.read_entry_fs(z: ZipArchive, name: str) -> Option<Vec<u8>> nee
         std.sys.IoError { .. } => .None
     }
     let Some(fd) = fd_opt else { return .None }
-    let lfh = ent.local_header_offset.to_u64()
+    let lfh = ent.local_header_offset
     let hdr_opt: Option<Vec<u8>> = try {
         let h = std.sys.Fs.read_exact_at(fd, lfh, 30)?
         .Some(move h)
@@ -258,7 +404,7 @@ pub fn ZipArchive.read_entry_fs(z: ZipArchive, name: str) -> Option<Vec<u8>> nee
     let name_len = u16_le(hdr, 26).to_u64()
     let extra_len = u16_le(hdr, 28).to_u64()
     let payload_start = lfh + 30 + name_len + extra_len
-    let comp_len = ent.comp_size.to_u64()
+    let comp_len = ent.comp_size
     let payload_opt: Option<Vec<u8>> = if comp_len == 0 {
         .Some([])
     } else {
