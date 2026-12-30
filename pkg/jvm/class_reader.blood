@@ -39,6 +39,7 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
 
     let utf8s: Map<u16, str> = Map.new()
     let classes: Map<u16, u16> = Map.new()
+    let modules: Map<u16, u16> = Map.new()
     let idx: u16 = 1
     while idx < cp_count {
         let tag = read_u8(mut r)?
@@ -60,7 +61,11 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
             let name_idx = read_u16(mut r)?
             classes.insert(idx, name_idx)
             idx += 1
-        } else if tag == CP_STRING || tag == CP_METHOD_TYPE || tag == CP_MODULE || tag == CP_PACKAGE {
+        } else if tag == CP_MODULE {
+            let name_idx = read_u16(mut r)?
+            modules.insert(idx, name_idx)
+            idx += 1
+        } else if tag == CP_STRING || tag == CP_METHOD_TYPE || tag == CP_PACKAGE {
             let _ = read_u16(mut r)?
             idx += 1
         } else if tag == CP_FIELDREF || tag == CP_METHODREF || tag == CP_INTERFACE_METHODREF || tag == CP_NAME_AND_TYPE || tag == CP_DYNAMIC || tag == CP_INVOKE_DYNAMIC {
@@ -93,15 +98,22 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
         let fn_idx = read_u16(mut r)?
         let fd_idx = read_u16(mut r)?
         let ac = read_u16(mut r)?
+        let fsig: Option<str> = .None
         for _ in 0..ac.to_u64() {
-            let _ = read_u16(mut r)?
+            let an_idx = read_u16(mut r)?
             let alen = read_u32(mut r)?
-            if r.skip(alen.to_u64()) is .None { fail ClassReadError { message: "truncated field attribute" } }
+            let aname = cp_utf8_at(utf8s, an_idx)
+            if aname == "Signature" && alen == 2 {
+                fsig = .Some(cp_utf8_at(utf8s, read_u16(mut r)?))
+            } else if r.skip(alen.to_u64()) is .None {
+                fail ClassReadError { message: "truncated field attribute" }
+            }
         }
         fields.push(javac.code.BinaryField {
             access_flags: fa,
             name: cp_utf8_at(utf8s, fn_idx),
             descriptor: cp_utf8_at(utf8s, fd_idx),
+            signature: move fsig,
         })
     }
 
@@ -116,6 +128,7 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
         let max_locals: u16 = 0
         let code_bytes: Vec<u8> = []
         let has_stack_map = false
+        let msig: Option<str> = .None
         for _ in 0..ac.to_u64() {
             let an_idx = read_u16(mut r)?
             let alen = read_u32(mut r)?
@@ -137,6 +150,8 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
                     if cp_utf8_at(utf8s, san_idx) == "StackMapTable" { has_stack_map = true }
                     if cr.skip(salen.to_u64()) is .None { fail ClassReadError { message: "truncated code sub-attr" } }
                 }
+            } else if aname == "Signature" && alen == 2 {
+                msig = .Some(cp_utf8_at(utf8s, read_u16(mut r)?))
             } else if r.skip(alen.to_u64()) is .None {
                 fail ClassReadError { message: "truncated method attribute" }
             }
@@ -149,6 +164,7 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
             max_locals,
             code_bytes: move code_bytes,
             has_stack_map,
+            signature: move msig,
         })
     }
 
@@ -156,12 +172,23 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
     let class_attributes: Vec<str> = []
     let permitted_subclasses: Vec<str> = []
     let record_components: Vec<javac.code.BinaryField> = []
+    let class_sig: Option<str> = .None
+    let module_name: Option<str> = .None
     for _ in 0..cattr_count.to_u64() {
         let an_idx = read_u16(mut r)?
         let alen = read_u32(mut r)?
         let aname = cp_utf8_at(utf8s, an_idx)
         class_attributes.push(aname.clone())
-        if aname == "PermittedSubclasses" {
+        if aname == "Signature" && alen == 2 {
+            class_sig = .Some(cp_utf8_at(utf8s, read_u16(mut r)?))
+        } else if aname == "Module" && alen >= 2 {
+            let Some(ms) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated Module" } }
+            let mr = std.bytes.Reader.new(ms)
+            let mod_cp = read_u16(mut mr)?
+            if modules.lookup(mod_cp) is .Some(mn_utf8) {
+                module_name = .Some(cp_utf8_at(utf8s, mn_utf8))
+            }
+        } else if aname == "PermittedSubclasses" {
             let Some(ps) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated PermittedSubclasses" } }
             let pr = std.bytes.Reader.new(ps)
             let cnt = read_u16(mut pr)?
@@ -176,12 +203,17 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
                 let cn = cp_utf8_at(utf8s, read_u16(mut rr)?)
                 let cd = cp_utf8_at(utf8s, read_u16(mut rr)?)
                 let cac = read_u16(mut rr)?
+                let rcsig: Option<str> = .None
                 for _ in 0..cac.to_u64() {
-                    let _ = read_u16(mut rr)?
+                    let ran_idx = read_u16(mut rr)?
                     let calen = read_u32(mut rr)?
-                    if rr.skip(calen.to_u64()) is .None { fail ClassReadError { message: "truncated record component attr" } }
+                    if cp_utf8_at(utf8s, ran_idx) == "Signature" && calen == 2 {
+                        rcsig = .Some(cp_utf8_at(utf8s, read_u16(mut rr)?))
+                    } else if rr.skip(calen.to_u64()) is .None {
+                        fail ClassReadError { message: "truncated record component attr" }
+                    }
                 }
-                record_components.push(javac.code.BinaryField { access_flags: ACC_PRIVATE | ACC_FINAL, name: move cn, descriptor: move cd })
+                record_components.push(javac.code.BinaryField { access_flags: ACC_PRIVATE | ACC_FINAL, name: move cn, descriptor: move cd, signature: move rcsig })
             }
         } else if r.skip(alen.to_u64()) is .None {
             fail ClassReadError { message: "truncated class attribute" }
@@ -202,6 +234,8 @@ pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassRea
         class_attributes: move class_attributes,
         permitted_subclasses: move permitted_subclasses,
         record_components: move record_components,
+        signature: move class_sig,
+        module_name: move module_name,
     }
 }
 

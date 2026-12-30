@@ -12,18 +12,37 @@ pub enum CpEntry {
     Methodref { class_idx: u16, nat_idx: u16 }
     InterfaceMethodref { class_idx: u16, nat_idx: u16 }
     NameAndType { name_idx: u16, desc_idx: u16 }
+    MethodHandle { ref_kind: u8, ref_idx: u16 }
+    MethodType { desc_idx: u16 }
+    InvokeDynamic { bsm_attr_idx: u16, nat_idx: u16 }
+    Module { name_idx: u16 }
+    Package { name_idx: u16 }
     SlotPad
 }
 
-/// Port of `com.sun.tools.javac.jvm.PoolWriter` (deduplicating 1-based JVM Constant Pool).
+@derive(Eq, Show)
+pub struct BootstrapMethodEntry {
+    pub bsm_mh_idx: u16
+    pub static_args: Vec<u16>
+}
+
+/// Port of `com.sun.tools.javac.jvm.PoolWriter` (deduplicating 1-based JVM Constant Pool + BootstrapMethods).
 pub struct PoolWriter {
     pub entries: Vec<CpEntry>
     pub next_index: u16
+    pub bootstrap_methods: Vec<BootstrapMethodEntry>
     priv dedup: Map<str, u16>
+    priv bsm_dedup: Map<str, u16>
 }
 
 pub fn PoolWriter.new() -> PoolWriter {
-    PoolWriter { entries: [], next_index: 1, dedup: Map.new() }
+    PoolWriter {
+        entries: [],
+        next_index: 1,
+        bootstrap_methods: [],
+        dedup: Map.new(),
+        bsm_dedup: Map.new(),
+    }
 }
 
 priv fn PoolWriter.push_single(mut cp: PoolWriter, move key: str, move entry: CpEntry) -> u16 {
@@ -119,6 +138,55 @@ pub fn PoolWriter.add_interface_methodref(mut cp: PoolWriter, owner: str, name: 
     cp.push_single(move key, .InterfaceMethodref { class_idx, nat_idx })
 }
 
+pub fn PoolWriter.add_method_handle(mut cp: PoolWriter, ref_kind: u8, ref_idx: u16) -> u16 {
+    let key = "MH:$ref_kind:$ref_idx"
+    cp.push_single(move key, .MethodHandle { ref_kind, ref_idx })
+}
+
+pub fn PoolWriter.add_method_type(mut cp: PoolWriter, desc: str) -> u16 {
+    let key = "MT:$desc"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let desc_idx = cp.add_utf8(desc)
+    cp.push_single(move key, .MethodType { desc_idx })
+}
+
+pub fn PoolWriter.add_bootstrap_method(mut cp: PoolWriter, bsm_mh_idx: u16, static_args: Vec<u16>) -> u16 {
+    let key_b = std.bytes.Bytes.new()
+    key_b.push_str("BSM:")
+    key_b.push_u64(bsm_mh_idx.to_u64())
+    for a in static_args {
+        key_b.push_byte(':')
+        key_b.push_u64(a.to_u64())
+    }
+    let key = key_b.to_str() ?? ""
+    if cp.bsm_dedup.lookup(key) is .Some(idx) { return idx }
+    let idx = cp.bootstrap_methods.len().to_u16()
+    cp.bootstrap_methods.push(BootstrapMethodEntry { bsm_mh_idx, static_args: static_args.clone() })
+    cp.bsm_dedup.insert(move key, idx)
+    idx
+}
+
+pub fn PoolWriter.add_invoke_dynamic(mut cp: PoolWriter, bsm_attr_idx: u16, name: str, desc: str) -> u16 {
+    let key = "ID:$bsm_attr_idx:$name:$desc"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let nat_idx = cp.add_name_and_type(name, desc)
+    cp.push_single(move key, .InvokeDynamic { bsm_attr_idx, nat_idx })
+}
+
+pub fn PoolWriter.add_module(mut cp: PoolWriter, module_name: str) -> u16 {
+    let key = "MOD:$module_name"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let name_idx = cp.add_utf8(module_name)
+    cp.push_single(move key, .Module { name_idx })
+}
+
+pub fn PoolWriter.add_package(mut cp: PoolWriter, pkg_internal: str) -> u16 {
+    let key = "PKG:$pkg_internal"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let name_idx = cp.add_utf8(pkg_internal)
+    cp.push_single(move key, .Package { name_idx })
+}
+
 pub fn PoolWriter.write_to(cp: PoolWriter, mut out: std.bytes.Bytes) {
     out.push_u16_be(cp.next_index)
     for entry in cp.entries {
@@ -139,6 +207,11 @@ pub fn PoolWriter.write_to(cp: PoolWriter, mut out: std.bytes.Bytes) {
             .Methodref { class_idx, nat_idx } => { out.push_byte(CP_METHODREF); out.push_u16_be(class_idx); out.push_u16_be(nat_idx) }
             .InterfaceMethodref { class_idx, nat_idx } => { out.push_byte(CP_INTERFACE_METHODREF); out.push_u16_be(class_idx); out.push_u16_be(nat_idx) }
             .NameAndType { name_idx, desc_idx } => { out.push_byte(CP_NAME_AND_TYPE); out.push_u16_be(name_idx); out.push_u16_be(desc_idx) }
+            .MethodHandle { ref_kind, ref_idx } => { out.push_byte(CP_METHOD_HANDLE); out.push_byte(ref_kind); out.push_u16_be(ref_idx) }
+            .MethodType { desc_idx } => { out.push_byte(CP_METHOD_TYPE); out.push_u16_be(desc_idx) }
+            .InvokeDynamic { bsm_attr_idx, nat_idx } => { out.push_byte(CP_INVOKE_DYNAMIC); out.push_u16_be(bsm_attr_idx); out.push_u16_be(nat_idx) }
+            .Module { name_idx } => { out.push_byte(CP_MODULE); out.push_u16_be(name_idx) }
+            .Package { name_idx } => { out.push_byte(CP_PACKAGE); out.push_u16_be(name_idx) }
             .SlotPad => ()
         }
     }

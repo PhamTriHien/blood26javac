@@ -24,6 +24,13 @@ pub const ACC_ANNOTATION: u16 = 0x2000
 pub const ACC_ENUM: u16 = 0x4000
 pub const ACC_MODULE: u16 = 0x8000
 
+// JVMS §4.7.25 Module attribute flags
+pub const MOD_ACC_OPEN: u16 = 0x0020
+pub const MOD_ACC_TRANSITIVE: u16 = 0x0020
+pub const MOD_ACC_STATIC_PHASE: u16 = 0x0040
+pub const MOD_ACC_SYNTHETIC: u16 = 0x1000
+pub const MOD_ACC_MANDATED: u16 = 0x8000
+
 // JVMS §4.4 Constant Pool tags (including Module=19 and Package=20 for JDK 9..26 classfiles).
 pub const CP_UTF8: u8 = 1
 pub const CP_INTEGER: u8 = 3
@@ -42,6 +49,17 @@ pub const CP_DYNAMIC: u8 = 17
 pub const CP_INVOKE_DYNAMIC: u8 = 18
 pub const CP_MODULE: u8 = 19
 pub const CP_PACKAGE: u8 = 20
+
+// JVMS §4.4.8 CONSTANT_MethodHandle reference_kind values
+pub const REF_GET_FIELD: u8 = 1
+pub const REF_GET_STATIC: u8 = 2
+pub const REF_PUT_FIELD: u8 = 3
+pub const REF_PUT_STATIC: u8 = 4
+pub const REF_INVOKE_VIRTUAL: u8 = 5
+pub const REF_INVOKE_STATIC: u8 = 6
+pub const REF_INVOKE_SPECIAL: u8 = 7
+pub const REF_NEW_INVOKE_SPECIAL: u8 = 8
+pub const REF_INVOKE_INTERFACE: u8 = 9
 
 // JVMS §6.5 newarray type codes
 pub const T_BOOLEAN: u8 = 4

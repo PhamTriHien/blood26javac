@@ -1,0 +1,403 @@
+namespace javac.comp
+
+/// Static control-flow and dataflow analysis result (`com.sun.tools.javac.comp.Flow`).
+pub struct FlowResult {
+    /// Local variables / parameters assigned more than once (NOT effectively final for lambdas/inner classes).
+    pub mutated_locals: Set<str>
+}
+
+priv struct FlowState {
+    alive: bool
+    assigned: Set<str>
+    declared: Set<str>
+    blank_finals: Set<str>
+    assigned_once: Set<str>
+    mutated: Set<str>
+}
+
+priv fn FlowState.clone_state(s: FlowState) -> FlowState {
+    FlowState {
+        alive: s.alive,
+        assigned: s.assigned.clone(),
+        declared: s.declared.clone(),
+        blank_finals: s.blank_finals.clone(),
+        assigned_once: s.assigned_once.clone(),
+        mutated: s.mutated.clone(),
+    }
+}
+
+priv fn intersect_sets(a: Set<str>, b: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for k in a.items_view() {
+        if b.contains(k) {
+            let _ = out.insert(k.clone())
+        }
+    }
+    out
+}
+
+priv fn union_into(mut dst: Set<str>, src: Set<str>) {
+    for k in src.items_view() {
+        let _ = dst.insert(k.clone())
+    }
+}
+
+priv fn flow_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, mut st: FlowState, mut log: javac.util.Log) {
+    let node = pool.exprs[eid.raw.to_u64()]
+    match node.kind {
+        .IntLit { .. } | .LongLit { .. } | .FloatLit { .. } | .DoubleLit { .. }
+        | .CharLit { .. } | .BoolLit { .. } | .StringLit { .. } | .NullLit
+        | .This | .Super | .ClassLiteral { .. } => ()
+        .Ident { name } => {
+            if st.declared.contains(name) && !st.assigned.contains(name) {
+                log.error(node.span, "variable '$name' might not have been initialized")
+            }
+        }
+        .Paren { inner } => flow_expr(inner, pool, mut st, mut log)
+        .Unary { op, expr } => {
+            flow_expr(expr, pool, mut st, mut log)
+            match op {
+                .PreInc | .PreDec | .PostInc | .PostDec => {
+                    if pool.exprs[expr.raw.to_u64()].kind is .Ident { name } {
+                        if st.declared.contains(name) {
+                            let _ = st.mutated.insert(name.clone())
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        .Binary { left, right, .. } => {
+            flow_expr(left, pool, mut st, mut log)
+            flow_expr(right, pool, mut st, mut log)
+        }
+        .Assign { op, target, value } => {
+            if op is .Assign {
+                flow_expr(value, pool, mut st, mut log)
+                if pool.exprs[target.raw.to_u64()].kind is .Ident { name } {
+                    if st.declared.contains(name) {
+                        if st.blank_finals.contains(name) && st.assigned.contains(name) {
+                            log.error(node.span, "variable '$name' might already have been assigned")
+                        }
+                        if st.assigned_once.contains(name) {
+                            let _ = st.mutated.insert(name.clone())
+                        }
+                        let _ = st.assigned.insert(name.clone())
+                        let _ = st.assigned_once.insert(name.clone())
+                    }
+                } else {
+                    flow_expr(target, pool, mut st, mut log)
+                }
+            } else {
+                flow_expr(target, pool, mut st, mut log)
+                flow_expr(value, pool, mut st, mut log)
+                if pool.exprs[target.raw.to_u64()].kind is .Ident { name } {
+                    if st.declared.contains(name) {
+                        let _ = st.mutated.insert(name.clone())
+                    }
+                }
+            }
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            flow_expr(cond, pool, mut st, mut log)
+            let s_then = st.clone_state()
+            let s_else = st.clone_state()
+            flow_expr(then_expr, pool, mut s_then, mut log)
+            flow_expr(else_expr, pool, mut s_else, mut log)
+            st.assigned = intersect_sets(s_then.assigned, s_else.assigned)
+            union_into(mut st.mutated, s_then.mutated)
+            union_into(mut st.mutated, s_else.mutated)
+        }
+        .Cast { expr, .. } => flow_expr(expr, pool, mut st, mut log)
+        .InstanceOf { expr, binding, is_unnamed, .. } => {
+            flow_expr(expr, pool, mut st, mut log)
+            if binding is .Some(bn) {
+                if !is_unnamed {
+                    let _ = st.declared.insert(bn.clone())
+                    let _ = st.assigned.insert(bn.clone())
+                    let _ = st.assigned_once.insert(bn.clone())
+                }
+            }
+        }
+        .FieldAccess { target, .. } => flow_expr(target, pool, mut st, mut log)
+        .ArrayAccess { target, index } => {
+            flow_expr(target, pool, mut st, mut log)
+            flow_expr(index, pool, mut st, mut log)
+        }
+        .Call { callee, args, .. } => {
+            if callee is .Some(c) { flow_expr(c, pool, mut st, mut log) }
+            for a in args { flow_expr(a, pool, mut st, mut log) }
+        }
+        .NewObject { args, .. } => {
+            for a in args { flow_expr(a, pool, mut st, mut log) }
+        }
+        .NewArray { dims, init, .. } => {
+            for d in dims { flow_expr(d, pool, mut st, mut log) }
+            for ie in init { flow_expr(ie, pool, mut st, mut log) }
+        }
+        .ArrayInit { elems } => {
+            for e in elems { flow_expr(e, pool, mut st, mut log) }
+        }
+        .SwitchExpr { selector, cases } => {
+            flow_expr(selector, pool, mut st, mut log)
+            for c in cases {
+                let cs = st.clone_state()
+                if c.guard is .Some(g) { flow_expr(g, pool, mut cs, mut log) }
+                if c.body_expr is .Some(be) { flow_expr(be, pool, mut cs, mut log) }
+                for s in c.body_stmts { flow_stmt(s, pool, mut cs, mut log) }
+                union_into(mut st.mutated, cs.mutated)
+            }
+        }
+        .Lambda { body_expr, body_stmt, .. } => {
+            // Lambda body runs later; only inspect reads against currently assigned outer locals
+            let ls = st.clone_state()
+            if body_expr is .Some(be) { flow_expr(be, pool, mut ls, mut log) }
+            if body_stmt is .Some(bs) { flow_stmt(bs, pool, mut ls, mut log) }
+        }
+        .MethodRef { target, target_ty, .. } => {
+            if target_ty is .None { flow_expr(target, pool, mut st, mut log) }
+        }
+    }
+}
+
+priv fn flow_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, mut st: FlowState, mut log: javac.util.Log) {
+    let snode = pool.stmts[sid.raw.to_u64()]
+    if !st.alive {
+        if !(snode.kind is .Empty) {
+            log.error(snode.span, "unreachable statement")
+        }
+        return
+    }
+    match snode.kind {
+        .Empty | .LocalType { .. } => ()
+        .Block { stmts } => {
+            let saved_decl = st.declared.clone()
+            let saved_bf = st.blank_finals.clone()
+            for s in stmts {
+                flow_stmt(s, pool, mut st, mut log)
+            }
+            st.declared = move saved_decl
+            st.blank_finals = move saved_bf
+        }
+        .LocalVar { flags, decls, .. } => {
+            let is_final = javac.code.has_flag(flags, javac.code.FLAG_FINAL)
+            for d in decls {
+                if d.init is .Some(ie) {
+                    flow_expr(ie, pool, mut st, mut log)
+                    if !d.is_unnamed {
+                        let _ = st.declared.insert(d.name.clone())
+                        let _ = st.assigned.insert(d.name.clone())
+                        let _ = st.assigned_once.insert(d.name.clone())
+                    }
+                } else if !d.is_unnamed {
+                    let _ = st.declared.insert(d.name.clone())
+                    if is_final { let _ = st.blank_finals.insert(d.name.clone()) }
+                }
+            }
+        }
+        .Expr { expr } => flow_expr(expr, pool, mut st, mut log)
+        .If { cond, then_branch, else_branch } => {
+            flow_expr(cond, pool, mut st, mut log)
+            let s_then = st.clone_state()
+            flow_stmt(then_branch, pool, mut s_then, mut log)
+            union_into(mut st.mutated, s_then.mutated)
+            if else_branch is .Some(eb) {
+                let s_else = st.clone_state()
+                flow_stmt(eb, pool, mut s_else, mut log)
+                union_into(mut st.mutated, s_else.mutated)
+                if s_then.alive && s_else.alive {
+                    st.assigned = intersect_sets(s_then.assigned, s_else.assigned)
+                    st.alive = true
+                } else if s_then.alive {
+                    st.assigned = move s_then.assigned
+                    st.alive = true
+                } else if s_else.alive {
+                    st.assigned = move s_else.assigned
+                    st.alive = true
+                } else {
+                    st.alive = false
+                }
+            }
+        }
+        .While { cond, body } => {
+            flow_expr(cond, pool, mut st, mut log)
+            let is_const_true = pool.exprs[cond.raw.to_u64()].kind is .BoolLit { value: true }
+            let bs = st.clone_state()
+            flow_stmt(body, pool, mut bs, mut log)
+            union_into(mut st.mutated, bs.mutated)
+            if is_const_true && !contains_break(body, pool) {
+                st.alive = false
+            }
+        }
+        .DoWhile { body, cond } => {
+            flow_stmt(body, pool, mut st, mut log)
+            if st.alive { flow_expr(cond, pool, mut st, mut log) }
+        }
+        .For { init_var, init_exprs, cond, update, body } => {
+            let saved_decl = st.declared.clone()
+            let saved_bf = st.blank_finals.clone()
+            if init_var is .Some(iv) { flow_stmt(iv, pool, mut st, mut log) }
+            for ie in init_exprs { flow_expr(ie, pool, mut st, mut log) }
+            if cond is .Some(ce) { flow_expr(ce, pool, mut st, mut log) }
+            let bs = st.clone_state()
+            flow_stmt(body, pool, mut bs, mut log)
+            for u in update { flow_expr(u, pool, mut bs, mut log) }
+            union_into(mut st.mutated, bs.mutated)
+            if cond is .None && !contains_break(body, pool) {
+                st.alive = false
+            }
+            st.declared = move saved_decl
+            st.blank_finals = move saved_bf
+        }
+        .ForEach { name, is_unnamed, iterable, body, .. } => {
+            flow_expr(iterable, pool, mut st, mut log)
+            let bs = st.clone_state()
+            if !is_unnamed {
+                let _ = bs.declared.insert(name.clone())
+                let _ = bs.assigned.insert(name.clone())
+                let _ = bs.assigned_once.insert(name.clone())
+            }
+            flow_stmt(body, pool, mut bs, mut log)
+            union_into(mut st.mutated, bs.mutated)
+        }
+        .Switch { selector, cases } => {
+            flow_expr(selector, pool, mut st, mut log)
+            let has_default = false
+            let all_terminate = true
+            let any_break = false
+            for c in cases {
+                for lbl in c.labels {
+                    if lbl is .Default { has_default = true }
+                }
+                let cs = st.clone_state()
+                if c.guard is .Some(g) { flow_expr(g, pool, mut cs, mut log) }
+                if c.body_expr is .Some(be) { flow_expr(be, pool, mut cs, mut log) }
+                for s in c.body_stmts {
+                    if contains_break(s, pool) { any_break = true }
+                    flow_stmt(s, pool, mut cs, mut log)
+                }
+                union_into(mut st.mutated, cs.mutated)
+                if cs.alive { all_terminate = false }
+            }
+            if has_default && all_terminate && !any_break {
+                st.alive = false
+            }
+        }
+        .Return { value } => {
+            if value is .Some(v) { flow_expr(v, pool, mut st, mut log) }
+            st.alive = false
+        }
+        .Yield { value } => {
+            flow_expr(value, pool, mut st, mut log)
+            st.alive = false
+        }
+        .Break { .. } | .Continue { .. } => {
+            st.alive = false
+        }
+        .Throw { expr } => {
+            flow_expr(expr, pool, mut st, mut log)
+            st.alive = false
+        }
+        .Try { resources, body, catches, finally_block } => {
+            for r in resources { flow_stmt(r, pool, mut st, mut log) }
+            let pre_assigned = st.assigned.clone()
+            let try_st = st.clone_state()
+            flow_stmt(body, pool, mut try_st, mut log)
+            union_into(mut st.mutated, try_st.mutated)
+            let merged_alive = try_st.alive
+            let merged_assigned = try_st.assigned.clone()
+            for c in catches {
+                let cs = st.clone_state()
+                cs.assigned = pre_assigned.clone()
+                if !c.is_unnamed {
+                    let _ = cs.declared.insert(c.name.clone())
+                    let _ = cs.assigned.insert(c.name.clone())
+                    let _ = cs.assigned_once.insert(c.name.clone())
+                }
+                flow_stmt(c.body, pool, mut cs, mut log)
+                union_into(mut st.mutated, cs.mutated)
+                if cs.alive {
+                    if merged_alive {
+                        merged_assigned = intersect_sets(merged_assigned, cs.assigned)
+                    } else {
+                        merged_assigned = move cs.assigned
+                    }
+                    merged_alive = true
+                }
+            }
+            st.alive = merged_alive
+            st.assigned = move merged_assigned
+            if finally_block is .Some(fb) {
+                let fs = st.clone_state()
+                fs.alive = true
+                flow_stmt(fb, pool, mut fs, mut log)
+                union_into(mut st.mutated, fs.mutated)
+                union_into(mut st.assigned, fs.assigned)
+                if !fs.alive { st.alive = false }
+            }
+        }
+        .Assert { cond, message } => {
+            flow_expr(cond, pool, mut st, mut log)
+            if message is .Some(me) { flow_expr(me, pool, mut st, mut log) }
+        }
+        .Labeled { body, .. } => flow_stmt(body, pool, mut st, mut log)
+        .ExplicitCtorCall { args, .. } => {
+            for a in args { flow_expr(a, pool, mut st, mut log) }
+        }
+    }
+}
+
+priv fn contains_break(sid: javac.tree.StmtId, pool: javac.tree.AstPool) -> bool {
+    match pool.stmts[sid.raw.to_u64()].kind {
+        .Break { .. } => true
+        .Block { stmts } => {
+            for s in stmts { if contains_break(s, pool) { return true } }
+            false
+        }
+        .If { then_branch, else_branch, .. } => {
+            if contains_break(then_branch, pool) { return true }
+            if else_branch is .Some(eb) { return contains_break(eb, pool) }
+            false
+        }
+        .Try { body, catches, finally_block, .. } => {
+            if contains_break(body, pool) { return true }
+            for c in catches { if contains_break(c.body, pool) { return true } }
+            if finally_block is .Some(fb) { return contains_break(fb, pool) }
+            false
+        }
+        .Labeled { body, .. } => contains_break(body, pool)
+        _ => false
+    }
+}
+
+/// Run OpenJDK `Flow` (AliveAnalyzer + AssignAnalyzer + Effectively-Final tracking) on a method/ctor body.
+pub fn check_method_flow(
+    body_id: javac.tree.StmtId,
+    param_names: Vec<str>,
+    ret_ty: javac.code.SemType,
+    pool: javac.tree.AstPool,
+    method_span: javac.util.Span,
+    mut log: javac.util.Log,
+) -> FlowResult {
+    let declared: Set<str> = Set.new()
+    let assigned: Set<str> = Set.new()
+    let assigned_once: Set<str> = Set.new()
+    for p in param_names {
+        let _ = declared.insert(p.clone())
+        let _ = assigned.insert(p.clone())
+        let _ = assigned_once.insert(p.clone())
+    }
+    let st = FlowState {
+        alive: true,
+        assigned: move assigned,
+        declared: move declared,
+        blank_finals: Set.new(),
+        assigned_once: move assigned_once,
+        mutated: Set.new(),
+    }
+    flow_stmt(body_id, pool, mut st, mut log)
+    if st.alive && !ret_ty.is_void() && !(ret_ty is .Error) {
+        log.error(method_span, "missing return statement")
+    }
+    FlowResult { mutated_locals: move st.mutated }
+}

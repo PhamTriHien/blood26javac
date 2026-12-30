@@ -1,0 +1,348 @@
+namespace javac.comp
+
+priv fn is_object_public_method(m: javac.code.MethodSymbol) -> bool {
+    if m.name == "toString" && m.param_types.is_empty() { return true }
+    if m.name == "hashCode" && m.param_types.is_empty() { return true }
+    if m.name == "equals" && m.param_types.len() == 1 {
+        if m.param_types[0] is .Class { internal_name: "java/lang/Object" } { return true }
+    }
+    false
+}
+
+/// Find the Single Abstract Method (SAM) of a functional interface (loaded from source or `ct.sym`),
+/// returning `(sam_method, specialized_param_types, specialized_return_type)`.
+pub fn find_functional_sam(
+    iface_internal: str,
+    target_gen: Option<javac.code.GenType>,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+) -> Option<(javac.code.MethodSymbol, Vec<javac.code.SemType>, javac.code.SemType)> needs { std.sys.Fs } {
+    ensure_class_loaded(iface_internal, fm, mut st, 0)
+    let Some(cidx) = st.find_class(iface_internal) else { return .None }
+    let sym = st.classes[cidx.to_u64()]
+    if !(sym.kind is .Interface) { return .None }
+
+    let candidates: Vec<javac.code.MethodSymbol> = []
+    let queue: Vec<str> = [iface_internal.clone()]
+    let visited: Set<str> = Set.new()
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1
+        if visited.contains(cur) { continue }
+        let _ = visited.insert(cur.clone())
+        ensure_class_loaded(cur, fm, mut st, 0)
+        let Some(idx) = st.find_class(cur) else { continue }
+        let cs = st.classes[idx.to_u64()]
+        for m in cs.methods {
+            if javac.code.has_flag(m.flags, javac.code.FLAG_ABSTRACT)
+                && !javac.code.has_flag(m.flags, javac.code.FLAG_STATIC)
+                && !javac.code.has_flag(m.flags, javac.code.FLAG_PRIVATE)
+                && !is_object_public_method(m)
+            {
+                candidates.push(m.clone())
+            }
+        }
+        let ifaces = cs.interfaces.clone()
+        for sub in ifaces { queue.push(sub.clone()) }
+    }
+    if candidates.is_empty() { return .None }
+    let sam = candidates[0].clone()
+
+    let spec_params = sam.param_types.clone()
+    let spec_ret = sam.return_type.clone()
+    if target_gen is .Some(tg) {
+        if sam.gen_sig is .Some(msig) {
+            let bindings = build_type_arg_map(st, tg)
+            let empty_bounds: Map<str, javac.code.SemType> = Map.new()
+            let sp: Vec<javac.code.SemType> = []
+            for pt in msig.param_types {
+                let sub = javac.code.subst_gen_type(pt, bindings)
+                // For functional-interface parameters like `Consumer<? super String>` or `Comparator<? super String>`,
+                // unwrap `? super T` / `? extends T` to the bound `T` as the lambda's target parameter type (JLS §18.5.2).
+                let unwrapped = match sub {
+                    .Wildcard { bound, .. } => if !bound.is_empty() { bound[0].clone() } else { sub }
+                    _ => sub
+                }
+                sp.push(javac.code.erase_gen_type(unwrapped, empty_bounds))
+            }
+            if sp.len() == sam.param_types.len() {
+                spec_params = move sp
+            }
+            let rsub = javac.code.subst_gen_type(msig.return_type, bindings)
+            let runwrapped = match rsub {
+                .Wildcard { bound, .. } => if !bound.is_empty() { bound[0].clone() } else { rsub }
+                _ => rsub
+            }
+            spec_ret = javac.code.erase_gen_type(runwrapped, empty_bounds)
+        }
+    }
+    .Some((move sam, move spec_params, move spec_ret))
+}
+
+/// Scan an expression/statement subtree for free outer local variable captures and `this` capture.
+pub struct CaptureScan {
+    pub names: Vec<str>
+    pub types: Vec<javac.code.SemType>
+    pub seen: Set<str>
+    pub captures_this: bool
+}
+
+pub fn CaptureScan.new() -> CaptureScan {
+    CaptureScan { names: [], types: [], seen: Set.new(), captures_this: false }
+}
+
+priv fn scan_capture_expr(
+    eid: javac.tree.ExprId,
+    pool: javac.tree.AstPool,
+    inner_bound: Set<str>,
+    outer_locals: Map<str, javac.code.SemType>,
+    mutated_outer: Set<str>,
+    owner_fields: Set<str>,
+    mut cap: CaptureScan,
+    mut log: javac.util.Log,
+) {
+    let node = pool.exprs[eid.raw.to_u64()]
+    match node.kind {
+        .IntLit { .. } | .LongLit { .. } | .FloatLit { .. } | .DoubleLit { .. }
+        | .CharLit { .. } | .BoolLit { .. } | .StringLit { .. } | .NullLit
+        | .ClassLiteral { .. } => ()
+        .This | .Super => { cap.captures_this = true }
+        .Ident { name } => {
+            if inner_bound.contains(name) { return }
+            if outer_locals.lookup(name) is .Some(lty) {
+                if mutated_outer.contains(name) {
+                    log.error(node.span, "local variable '$name' referenced from a lambda or inner class must be final or effectively final")
+                }
+                if !cap.seen.contains(name) {
+                    let _ = cap.seen.insert(name.clone())
+                    cap.names.push(name.clone())
+                    cap.types.push(move lty)
+                }
+            } else if owner_fields.contains(name) {
+                cap.captures_this = true
+            }
+        }
+        .Paren { inner } => scan_capture_expr(inner, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .Unary { expr, .. } => scan_capture_expr(expr, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .Binary { left, right, .. } => {
+            scan_capture_expr(left, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_expr(right, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        }
+        .Assign { target, value, .. } => {
+            scan_capture_expr(target, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_expr(value, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            scan_capture_expr(cond, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_expr(then_expr, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_expr(else_expr, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        }
+        .Cast { expr, .. } => scan_capture_expr(expr, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .InstanceOf { expr, .. } => scan_capture_expr(expr, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .FieldAccess { target, .. } => scan_capture_expr(target, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .ArrayAccess { target, index } => {
+            scan_capture_expr(target, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_expr(index, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        }
+        .Call { callee, args, .. } => {
+            if callee is .Some(c) {
+                scan_capture_expr(c, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            }
+            for a in args {
+                scan_capture_expr(a, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            }
+        }
+        .NewObject { args, .. } => {
+            for a in args { scan_capture_expr(a, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .NewArray { dims, init, .. } => {
+            for d in dims { scan_capture_expr(d, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+            for ie in init { scan_capture_expr(ie, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .ArrayInit { elems } => {
+            for e in elems { scan_capture_expr(e, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .SwitchExpr { selector, cases } => {
+            scan_capture_expr(selector, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            for c in cases {
+                if c.guard is .Some(g) { scan_capture_expr(g, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+                if c.body_expr is .Some(be) { scan_capture_expr(be, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+                for s in c.body_stmts { scan_capture_stmt(s, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+            }
+        }
+        .Lambda { params, body_expr, body_stmt } => {
+            let sub_bound = inner_bound.clone()
+            for prm in params { let _ = sub_bound.insert(prm.name.clone()) }
+            if body_expr is .Some(be) { scan_capture_expr(be, pool, sub_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+            if body_stmt is .Some(bs) { scan_capture_stmt(bs, pool, sub_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .MethodRef { target, target_ty, .. } => {
+            if target_ty is .None {
+                scan_capture_expr(target, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            }
+        }
+    }
+}
+
+priv fn scan_capture_stmt(
+    sid: javac.tree.StmtId,
+    pool: javac.tree.AstPool,
+    inner_bound: Set<str>,
+    outer_locals: Map<str, javac.code.SemType>,
+    mutated_outer: Set<str>,
+    owner_fields: Set<str>,
+    mut cap: CaptureScan,
+    mut log: javac.util.Log,
+) {
+    let snode = pool.stmts[sid.raw.to_u64()]
+    match snode.kind {
+        .Empty | .Break { .. } | .Continue { .. } | .LocalType { .. } => ()
+        .Block { stmts } => {
+            let sb = inner_bound.clone()
+            for s in stmts {
+                if pool.stmts[s.raw.to_u64()].kind is .LocalVar { decls, .. } {
+                    for d in decls {
+                        if d.init is .Some(ie) { scan_capture_expr(ie, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+                        let _ = sb.insert(d.name.clone())
+                    }
+                } else {
+                    scan_capture_stmt(s, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+                }
+            }
+        }
+        .LocalVar { decls, .. } => {
+            for d in decls {
+                if d.init is .Some(ie) { scan_capture_expr(ie, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+            }
+        }
+        .Expr { expr } => scan_capture_expr(expr, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .If { cond, then_branch, else_branch } => {
+            scan_capture_expr(cond, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_stmt(then_branch, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            if else_branch is .Some(eb) { scan_capture_stmt(eb, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .While { cond, body } => {
+            scan_capture_expr(cond, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_stmt(body, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        }
+        .DoWhile { body, cond } => {
+            scan_capture_stmt(body, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            scan_capture_expr(cond, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        }
+        .For { init_var, init_exprs, cond, update, body } => {
+            let sb = inner_bound.clone()
+            if init_var is .Some(iv) {
+                scan_capture_stmt(iv, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+                if pool.stmts[iv.raw.to_u64()].kind is .LocalVar { decls, .. } {
+                    for d in decls { let _ = sb.insert(d.name.clone()) }
+                }
+            }
+            for ie in init_exprs { scan_capture_expr(ie, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+            if cond is .Some(ce) { scan_capture_expr(ce, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+            scan_capture_stmt(body, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            for u in update { scan_capture_expr(u, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .ForEach { name, iterable, body, .. } => {
+            scan_capture_expr(iterable, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            let sb = inner_bound.clone()
+            let _ = sb.insert(name.clone())
+            scan_capture_stmt(body, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        }
+        .Switch { selector, cases } => {
+            scan_capture_expr(selector, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            for c in cases {
+                if c.guard is .Some(g) { scan_capture_expr(g, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+                if c.body_expr is .Some(be) { scan_capture_expr(be, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+                for s in c.body_stmts { scan_capture_stmt(s, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+            }
+        }
+        .Return { value } => {
+            if value is .Some(v) { scan_capture_expr(v, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .Yield { value } => scan_capture_expr(value, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .Throw { expr } => scan_capture_expr(expr, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .Try { resources, body, catches, finally_block } => {
+            for r in resources { scan_capture_stmt(r, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+            scan_capture_stmt(body, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            for c in catches {
+                let sb = inner_bound.clone()
+                let _ = sb.insert(c.name.clone())
+                scan_capture_stmt(c.body, pool, sb, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            }
+            if finally_block is .Some(fb) { scan_capture_stmt(fb, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .Assert { cond, message } => {
+            scan_capture_expr(cond, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            if message is .Some(me) { scan_capture_expr(me, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+        .Labeled { body, .. } => scan_capture_stmt(body, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+        .ExplicitCtorCall { args, .. } => {
+            for a in args { scan_capture_expr(a, pool, inner_bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log) }
+        }
+    }
+}
+
+pub fn scan_captures_for_lambda(
+    params: Vec<javac.tree.LambdaParam>,
+    body_expr: Option<javac.tree.ExprId>,
+    body_stmt: Option<javac.tree.StmtId>,
+    pool: javac.tree.AstPool,
+    outer_locals: Map<str, javac.code.SemType>,
+    mutated_outer: Set<str>,
+    owner_fields: Set<str>,
+    mut log: javac.util.Log,
+) -> CaptureScan {
+    let bound: Set<str> = Set.new()
+    for p in params {
+        if !p.is_unnamed { let _ = bound.insert(p.name.clone()) }
+    }
+    let cap = CaptureScan.new()
+    if body_expr is .Some(be) {
+        scan_capture_expr(be, pool, bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+    }
+    if body_stmt is .Some(bs) {
+        scan_capture_stmt(bs, pool, bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+    }
+    cap
+}
+
+pub fn scan_captures_for_anon_class(
+    td: javac.tree.TypeDecl,
+    pool: javac.tree.AstPool,
+    outer_locals: Map<str, javac.code.SemType>,
+    mutated_outer: Set<str>,
+    owner_fields: Set<str>,
+    mut log: javac.util.Log,
+) -> CaptureScan {
+    let cap = CaptureScan.new()
+    for m in td.members {
+        match m {
+            .Method { decl } => {
+                if decl.body is .Some(bs) {
+                    let bound: Set<str> = Set.new()
+                    for p in decl.params { let _ = bound.insert(p.name.clone()) }
+                    scan_capture_stmt(bs, pool, bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+                }
+            }
+            .Field { decl } => {
+                let bound: Set<str> = Set.new()
+                for d in decl.decls {
+                    if d.init is .Some(ie) {
+                        scan_capture_expr(ie, pool, bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+                    }
+                }
+            }
+            .InitBlock { decl } => {
+                let bound: Set<str> = Set.new()
+                scan_capture_stmt(decl.body, pool, bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            }
+            .Constructor { decl } => {
+                let bound: Set<str> = Set.new()
+                for p in decl.params { let _ = bound.insert(p.name.clone()) }
+                scan_capture_stmt(decl.body, pool, bound, outer_locals, mutated_outer, owner_fields, mut cap, mut log)
+            }
+        }
+    }
+    cap
+}

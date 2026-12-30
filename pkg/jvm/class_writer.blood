@@ -57,11 +57,20 @@ pub struct CodeInfo {
 }
 
 @derive(Copy, Eq, Show)
+pub struct InnerClassEntry {
+    pub inner_class_cp: u16
+    pub outer_class_cp: u16
+    pub inner_name_utf8: u16
+    pub inner_access_flags: u16
+}
+
 pub struct FieldInfo {
     pub access_flags: u16
     pub name_idx: u16
     pub desc_idx: u16
     pub const_value_idx: Option<u16>
+    pub signature_idx: Option<u16> = .None
+    pub annotations: Vec<javac.code.CompiledAnnotation> = []
 }
 
 pub struct MethodInfo {
@@ -69,15 +78,21 @@ pub struct MethodInfo {
     pub name_idx: u16
     pub desc_idx: u16
     pub code: Option<CodeInfo>
+    pub signature_idx: Option<u16> = .None
+    pub annotations: Vec<javac.code.CompiledAnnotation> = []
+    pub annotation_default: Option<javac.code.AnnoElementVal> = .None
 }
 
 @derive(Copy, Eq, Show)
 pub struct RecordComponentInfo {
     pub name_idx: u16
     pub desc_idx: u16
+    pub signature_idx: Option<u16> = .None
 }
 
-/// Port of `com.sun.tools.javac.jvm.ClassWriter`.
+/// Port of `com.sun.tools.javac.jvm.ClassWriter` supporting JVMS SE 25/26 attributes:
+/// `SourceFile`, `Signature`, `Record`, `PermittedSubclasses`, `BootstrapMethods`,
+/// `InnerClasses`, `NestHost`, `NestMembers`, `EnclosingMethod`, `Runtime*Annotations`, `Module`.
 pub struct ClassWriter {
     pub major_version: u16
     pub minor_version: u16
@@ -91,14 +106,121 @@ pub struct ClassWriter {
     pub source_file_idx: Option<u16>
     pub record_components: Vec<RecordComponentInfo>
     pub permitted_subclasses: Vec<u16>
+    pub signature_idx: Option<u16> = .None
+    pub inner_classes: Vec<InnerClassEntry> = []
+    pub nest_host_cp: Option<u16> = .None
+    pub nest_members_cp: Vec<u16> = []
+    pub enclosing_method: Option<(u16, u16)> = .None
+    pub annotations: Vec<javac.code.CompiledAnnotation> = []
+    pub module_info: Option<javac.code.CompiledModule> = .None
 }
 
-priv fn write_stack_map_table_attr(mut cp: PoolWriter, frames: Vec<StackMapFrame>, mut out: std.bytes.Bytes) {
-    let sorted = frames.clone()
+priv fn write_anno_element_value(mut cp: PoolWriter, ev: javac.code.AnnoElementVal, mut out: std.bytes.Bytes) {
+    match ev {
+        .IntVal { tag, val } => {
+            out.push_byte(tag)
+            out.push_u16_be(cp.add_integer(val))
+        }
+        .LongVal { val } => {
+            out.push_byte('J')
+            out.push_u16_be(cp.add_long(val))
+        }
+        .FloatVal { val } => {
+            out.push_byte('F')
+            out.push_u16_be(cp.add_float(val))
+        }
+        .DoubleVal { val } => {
+            out.push_byte('D')
+            out.push_u16_be(cp.add_double(val))
+        }
+        .StrVal { val } => {
+            out.push_byte('s')
+            out.push_u16_be(cp.add_utf8(val))
+        }
+        .EnumVal { enum_desc, const_name } => {
+            out.push_byte('e')
+            out.push_u16_be(cp.add_utf8(enum_desc))
+            out.push_u16_be(cp.add_utf8(const_name))
+        }
+        .ClassVal { desc } => {
+            out.push_byte('c')
+            out.push_u16_be(cp.add_utf8(desc))
+        }
+        .ArrayVal { items } => {
+            out.push_byte('[')
+            out.push_u16_be(items.len().to_u16())
+            for it in items {
+                write_anno_element_value(mut cp, it, mut out)
+            }
+        }
+    }
+}
+
+priv fn write_annotations_attrs(
+    mut cp: PoolWriter,
+    annos: Vec<javac.code.CompiledAnnotation>,
+    mut out: std.bytes.Bytes,
+) -> u16 {
+    let vis: Vec<javac.code.CompiledAnnotation> = []
+    let invis: Vec<javac.code.CompiledAnnotation> = []
+    for a in annos {
+        if a.visible { vis.push(a.clone()) } else { invis.push(a.clone()) }
+    }
+    let added: u16 = 0
+    if !vis.is_empty() {
+        let aname = cp.add_utf8("RuntimeVisibleAnnotations")
+        let payload = std.bytes.Bytes.new()
+        payload.push_u16_be(vis.len().to_u16())
+        for a in vis {
+            payload.push_u16_be(cp.add_utf8(a.type_desc))
+            payload.push_u16_be(a.pairs.len().to_u16())
+            for pair in a.pairs {
+                payload.push_u16_be(cp.add_utf8(pair.0))
+                write_anno_element_value(mut cp, pair.1, mut payload)
+            }
+        }
+        out.push_u16_be(aname)
+        out.push_u32_be(payload.len().to_u32())
+        out.push_bytes(payload)
+        added += 1
+    }
+    if !invis.is_empty() {
+        let aname = cp.add_utf8("RuntimeInvisibleAnnotations")
+        let payload = std.bytes.Bytes.new()
+        payload.push_u16_be(invis.len().to_u16())
+        for a in invis {
+            payload.push_u16_be(cp.add_utf8(a.type_desc))
+            payload.push_u16_be(a.pairs.len().to_u16())
+            for pair in a.pairs {
+                payload.push_u16_be(cp.add_utf8(pair.0))
+                write_anno_element_value(mut cp, pair.1, mut payload)
+            }
+        }
+        out.push_u16_be(aname)
+        out.push_u32_be(payload.len().to_u32())
+        out.push_bytes(payload)
+        added += 1
+    }
+    added
+}
+
+priv fn write_stack_map_table_attr(mut cp: PoolWriter, code_len: u16, frames: Vec<StackMapFrame>, mut out: std.bytes.Bytes) -> bool {
+    let sorted: Vec<StackMapFrame> = []
+    for f in frames {
+        if f.pc < code_len {
+            sorted.push(f.clone())
+        }
+    }
+    if sorted.is_empty() { return false }
     sorted.sort_by { a, b => a.pc.cmp(b.pc) }
     let unique: Vec<StackMapFrame> = []
     for f in sorted {
-        if unique.is_empty() || unique[unique.len() - 1].pc != f.pc {
+        if unique.is_empty() {
+            unique.push(f.clone())
+        } else if unique[unique.len() - 1].pc == f.pc {
+            let last = unique.len() - 1
+            unique[last] = f.clone()
+        } else {
             unique.push(f.clone())
         }
     }
@@ -120,6 +242,7 @@ priv fn write_stack_map_table_attr(mut cp: PoolWriter, frames: Vec<StackMapFrame
     out.push_u16_be(attr_name)
     out.push_u32_be(payload.len().to_u32())
     out.push_bytes(payload)
+    true
 }
 
 priv fn write_code_attr(mut cp: PoolWriter, ci: CodeInfo, mut out: std.bytes.Bytes) {
@@ -138,8 +261,9 @@ priv fn write_code_attr(mut cp: PoolWriter, ci: CodeInfo, mut out: std.bytes.Byt
         sub_count += 1
     }
     if !ci.frames.is_empty() {
-        write_stack_map_table_attr(mut cp, ci.frames, mut sub_attrs)
-        sub_count += 1
+        if write_stack_map_table_attr(mut cp, ci.code.len().to_u16(), ci.frames, mut sub_attrs) {
+            sub_count += 1
+        }
     }
     let body = std.bytes.Bytes.new()
     body.push_u16_be(ci.max_stack)
@@ -160,6 +284,53 @@ priv fn write_code_attr(mut cp: PoolWriter, ci: CodeInfo, mut out: std.bytes.Byt
     out.push_bytes(body)
 }
 
+priv fn write_module_attr(mut cp: PoolWriter, m: javac.code.CompiledModule, mut out: std.bytes.Bytes) {
+    let attr_name = cp.add_utf8("Module")
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(cp.add_module(m.name))
+    payload.push_u16_be(m.flags)
+    payload.push_u16_be(0) // module_version_index = 0
+    payload.push_u16_be(m.req_list.len().to_u16())
+    for req in m.req_list {
+        payload.push_u16_be(cp.add_module(req.module_name))
+        payload.push_u16_be(req.flags)
+        payload.push_u16_be(0)
+    }
+    payload.push_u16_be(m.export_list.len().to_u16())
+    for exp in m.export_list {
+        payload.push_u16_be(cp.add_package(exp.pkg_internal))
+        payload.push_u16_be(exp.flags)
+        payload.push_u16_be(exp.to_modules.len().to_u16())
+        for tm in exp.to_modules {
+            payload.push_u16_be(cp.add_module(tm))
+        }
+    }
+    payload.push_u16_be(m.open_list.len().to_u16())
+    for op in m.open_list {
+        payload.push_u16_be(cp.add_package(op.pkg_internal))
+        payload.push_u16_be(op.flags)
+        payload.push_u16_be(op.to_modules.len().to_u16())
+        for tm in op.to_modules {
+            payload.push_u16_be(cp.add_module(tm))
+        }
+    }
+    payload.push_u16_be(m.uses_list.len().to_u16())
+    for u in m.uses_list {
+        payload.push_u16_be(cp.add_class(u))
+    }
+    payload.push_u16_be(m.provide_list.len().to_u16())
+    for p in m.provide_list {
+        payload.push_u16_be(cp.add_class(p.service_internal))
+        payload.push_u16_be(p.impl_internals.len().to_u16())
+        for imp in p.impl_internals {
+            payload.push_u16_be(cp.add_class(imp))
+        }
+    }
+    out.push_u16_be(attr_name)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
 pub fn ClassWriter.to_bytes(mut cf: ClassWriter) -> Vec<u8> {
     let fields_buf = std.bytes.Bytes.new()
     fields_buf.push_u16_be(cf.fields.len().to_u16())
@@ -167,15 +338,25 @@ pub fn ClassWriter.to_bytes(mut cf: ClassWriter) -> Vec<u8> {
         fields_buf.push_u16_be(f.access_flags)
         fields_buf.push_u16_be(f.name_idx)
         fields_buf.push_u16_be(f.desc_idx)
+        let fattrs = std.bytes.Bytes.new()
+        let fac: u16 = 0
         if f.const_value_idx is .Some(cv_idx) {
             let cv_attr = cf.cp.add_utf8("ConstantValue")
-            fields_buf.push_u16_be(1)
-            fields_buf.push_u16_be(cv_attr)
-            fields_buf.push_u32_be(2)
-            fields_buf.push_u16_be(cv_idx)
-        } else {
-            fields_buf.push_u16_be(0)
+            fattrs.push_u16_be(cv_attr)
+            fattrs.push_u32_be(2)
+            fattrs.push_u16_be(cv_idx)
+            fac += 1
         }
+        if f.signature_idx is .Some(sig_idx) {
+            let sig_attr = cf.cp.add_utf8("Signature")
+            fattrs.push_u16_be(sig_attr)
+            fattrs.push_u32_be(2)
+            fattrs.push_u16_be(sig_idx)
+            fac += 1
+        }
+        fac += write_annotations_attrs(mut cf.cp, f.annotations, mut fattrs)
+        fields_buf.push_u16_be(fac)
+        fields_buf.push_bytes(fattrs)
     }
 
     let methods_buf = std.bytes.Bytes.new()
@@ -184,12 +365,31 @@ pub fn ClassWriter.to_bytes(mut cf: ClassWriter) -> Vec<u8> {
         methods_buf.push_u16_be(m.access_flags)
         methods_buf.push_u16_be(m.name_idx)
         methods_buf.push_u16_be(m.desc_idx)
+        let mattrs = std.bytes.Bytes.new()
+        let mac: u16 = 0
         if m.code is .Some(ci) {
-            methods_buf.push_u16_be(1)
-            write_code_attr(mut cf.cp, ci, mut methods_buf)
-        } else {
-            methods_buf.push_u16_be(0)
+            write_code_attr(mut cf.cp, ci, mut mattrs)
+            mac += 1
         }
+        if m.signature_idx is .Some(sig_idx) {
+            let sig_attr = cf.cp.add_utf8("Signature")
+            mattrs.push_u16_be(sig_attr)
+            mattrs.push_u32_be(2)
+            mattrs.push_u16_be(sig_idx)
+            mac += 1
+        }
+        if m.annotation_default is .Some(def_val) {
+            let ad_attr = cf.cp.add_utf8("AnnotationDefault")
+            let payload = std.bytes.Bytes.new()
+            write_anno_element_value(mut cf.cp, def_val, mut payload)
+            mattrs.push_u16_be(ad_attr)
+            mattrs.push_u32_be(payload.len().to_u32())
+            mattrs.push_bytes(payload)
+            mac += 1
+        }
+        mac += write_annotations_attrs(mut cf.cp, m.annotations, mut mattrs)
+        methods_buf.push_u16_be(mac)
+        methods_buf.push_bytes(mattrs)
     }
 
     let class_attrs = std.bytes.Bytes.new()
@@ -201,16 +401,33 @@ pub fn ClassWriter.to_bytes(mut cf: ClassWriter) -> Vec<u8> {
         class_attrs.push_u16_be(sf_idx)
         class_attr_count += 1
     }
+    if cf.signature_idx is .Some(sig_idx) {
+        let sig_attr = cf.cp.add_utf8("Signature")
+        class_attrs.push_u16_be(sig_attr)
+        class_attrs.push_u32_be(2)
+        class_attrs.push_u16_be(sig_idx)
+        class_attr_count += 1
+    }
     if !cf.record_components.is_empty() {
         let rec_attr = cf.cp.add_utf8("Record")
-        class_attrs.push_u16_be(rec_attr)
-        class_attrs.push_u32_be((2 + cf.record_components.len() * 6).to_u32())
-        class_attrs.push_u16_be(cf.record_components.len().to_u16())
+        let rec_payload = std.bytes.Bytes.new()
+        rec_payload.push_u16_be(cf.record_components.len().to_u16())
         for rc in cf.record_components {
-            class_attrs.push_u16_be(rc.name_idx)
-            class_attrs.push_u16_be(rc.desc_idx)
-            class_attrs.push_u16_be(0)
+            rec_payload.push_u16_be(rc.name_idx)
+            rec_payload.push_u16_be(rc.desc_idx)
+            if rc.signature_idx is .Some(rsig) {
+                let sig_attr = cf.cp.add_utf8("Signature")
+                rec_payload.push_u16_be(1)
+                rec_payload.push_u16_be(sig_attr)
+                rec_payload.push_u32_be(2)
+                rec_payload.push_u16_be(rsig)
+            } else {
+                rec_payload.push_u16_be(0)
+            }
         }
+        class_attrs.push_u16_be(rec_attr)
+        class_attrs.push_u32_be(rec_payload.len().to_u32())
+        class_attrs.push_bytes(rec_payload)
         class_attr_count += 1
     }
     if !cf.permitted_subclasses.is_empty() {
@@ -221,6 +438,65 @@ pub fn ClassWriter.to_bytes(mut cf: ClassWriter) -> Vec<u8> {
         for sub_cp in cf.permitted_subclasses {
             class_attrs.push_u16_be(sub_cp)
         }
+        class_attr_count += 1
+    }
+    if !cf.cp.bootstrap_methods.is_empty() {
+        let bsm_attr = cf.cp.add_utf8("BootstrapMethods")
+        let payload = std.bytes.Bytes.new()
+        payload.push_u16_be(cf.cp.bootstrap_methods.len().to_u16())
+        for bsm in cf.cp.bootstrap_methods {
+            payload.push_u16_be(bsm.bsm_mh_idx)
+            payload.push_u16_be(bsm.static_args.len().to_u16())
+            for arg in bsm.static_args {
+                payload.push_u16_be(arg)
+            }
+        }
+        class_attrs.push_u16_be(bsm_attr)
+        class_attrs.push_u32_be(payload.len().to_u32())
+        class_attrs.push_bytes(payload)
+        class_attr_count += 1
+    }
+    if !cf.inner_classes.is_empty() {
+        let ic_attr = cf.cp.add_utf8("InnerClasses")
+        class_attrs.push_u16_be(ic_attr)
+        class_attrs.push_u32_be((2 + cf.inner_classes.len() * 8).to_u32())
+        class_attrs.push_u16_be(cf.inner_classes.len().to_u16())
+        for ic in cf.inner_classes {
+            class_attrs.push_u16_be(ic.inner_class_cp)
+            class_attrs.push_u16_be(ic.outer_class_cp)
+            class_attrs.push_u16_be(ic.inner_name_utf8)
+            class_attrs.push_u16_be(ic.inner_access_flags)
+        }
+        class_attr_count += 1
+    }
+    if cf.nest_host_cp is .Some(nh_cp) {
+        let nh_attr = cf.cp.add_utf8("NestHost")
+        class_attrs.push_u16_be(nh_attr)
+        class_attrs.push_u32_be(2)
+        class_attrs.push_u16_be(nh_cp)
+        class_attr_count += 1
+    }
+    if !cf.nest_members_cp.is_empty() {
+        let nm_attr = cf.cp.add_utf8("NestMembers")
+        class_attrs.push_u16_be(nm_attr)
+        class_attrs.push_u32_be((2 + cf.nest_members_cp.len() * 2).to_u32())
+        class_attrs.push_u16_be(cf.nest_members_cp.len().to_u16())
+        for m_cp in cf.nest_members_cp {
+            class_attrs.push_u16_be(m_cp)
+        }
+        class_attr_count += 1
+    }
+    if cf.enclosing_method is .Some(em) {
+        let em_attr = cf.cp.add_utf8("EnclosingMethod")
+        class_attrs.push_u16_be(em_attr)
+        class_attrs.push_u32_be(4)
+        class_attrs.push_u16_be(em.0)
+        class_attrs.push_u16_be(em.1)
+        class_attr_count += 1
+    }
+    class_attr_count += write_annotations_attrs(mut cf.cp, cf.annotations, mut class_attrs)
+    if cf.module_info is .Some(mod_info) {
+        write_module_attr(mut cf.cp, mod_info, mut class_attrs)
         class_attr_count += 1
     }
 

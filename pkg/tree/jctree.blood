@@ -66,9 +66,16 @@ pub enum AssignOp {
 pub enum TypeNodeKind {
     Primitive { prim: javac.code.PrimType }
     Var
-    Named { name: str, type_args: Vec<TypeId> }
+    Named { name: str, type_args: Vec<TypeId>, is_diamond: bool = false }
     Array { elem: TypeId, dims: u32 }
-    Wildcard
+    /// `bound_kind`: 0 = `?`, 1 = `? extends T`, 2 = `? super T`.
+    Wildcard { bound_kind: u8 = 0, bound: Option<TypeId> = .None }
+}
+
+pub struct TypeParamDecl {
+    pub name: str
+    pub bounds: Vec<TypeId>
+    pub span: javac.util.Span
 }
 
 pub struct TypeNode {
@@ -89,6 +96,8 @@ pub struct PatternNode {
 pub struct LambdaParam {
     pub ty: Option<TypeId>
     pub name: str
+    pub is_unnamed: bool = false
+    pub is_varargs: bool = false
     pub span: javac.util.Span
 }
 
@@ -129,13 +138,14 @@ pub enum ExprKind {
     InstanceOf { expr: ExprId, ty: TypeId, binding: Option<str>, is_unnamed: bool }
     FieldAccess { target: ExprId, name: str }
     ArrayAccess { target: ExprId, index: ExprId }
-    Call { callee: Option<ExprId>, name: str, args: Vec<ExprId> }
-    NewObject { ty: TypeId, args: Vec<ExprId> }
+    Call { callee: Option<ExprId>, name: str, args: Vec<ExprId>, type_args: Vec<TypeId> = [] }
+    NewObject { ty: TypeId, args: Vec<ExprId>, anon_body: Option<u32> = .None }
     NewArray { elem_ty: TypeId, dims: Vec<ExprId>, init: Vec<ExprId> }
     ArrayInit { elems: Vec<ExprId> }
     SwitchExpr { selector: ExprId, cases: Vec<SwitchCase> }
     Lambda { params: Vec<LambdaParam>, body_expr: Option<ExprId>, body_stmt: Option<StmtId> }
-    MethodRef { target: ExprId, name: str }
+    MethodRef { target: ExprId, target_ty: Option<TypeId> = .None, name: str }
+    ClassLiteral { ty: TypeId }
     Paren { inner: ExprId }
 }
 
@@ -180,6 +190,7 @@ pub enum StmtKind {
     Assert { cond: ExprId, message: Option<ExprId> }
     Labeled { label: str, body: StmtId }
     ExplicitCtorCall { is_this: bool, args: Vec<ExprId> }
+    LocalType { type_idx: u32 }
 }
 
 pub struct StmtNode {
@@ -187,8 +198,16 @@ pub struct StmtNode {
     pub span: javac.util.Span
 }
 
+pub struct AnnoArg {
+    pub name: str
+    pub value: Option<ExprId>
+    pub array_items: Vec<ExprId>
+    pub is_array: bool
+}
+
 pub struct Annotation {
     pub name: str
+    pub args: Vec<AnnoArg> = []
     pub span: javac.util.Span
 }
 
@@ -213,17 +232,21 @@ pub struct MethodDecl {
     pub flags: u64
     pub annotations: Vec<Annotation>
     pub type_params: Vec<str>
+    pub type_param_decls: Vec<TypeParamDecl> = []
     pub return_ty: TypeId
     pub name: str
     pub params: Vec<Param>
     pub throws_types: Vec<TypeId>
     pub body: Option<StmtId>
+    pub default_expr: Option<ExprId> = .None
     pub span: javac.util.Span
 }
 
 pub struct ConstructorDecl {
     pub flags: u64
     pub annotations: Vec<Annotation>
+    pub type_params: Vec<str> = []
+    pub type_param_decls: Vec<TypeParamDecl> = []
     pub name: str
     pub params: Vec<Param>
     pub throws_types: Vec<TypeId>
@@ -258,6 +281,7 @@ pub struct TypeDecl {
     pub name: str
     pub is_compact: bool
     pub type_params: Vec<str>
+    pub type_param_decls: Vec<TypeParamDecl> = []
     pub record_components: Vec<Param>
     pub extends_types: Vec<TypeId>
     pub implements_types: Vec<TypeId>
@@ -276,6 +300,22 @@ pub struct ImportDecl {
     pub span: javac.util.Span
 }
 
+pub enum ModuleDirective {
+    Req { is_transitive: bool, is_static: bool, module_name: str, span: javac.util.Span }
+    Exports { pkg: str, to_modules: Vec<str>, span: javac.util.Span }
+    Opens { pkg: str, to_modules: Vec<str>, span: javac.util.Span }
+    Uses { service: str, span: javac.util.Span }
+    Provides { service: str, with_impls: Vec<str>, span: javac.util.Span }
+}
+
+pub struct ModuleDecl {
+    pub is_open: bool
+    pub annotations: Vec<Annotation>
+    pub name: str
+    pub directives: Vec<ModuleDirective>
+    pub span: javac.util.Span
+}
+
 pub struct CompilationUnit {
     pub file_id: u32
     pub file_name: str
@@ -283,6 +323,7 @@ pub struct CompilationUnit {
     pub imports: Vec<ImportDecl>
     pub type_indices: Vec<u32>
     pub is_compact_source: bool
+    pub module_decl: Option<ModuleDecl> = .None
 }
 
 /// Arena owning all `JCTree` nodes across compilation units (`com.sun.tools.javac.tree.JCTree`).
@@ -343,8 +384,10 @@ pub fn format_type_node(pool: AstPool, tid: TypeId) -> str {
             .Void => "void"
         }
         .Var => "var"
-        .Named { name, type_args } => {
-            if type_args.is_empty() {
+        .Named { name, type_args, is_diamond } => {
+            if is_diamond {
+                "$name<>"
+            } else if type_args.is_empty() {
                 name.clone()
             } else {
                 let out = std.bytes.Bytes.new()
@@ -364,7 +407,15 @@ pub fn format_type_node(pool: AstPool, tid: TypeId) -> str {
             for _ in 0..dims.to_u64() { out.push_str("[]") }
             out.to_str() ?? ""
         }
-        .Wildcard => "?"
+        .Wildcard { bound_kind, bound } => {
+            if bound_kind == 1 {
+                if bound is .Some(b) { "? extends ${format_type_node(pool, b)}" } else { "?" }
+            } else if bound_kind == 2 {
+                if bound is .Some(b) { "? super ${format_type_node(pool, b)}" } else { "?" }
+            } else {
+                "?"
+            }
+        }
     }
 }
 
@@ -387,6 +438,13 @@ pub fn dump_unit(pool: AstPool, unit: CompilationUnit) -> str {
         if imp.is_wildcard { out.push_str(".*") }
         out.push_byte('\n')
     }
+    if unit.module_decl is .Some(md) {
+        out.push_str("  ")
+        if md.is_open { out.push_str("open ") }
+        out.push_str("module ")
+        out.push_str(md.name)
+        out.push_byte('\n')
+    }
     for tidx in unit.type_indices {
         let td = pool.type_decls[tidx.to_u64()]
         let ks = match td.kind {
@@ -395,6 +453,7 @@ pub fn dump_unit(pool: AstPool, unit: CompilationUnit) -> str {
             .Record => "record"
             .Enum => "enum"
             .Annotation => "@interface"
+            .Module => "module"
         }
         out.push_str("  ")
         if javac.code.has_flag(td.flags, javac.code.FLAG_SEALED) { out.push_str("sealed ") }

@@ -1,0 +1,219 @@
+namespace javac.comp
+
+priv fn eval_anno_expr(
+    eid: javac.tree.ExprId,
+    pool: javac.tree.AstPool,
+    pkg: str,
+    imports: Vec<javac.tree.ImportDecl>,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+) -> Option<javac.code.AnnoElementVal> needs { std.sys.Fs } {
+    let node = pool.exprs[eid.raw.to_u64()]
+    match node.kind {
+        .IntLit { value } => .Some(.IntVal { tag: 'I', val: value.to_i32() })
+        .LongLit { value } => .Some(.LongVal { val: value })
+        .FloatLit { value } => .Some(.FloatVal { val: value })
+        .DoubleLit { value } => .Some(.DoubleVal { val: value })
+        .CharLit { value } => .Some(.IntVal { tag: 'C', val: value.to_i32() })
+        .BoolLit { value } => .Some(.IntVal { tag: 'Z', val: if value { 1 } else { 0 } })
+        .StringLit { value } => .Some(.StrVal { val: value.clone() })
+        .Unary { op: .Neg, expr } => {
+            match pool.exprs[expr.raw.to_u64()].kind {
+                .IntLit { value } => .Some(.IntVal { tag: 'I', val: 0 - value.to_i32() })
+                .LongLit { value } => .Some(.LongVal { val: 0 - value })
+                .DoubleLit { value } => .Some(.DoubleVal { val: 0.0 - value })
+                .FloatLit { value } => .Some(.FloatVal { val: 0.0f32 - value })
+                _ => .None
+            }
+        }
+        .ClassLiteral { ty } => {
+            let empty_tp: Vec<str> = []
+            let dummy_res: Map<u32, javac.code.SemType> = Map.new()
+            let sem = resolve_ast_type(pool, ty, pkg, imports, fm, mut st, empty_tp, mut dummy_res)
+            .Some(.ClassVal { desc: sem.jvm_descriptor() })
+        }
+        .FieldAccess { target, name } => {
+            // Enum constant e.g. `RetentionPolicy.RUNTIME` or `ElementType.METHOD`
+            let mut_q = extract_qname_from_expr(pool, target)
+            if mut_q is .Some(qname) {
+                let empty_tp: Vec<str> = []
+                let enum_internal = resolve_type_name(qname, pkg, imports, fm, mut st, empty_tp)
+                .Some(.EnumVal { enum_desc: "L$enum_internal;", const_name: name.clone() })
+            } else {
+                .None
+            }
+        }
+        .ArrayInit { elems } => {
+            let items: Vec<javac.code.AnnoElementVal> = []
+            for e in elems {
+                if eval_anno_expr(e, pool, pkg, imports, fm, mut st) is .Some(ev) {
+                    items.push(move ev)
+                }
+            }
+            .Some(.ArrayVal { items: move items })
+        }
+        _ => .None
+    }
+}
+
+priv fn extract_qname_from_expr(pool: javac.tree.AstPool, eid: javac.tree.ExprId) -> Option<str> {
+    match pool.exprs[eid.raw.to_u64()].kind {
+        .Ident { name } => .Some(name.clone())
+        .FieldAccess { target, name } => {
+            if extract_qname_from_expr(pool, target) is .Some(pre) {
+                .Some("$pre.$name")
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Determine if an annotation type has `@Retention(RetentionPolicy.RUNTIME)` (visible via Java reflection).
+pub fn is_runtime_visible_annotation(
+    anno_internal: str,
+    runtime_visible_set: Set<str>,
+) -> bool {
+    if runtime_visible_set.contains(anno_internal) { return true }
+    if anno_internal == "java/lang/Deprecated"
+        || anno_internal == "java/lang/FunctionalInterface"
+        || anno_internal == "java/lang/SafeVarargs"
+        || anno_internal == "java/lang/annotation/Retention"
+        || anno_internal == "java/lang/annotation/Target"
+        || anno_internal == "java/lang/annotation/Documented"
+        || anno_internal == "java/lang/annotation/Inherited"
+        || anno_internal == "java/lang/annotation/Repeatable"
+    {
+        return true
+    }
+    false
+}
+
+/// Compile AST `Annotation` list into JVMS `CompiledAnnotation` payloads for `ClassWriter`.
+pub fn compile_annotations(
+    annos: Vec<javac.tree.Annotation>,
+    pkg: str,
+    imports: Vec<javac.tree.ImportDecl>,
+    runtime_visible_set: Set<str>,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+    pool: javac.tree.AstPool,
+) -> Vec<javac.code.CompiledAnnotation> needs { std.sys.Fs } {
+    let out: Vec<javac.code.CompiledAnnotation> = []
+    let empty_tp: Vec<str> = []
+    for a in annos {
+        let internal = resolve_type_name(a.name, pkg, imports, fm, mut st, empty_tp)
+        // Skip source-only `@Override` and `@SuppressWarnings` from classfile emission (exact javac behavior).
+        if internal == "java/lang/Override" || internal == "java/lang/SuppressWarnings" {
+            continue
+        }
+        let pairs: Vec<(str, javac.code.AnnoElementVal)> = []
+        for arg in a.args {
+            if arg.is_array {
+                let items: Vec<javac.code.AnnoElementVal> = []
+                for it in arg.array_items {
+                    if eval_anno_expr(it, pool, pkg, imports, fm, mut st) is .Some(ev) {
+                        items.push(move ev)
+                    }
+                }
+                pairs.push((arg.name.clone(), .ArrayVal { items: move items }))
+            } else if arg.value is .Some(ve) {
+                if eval_anno_expr(ve, pool, pkg, imports, fm, mut st) is .Some(ev) {
+                    pairs.push((arg.name.clone(), move ev))
+                }
+            }
+        }
+        let vis = is_runtime_visible_annotation(internal, runtime_visible_set)
+        out.push(javac.code.CompiledAnnotation {
+            type_desc: "L$internal;",
+            visible: vis,
+            pairs: move pairs,
+        })
+    }
+    out
+}
+
+/// Check if an `@interface` declaration has `@Retention(RetentionPolicy.RUNTIME)`.
+pub fn has_runtime_retention(td: javac.tree.TypeDecl, pool: javac.tree.AstPool) -> bool {
+    for a in td.annotations {
+        if a.name == "Retention" || a.name == "java.lang.annotation.Retention" {
+            for arg in a.args {
+                if arg.value is .Some(ve) {
+                    match pool.exprs[ve.raw.to_u64()].kind {
+                        .FieldAccess { name, .. } => { if name == "RUNTIME" { return true } }
+                        .Ident { name } => { if name == "RUNTIME" { return true } }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Compile a JPMS `module-info.java` AST declaration into JVMS §4.7.25 `CompiledModule`.
+pub fn compile_module_decl(md: javac.tree.ModuleDecl) -> javac.code.CompiledModule {
+    let mod_flags: u16 = if md.is_open { javac.jvm.MOD_ACC_OPEN } else { 0 }
+    let reqs: Vec<javac.code.CompiledModuleRequires> = []
+    let exps: Vec<javac.code.CompiledModuleExports> = []
+    let ops: Vec<javac.code.CompiledModuleOpens> = []
+    let uses_list: Vec<str> = []
+    let provs: Vec<javac.code.CompiledModuleProvides> = []
+    let has_java_base = false
+
+    for dir in md.directives {
+        match dir {
+            .Req { is_transitive, is_static, module_name, .. } => {
+                if module_name == "java.base" { has_java_base = true }
+                let rf: u16 = 0
+                if is_transitive { rf |= javac.jvm.MOD_ACC_TRANSITIVE }
+                if is_static { rf |= javac.jvm.MOD_ACC_STATIC_PHASE }
+                reqs.push(javac.code.CompiledModuleRequires { module_name: module_name.clone(), flags: rf })
+            }
+            .Exports { pkg, to_modules, .. } => {
+                exps.push(javac.code.CompiledModuleExports {
+                    pkg_internal: pkg.replace(".", "/"),
+                    flags: 0,
+                    to_modules: to_modules.clone(),
+                })
+            }
+            .Opens { pkg, to_modules, .. } => {
+                ops.push(javac.code.CompiledModuleOpens {
+                    pkg_internal: pkg.replace(".", "/"),
+                    flags: 0,
+                    to_modules: to_modules.clone(),
+                })
+            }
+            .Uses { service, .. } => {
+                uses_list.push(service.replace(".", "/"))
+            }
+            .Provides { service, with_impls, .. } => {
+                let imps: Vec<str> = []
+                for wi in with_impls { imps.push(wi.replace(".", "/")) }
+                provs.push(javac.code.CompiledModuleProvides {
+                    service_internal: service.replace(".", "/"),
+                    impl_internals: move imps,
+                })
+            }
+        }
+    }
+
+    // JLS §7.7.1 / JVMS §4.7.25: every module other than `java.base` implicitly requires `java.base` (ACC_MANDATED).
+    if md.name != "java.base" && !has_java_base {
+        reqs.push(javac.code.CompiledModuleRequires {
+            module_name: "java.base",
+            flags: javac.jvm.MOD_ACC_MANDATED,
+        })
+    }
+
+    javac.code.CompiledModule {
+        name: md.name.clone(),
+        flags: mod_flags,
+        req_list: move reqs,
+        export_list: move exps,
+        open_list: move ops,
+        uses_list: move uses_list,
+        provide_list: move provs,
+    }
+}

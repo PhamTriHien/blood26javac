@@ -35,7 +35,9 @@ pub fn ensure_class_loaded(
 priv struct LocalBinding {
     name: str
     ty: javac.code.SemType
+    gen_ty: Option<javac.code.GenType>
     is_final: bool
+    is_blank_final: bool
     is_unnamed: bool
 }
 
@@ -50,13 +52,31 @@ priv struct CheckCtx {
     in_ctor_prologue: bool
     seen_explicit_ctor: bool
     switch_depth: u32
+    type_params: Vec<str>
+    type_param_bounds: Map<str, javac.code.SemType>
+    mutated_locals: Set<str>
+    expected_type: Option<javac.code.SemType>
+    expected_gen_type: Option<javac.code.GenType>
+    lambda_seq: u32
+    anon_seq: u32
+    local_type_map: Map<str, str>
     scopes: Vec<Vec<LocalBinding>>
 }
 
 priv fn CheckCtx.push_scope(mut ctx: CheckCtx) { ctx.scopes.push([]) }
 priv fn CheckCtx.pop_scope(mut ctx: CheckCtx) { let _ = ctx.scopes.pop() ?? [] }
 
-priv fn CheckCtx.declare(mut ctx: CheckCtx, name: str, ty: javac.code.SemType, is_final: bool, is_unnamed: bool, span: javac.util.Span, mut log: javac.util.Log) {
+priv fn CheckCtx.declare_full(
+    mut ctx: CheckCtx,
+    name: str,
+    ty: javac.code.SemType,
+    gen_ty: Option<javac.code.GenType>,
+    is_final: bool,
+    is_blank_final: bool,
+    is_unnamed: bool,
+    span: javac.util.Span,
+    mut log: javac.util.Log,
+) {
     if ctx.scopes.is_empty() { ctx.scopes.push([]) }
     if !is_unnamed {
         for sc in ctx.scopes {
@@ -69,7 +89,18 @@ priv fn CheckCtx.declare(mut ctx: CheckCtx, name: str, ty: javac.code.SemType, i
         }
     }
     let last = ctx.scopes.len() - 1
-    ctx.scopes[last].push(LocalBinding { name: name.clone(), ty: ty.clone(), is_final, is_unnamed })
+    ctx.scopes[last].push(LocalBinding {
+        name: name.clone(),
+        ty: ty.clone(),
+        gen_ty: gen_ty.clone(),
+        is_final,
+        is_blank_final,
+        is_unnamed,
+    })
+}
+
+priv fn CheckCtx.declare(mut ctx: CheckCtx, name: str, ty: javac.code.SemType, is_final: bool, is_unnamed: bool, span: javac.util.Span, mut log: javac.util.Log) {
+    ctx.declare_full(name, ty, .None, is_final, false, is_unnamed, span, mut log)
 }
 
 priv fn CheckCtx.lookup_local(ctx: CheckCtx, name: str) -> Option<LocalBinding> {
@@ -83,29 +114,89 @@ priv fn CheckCtx.lookup_local(ctx: CheckCtx, name: str) -> Option<LocalBinding> 
     .None
 }
 
+priv fn CheckCtx.collect_outer_locals(ctx: CheckCtx) -> Map<str, javac.code.SemType> {
+    let out: Map<str, javac.code.SemType> = Map.new()
+    for sc in ctx.scopes {
+        for b in sc {
+            if !b.is_unnamed {
+                out.insert(b.name.clone(), b.ty.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn last_dot_index(s: str) -> Option<u64> {
+    let idx: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '.' { idx = .Some(i) }
+    }
+    idx
+}
+
 /// Resolve a simple or qualified Java type name against:
-/// 1. Type parameters (erased to `java/lang/Object`)
-/// 2. Explicit qualified name (`java.math.BigInteger` -> `java/math/BigInteger`)
-/// 3. Same-package source/binary classes
-/// 4. Explicit imports (`import a.b.C;`, `import a.b.*;`)
-/// 5. JEP 511 `import module M;` backed by real `ct.sym` module index
-/// 6. Implicit `java.lang.*` backed by real `ct.sym`
-priv fn resolve_type_name(
+/// type parameters, nested classes, qualified names (`pkg.Cls`, `Outer.Inner`, `Map.Entry`),
+/// same-package types, explicit/wildcard/module imports, and `java.lang.*`.
+pub fn resolve_type_name_in_owner(
     raw_name: str,
+    owner_internal: str,
     pkg_name: str,
     imports: Vec<javac.tree.ImportDecl>,
     fm: javac.file.JavacFileManager,
     mut st: javac.code.SymbolTable,
     type_params: Vec<str>,
+    type_param_bounds: Map<str, javac.code.SemType>,
 ) -> str needs { std.sys.Fs } {
     for tp in type_params {
-        if tp == raw_name { return "java/lang/Object" }
+        if tp == raw_name {
+            if type_param_bounds.lookup(raw_name) is .Some(bty) {
+                if bty is .Class { internal_name } { return internal_name }
+            }
+            return "java/lang/Object"
+        }
     }
     if raw_name.contains(".") {
-        let internal = raw_name.replace(".", "/")
-        ensure_class_loaded(internal, fm, mut st, 0)
-        return internal
+        let direct = raw_name.replace(".", "/")
+        if st.by_internal.contains(direct) || fm.has_binary_class(direct) {
+            ensure_class_loaded(direct, fm, mut st, 0)
+            return direct
+        }
+        // Try nested member class `Outer.Inner` or `Map.Entry` -> `Outer$Inner`
+        if last_dot_index(raw_name) is .Some(dot) {
+            let prefix = raw_name[0..dot].clone()
+            let suffix = raw_name[(dot + 1)..raw_name.len()].clone()
+            let resolved_outer = resolve_type_name_in_owner(prefix, owner_internal, pkg_name, imports, fm, mut st, [], Map.new())
+            let nested = "$resolved_outer$$$suffix"
+            if st.by_internal.contains(nested) || fm.has_binary_class(nested) {
+                ensure_class_loaded(nested, fm, mut st, 0)
+                return nested
+            }
+        }
+        ensure_class_loaded(direct, fm, mut st, 0)
+        return direct
     }
+
+    // 0. Check nested classes of current owner and enclosing owners
+    if !owner_internal.is_empty() {
+        let cand_nested = "$owner_internal$$$raw_name"
+        if st.by_internal.contains(cand_nested) || fm.has_binary_class(cand_nested) {
+            ensure_class_loaded(cand_nested, fm, mut st, 0)
+            return cand_nested
+        }
+        // Walk enclosing classes via `$`
+        let cur_enc = owner_internal.clone()
+        while cur_enc.contains("$") {
+            let last_d: u64 = 0
+            for i in 0..cur_enc.len() { if cur_enc.byte(i) == '$' { last_d = i } }
+            cur_enc = cur_enc[0..last_d].clone()
+            let enc_nested = "$cur_enc$$$raw_name"
+            if st.by_internal.contains(enc_nested) || fm.has_binary_class(enc_nested) {
+                ensure_class_loaded(enc_nested, fm, mut st, 0)
+                return enc_nested
+            }
+        }
+    }
+
     // 1. Same package user/classpath class
     let in_pkg = if pkg_name.is_empty() { raw_name.clone() } else { "${pkg_name.replace(".", "/")}/$raw_name" }
     if st.by_internal.contains(in_pkg) || fm.has_binary_class(in_pkg) {
@@ -118,67 +209,152 @@ priv fn resolve_type_name(
             if imp.path.ends_with(".$raw_name") {
                 let internal = imp.path.replace(".", "/")
                 ensure_class_loaded(internal, fm, mut st, 0)
+                if st.by_internal.contains(internal) || fm.has_binary_class(internal) {
+                    return internal
+                }
+                if last_dot_index(imp.path) is .Some(d) {
+                    let pre_raw = imp.path[0..d].clone()
+                    let pre = pre_raw.replace(".", "/")
+                    let nested = "$pre$$$raw_name"
+                    ensure_class_loaded(nested, fm, mut st, 0)
+                    if st.by_internal.contains(nested) || fm.has_binary_class(nested) {
+                        return nested
+                    }
+                }
                 return internal
             }
         }
     }
-    // 3. Implicit `java.lang.*` (always checked before wildcard imports per JLS §6.4.1)
+    // 3. Implicit java.lang.* from real ct.sym
     let jl = "java/lang/$raw_name"
-    if st.by_internal.contains(jl) || fm.has_binary_class(jl) {
+    if fm.has_binary_class(jl) || st.by_internal.contains(jl) {
         ensure_class_loaded(jl, fm, mut st, 0)
         return jl
     }
-    // 4. Wildcard package imports (`import java.util.*;`)
+    // 4. Wildcard package imports `import pkg.*;`
     for imp in imports {
         if !imp.is_static && !imp.is_module && imp.is_wildcard {
             let cand = "${imp.path.replace(".", "/")}/$raw_name"
-            if st.by_internal.contains(cand) || fm.has_binary_class(cand) {
+            if fm.has_binary_class(cand) || st.by_internal.contains(cand) {
                 ensure_class_loaded(cand, fm, mut st, 0)
                 return cand
             }
         }
     }
-    // 5. JEP 511 Module imports (`import module java.base;`) directly from real `ct.sym` index!
+    // 5. JEP 511 `import module M;` backed by real `ct.sym` module index
     for imp in imports {
         if imp.is_module {
-            if fm.resolve_in_module(imp.path, raw_name) is .Some(mod_cls) {
-                ensure_class_loaded(mod_cls, fm, mut st, 0)
-                return mod_cls
+            if fm.resolve_in_module(imp.path, raw_name) is .Some(found) {
+                ensure_class_loaded(found, fm, mut st, 0)
+                return found
             }
         }
     }
-    // 6. Any registered source class by simple name
-    if st.by_simple.lookup(raw_name) is .Some(cidx) {
-        return st.classes[cidx.to_u64()].internal_name.clone()
+    // 6. Source class in symbol table by simple name
+    if st.by_simple.lookup(raw_name) is .Some(idx) {
+        return st.classes[idx.to_u64()].internal_name.clone()
     }
-    // 7. Offline fallback when `ct.sym` is unavailable (e.g. MemFs-only unit tests)
+    // 7. Minimal offline fallback when running pure in-memory MemFs unit tests without ct.sym
     if offline_fallback_class(raw_name, imports) is .Some(fb) {
         return fb
     }
     in_pkg
 }
 
-priv fn offline_fallback_class(name: str, imports: Vec<javac.tree.ImportDecl>) -> Option<str> {
-    match name {
-        "Object" | "String" | "StringBuilder" | "System" | "IO" | "Math" | "Integer" | "Long" | "Double" |
-        "Float" | "Boolean" | "Character" | "Byte" | "Short" | "Number" | "CharSequence" | "Comparable" |
-        "Iterable" | "AutoCloseable" | "Record" | "Enum" | "Throwable" | "Exception" | "RuntimeException" |
-        "IllegalArgumentException" | "NullPointerException" | "ArithmeticException" | "MatchException" => return .Some("java/lang/$name")
-        _ => ()
+pub fn resolve_type_name(
+    raw_name: str,
+    pkg_name: str,
+    imports: Vec<javac.tree.ImportDecl>,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+    type_params: Vec<str>,
+) -> str needs { std.sys.Fs } {
+    resolve_type_name_in_owner(raw_name, "", pkg_name, imports, fm, mut st, type_params, Map.new())
+}
+
+priv fn offline_fallback_class(raw_name: str, imports: Vec<javac.tree.ImportDecl>) -> Option<str> {
+    if raw_name == "Object" || raw_name == "String" || raw_name == "System" || raw_name == "Math"
+        || raw_name == "Integer" || raw_name == "Long" || raw_name == "Double" || raw_name == "Float"
+        || raw_name == "Boolean" || raw_name == "Character" || raw_name == "Byte" || raw_name == "Short"
+        || raw_name == "Number" || raw_name == "Throwable" || raw_name == "Exception"
+        || raw_name == "RuntimeException" || raw_name == "IllegalArgumentException"
+        || raw_name == "IllegalStateException" || raw_name == "NullPointerException"
+        || raw_name == "StringBuilder" || raw_name == "Record" || raw_name == "Enum"
+        || raw_name == "IO" || raw_name == "AutoCloseable" || raw_name == "Iterable"
+        || raw_name == "Runnable" || raw_name == "Comparable" || raw_name == "Class"
+    {
+        return .Some("java/lang/$raw_name")
     }
     for imp in imports {
         if imp.is_module && imp.path == "java.base" {
-            match name {
-                "ArrayList" | "List" | "HashMap" | "Map" | "Arrays" | "Objects" | "Iterator" => return .Some("java/util/$name")
-                "PrintStream" => return .Some("java/io/PrintStream")
-                _ => ()
+            if raw_name == "List" || raw_name == "ArrayList" || raw_name == "Map" || raw_name == "HashMap" || raw_name == "Comparator" {
+                return .Some("java/util/$raw_name")
+            }
+            if raw_name == "Function" || raw_name == "Predicate" || raw_name == "Consumer" || raw_name == "Supplier" {
+                return .Some("java/util/function/$raw_name")
             }
         }
     }
     .None
 }
 
-priv fn resolve_ast_type(
+pub fn resolve_ast_type_full(
+    pool: javac.tree.AstPool,
+    tid: javac.tree.TypeId,
+    owner_internal: str,
+    pkg_name: str,
+    imports: Vec<javac.tree.ImportDecl>,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+    type_params: Vec<str>,
+    type_param_bounds: Map<str, javac.code.SemType>,
+    local_type_map: Map<str, str>,
+    mut out_map: Map<u32, javac.code.SemType>,
+) -> (javac.code.SemType, javac.code.GenType) needs { std.sys.Fs } {
+    let node = pool.types[tid.raw.to_u64()]
+    let pair: (javac.code.SemType, javac.code.GenType) = match node.kind {
+        .Primitive { prim } => (javac.code.SemType.Prim { prim }, javac.code.GenType.Prim { prim })
+        .Var => (.Error, javac.code.GenType.Class { internal_name: "java/lang/Object", type_args: [] })
+        .Named { name, type_args, .. } => {
+            let is_tp = for tp in type_params { if tp == name { break true } } else { false }
+            if is_tp {
+                let bound_sem = type_param_bounds.lookup(name) ?? javac.code.SemType.object()
+                (move bound_sem, javac.code.GenType.TypeVar { name: name.clone() })
+            } else if local_type_map.lookup(name) is .Some(local_internal) {
+                let sem = javac.code.SemType.Class { internal_name: local_internal.clone() }
+                let gt = javac.code.GenType.Class { internal_name: move local_internal, type_args: [] }
+                (move sem, move gt)
+            } else {
+                let internal = resolve_type_name_in_owner(name, owner_internal, pkg_name, imports, fm, mut st, type_params, type_param_bounds)
+                let gargs: Vec<javac.code.GenType> = []
+                for ta in type_args {
+                    let sub = resolve_ast_type_full(pool, ta, owner_internal, pkg_name, imports, fm, mut st, type_params, type_param_bounds, local_type_map, mut out_map)
+                    gargs.push(sub.1)
+                }
+                let sem = javac.code.SemType.Class { internal_name: internal.clone() }
+                let gt = javac.code.GenType.Class { internal_name: move internal, type_args: move gargs }
+                (move sem, move gt)
+            }
+        }
+        .Array { elem, dims } => {
+            let base = resolve_ast_type_full(pool, elem, owner_internal, pkg_name, imports, fm, mut st, type_params, type_param_bounds, local_type_map, mut out_map)
+            (base.0.with_array_dims(dims), javac.code.GenType.Array { elem: [base.1], dims })
+        }
+        .Wildcard { bound_kind, bound } => {
+            if bound is .Some(btid) {
+                let br = resolve_ast_type_full(pool, btid, owner_internal, pkg_name, imports, fm, mut st, type_params, type_param_bounds, local_type_map, mut out_map)
+                let sem = if bound_kind == 1 { br.0 } else { javac.code.SemType.object() }
+                (move sem, javac.code.GenType.Wildcard { kind: bound_kind, bound: [br.1] })
+            } else {
+                (javac.code.SemType.object(), javac.code.GenType.Wildcard { kind: 0, bound: [] })
+            }
+        }
+    }
+    out_map.insert(tid.raw, pair.0.clone())
+    pair
+}
+
+pub fn resolve_ast_type(
     pool: javac.tree.AstPool,
     tid: javac.tree.TypeId,
     pkg_name: str,
@@ -188,22 +364,35 @@ priv fn resolve_ast_type(
     type_params: Vec<str>,
     mut out_map: Map<u32, javac.code.SemType>,
 ) -> javac.code.SemType needs { std.sys.Fs } {
-    let node = pool.types[tid.raw.to_u64()]
-    let ty = match node.kind {
-        .Primitive { prim } => javac.code.SemType.Prim { prim }
-        .Var => .Error
-        .Named { name, .. } => {
-            let internal = resolve_type_name(name, pkg_name, imports, fm, mut st, type_params)
-            .Class { internal_name: move internal }
+    resolve_ast_type_full(pool, tid, "", pkg_name, imports, fm, mut st, type_params, Map.new(), Map.new(), mut out_map).0
+}
+
+priv fn build_type_param_bounds(
+    decls: Vec<javac.tree.TypeParamDecl>,
+    owner_internal: str,
+    pkg: str,
+    imports: Vec<javac.tree.ImportDecl>,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+    pool: javac.tree.AstPool,
+    mut resolved_types: Map<u32, javac.code.SemType>,
+) -> (Map<str, javac.code.SemType>, Vec<javac.code.TypeParamSig>) needs { std.sys.Fs } {
+    let bmap: Map<str, javac.code.SemType> = Map.new()
+    let sigs: Vec<javac.code.TypeParamSig> = []
+    let names: Vec<str> = []
+    for d in decls { names.push(d.name.clone()) }
+    for d in decls {
+        let gbounds: Vec<javac.code.GenType> = []
+        let first_sem = javac.code.SemType.object()
+        for i in 0..d.bounds.len() {
+            let r = resolve_ast_type_full(pool, d.bounds[i], owner_internal, pkg, imports, fm, mut st, names, Map.new(), Map.new(), mut resolved_types)
+            if i == 0 { first_sem = r.0 }
+            gbounds.push(r.1)
         }
-        .Array { elem, dims } => {
-            let base = resolve_ast_type(pool, elem, pkg_name, imports, fm, mut st, type_params, mut out_map)
-            base.with_array_dims(dims)
-        }
-        .Wildcard => javac.code.SemType.object()
+        bmap.insert(d.name.clone(), move first_sem)
+        sigs.push(javac.code.TypeParamSig { name: d.name.clone(), bounds: move gbounds })
     }
-    out_map.insert(tid.raw, ty.clone())
-    ty
+    (move bmap, move sigs)
 }
 
 priv fn is_subclass_of(st: javac.code.SymbolTable, sub: str, sup: str) -> bool {
@@ -221,7 +410,6 @@ priv fn is_subclass_of(st: javac.code.SymbolTable, sub: str, sup: str) -> bool {
         cur = sym.super_name.clone()
         depth += 1
     }
-    // Offline minimal hierarchy fallback when ct.sym is not attached
     if sup == "java/lang/CharSequence" && (sub == "java/lang/String" || sub == "java/lang/StringBuilder") { return true }
     if sup == "java/lang/Iterable" && (sub == "java/util/List" || sub == "java/util/ArrayList") { return true }
     false
@@ -241,7 +429,11 @@ priv fn assign_cost(st: javac.code.SymbolTable, target: javac.code.SemType, sour
         }
         (.Class { internal_name: tc }, .Prim { prim: sp }) => {
             if tc == javac.code.boxed_class_name(sp) { 2 }
-            else if tc == "java/lang/Object" || (tc == "java/lang/Number" && !(sp is .Boolean) && !(sp is .Char)) { 3 }
+            else if tc == "java/lang/Object"
+                || tc == "java/io/Serializable"
+                || tc == "java/lang/Comparable"
+                || (tc == "java/lang/Number" && !(sp is .Boolean) && !(sp is .Char))
+            { 3 }
             else { 999 }
         }
         (.Prim { prim: tp }, .Class { internal_name: sc }) => {
@@ -266,18 +458,51 @@ pub fn is_assignable(st: javac.code.SymbolTable, target: javac.code.SemType, sou
     assign_cost(st, target, source) < 999
 }
 
-priv fn call_match_score(st: javac.code.SymbolTable, params: Vec<javac.code.SemType>, args: Vec<javac.code.SemType>) -> u32 {
-    if params.len() != args.len() { return 999 }
-    let total: u32 = 0
-    for i in 0..params.len() {
-        let c = assign_cost(st, params[i], args[i])
-        if c >= 999 { return 999 }
-        total += c
-    }
-    total
+priv fn is_boolean_or_boxed(ty: javac.code.SemType) -> bool {
+    ty.is_boolean() || ty == (javac.code.SemType.Class { internal_name: "java/lang/Boolean" })
 }
 
-priv fn find_field(owner: str, name: str, fm: javac.file.JavacFileManager, mut st: javac.code.SymbolTable) -> Option<javac.code.ResolvedField> needs { std.sys.Fs } {
+priv fn is_integral_or_boxed(ty: javac.code.SemType) -> bool {
+    if ty.is_integral() { return true }
+    if ty is .Class { internal_name } {
+        if javac.code.unboxed_prim(internal_name) is .Some(p) {
+            return javac.code.SemType.Prim { prim: p }.is_integral()
+        }
+    }
+    false
+}
+
+/// JLS §15.12.2 overload scoring including Phase 3 varargs (`is_varargs`).
+priv fn call_match_score(st: javac.code.SymbolTable, params: Vec<javac.code.SemType>, args: Vec<javac.code.SemType>, is_varargs: bool) -> u32 {
+    if params.len() == args.len() {
+        let total: u32 = 0
+        let ok = for i in 0..params.len() {
+            let c = assign_cost(st, params[i], args[i])
+            if c >= 999 { break false }
+            total += c
+        } else { true }
+        if ok { return total }
+    }
+    if is_varargs && !params.is_empty() && args.len() >= params.len() - 1 {
+        let fixed = params.len() - 1
+        let Some(elem_ty) = params[fixed].array_element() else { return 999 }
+        let total: u32 = 20 // Phase 3 penalty so exact fixed-arity always wins
+        for i in 0..fixed {
+            let c = assign_cost(st, params[i], args[i])
+            if c >= 999 { return 999 }
+            total += c
+        }
+        for i in fixed..args.len() {
+            let c = assign_cost(st, elem_ty, args[i])
+            if c >= 999 { return 999 }
+            total += c
+        }
+        return total
+    }
+    999
+}
+
+priv fn find_field(owner: str, name: str, fm: javac.file.JavacFileManager, mut st: javac.code.SymbolTable) -> Option<(javac.code.ResolvedField, Option<javac.code.GenType>)> needs { std.sys.Fs } {
     ensure_class_loaded(owner, fm, mut st, 0)
     let cur = owner.clone()
     let depth: u32 = 0
@@ -287,7 +512,7 @@ priv fn find_field(owner: str, name: str, fm: javac.file.JavacFileManager, mut s
         let sym = st.classes[cidx.to_u64()]
         for f in sym.fields {
             if f.name == name {
-                return .Some(javac.code.ResolvedField {
+                let rf = javac.code.ResolvedField {
                     owner: sym.internal_name.clone(),
                     name: f.name.clone(),
                     descriptor: f.ty.jvm_descriptor(),
@@ -295,7 +520,8 @@ priv fn find_field(owner: str, name: str, fm: javac.file.JavacFileManager, mut s
                     is_static: javac.code.has_flag(f.flags, javac.code.FLAG_STATIC),
                     is_final: javac.code.has_flag(f.flags, javac.code.FLAG_FINAL),
                     is_array_length: false,
-                })
+                }
+                return .Some((move rf, f.gen_type.clone()))
             }
         }
         let ifaces = sym.interfaces.clone()
@@ -307,62 +533,96 @@ priv fn find_field(owner: str, name: str, fm: javac.file.JavacFileManager, mut s
         cur = next_sup
         depth += 1
     }
-    // Offline fallback for MemFs tests without ct.sym
     if owner == "java/lang/System" && (name == "out" || name == "err") {
         let ps = javac.code.SemType.Class { internal_name: "java/io/PrintStream" }
-        return .Some(javac.code.ResolvedField { owner: "java/lang/System", name: name.clone(), descriptor: ps.jvm_descriptor(), field_type: move ps, is_static: true, is_final: true, is_array_length: false })
+        let rf = javac.code.ResolvedField { owner: "java/lang/System", name: name.clone(), descriptor: ps.jvm_descriptor(), field_type: move ps, is_static: true, is_final: true, is_array_length: false }
+        return .Some((move rf, .None))
     }
     .None
 }
 
-priv fn find_method(owner: str, name: str, arg_types: Vec<javac.code.SemType>, force_special: bool, fm: javac.file.JavacFileManager, mut st: javac.code.SymbolTable) -> Option<javac.code.ResolvedCall> needs { std.sys.Fs } {
-    ensure_class_loaded(owner, fm, mut st, 0)
-    // Ensure argument classes are loaded so subtype checks are exact!
+priv fn find_method_scored(
+    receiver_owner: str,
+    name: str,
+    arg_types: Vec<javac.code.SemType>,
+    force_special: bool,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+) -> Option<(u32, javac.code.ResolvedCall, Option<javac.code.MethodSymbol>)> needs { std.sys.Fs } {
+    ensure_class_loaded(receiver_owner, fm, mut st, 0)
     for at in arg_types {
         if at is .Class { internal_name } { ensure_class_loaded(internal_name, fm, mut st, 0) }
     }
 
+    let recv_is_iface = if st.find_class(receiver_owner) is .Some(ridx) {
+        let rk = st.classes[ridx.to_u64()].kind
+        rk is .Interface || rk is .Annotation
+    } else { false }
+
     let best_score: u32 = 999
     let best_call: Option<javac.code.ResolvedCall> = .None
+    let best_msym: Option<javac.code.MethodSymbol> = .None
 
-    let cur = owner.clone()
+    let cur = receiver_owner.clone()
     let depth: u32 = 0
     while depth < 32 {
         ensure_class_loaded(cur, fm, mut st, 0)
         let Some(cidx) = st.find_class(cur) else { break }
         let sym = st.classes[cidx.to_u64()]
+        let sym_is_iface = sym.kind is .Interface || sym.kind is .Annotation
         for m in sym.methods {
             if m.name != name { continue }
-            // Skip synthetic/bridge methods when selecting best overload.
             if javac.code.has_flag(m.flags, javac.code.ACC_BRIDGE) || javac.code.has_flag(m.flags, javac.code.FLAG_SYNTHETIC) { continue }
-            let score = call_match_score(st, m.param_types, arg_types)
+            let score = call_match_score(st, m.param_types, arg_types, m.is_varargs)
             if score < best_score {
                 best_score = score
                 let is_static = javac.code.has_flag(m.flags, javac.code.FLAG_STATIC)
                 let is_priv = javac.code.has_flag(m.flags, javac.code.FLAG_PRIVATE)
                 let ik: javac.code.InvokeKind = if is_static { .Static }
                 else if force_special || is_priv { .Special }
-                else if sym.kind is .Interface { .Interface }
+                else if sym_is_iface { .Interface }
                 else { .Virtual }
+                // Use receiver type for non-static non-special virtual calls on classes to avoid
+                // `IllegalAccessError` when a public method is inherited from a package-private superclass
+                // (e.g. `java/lang/AbstractStringBuilder` via `StringBuilder`).
+                let eff_owner = if ik is .Virtual && !recv_is_iface && !sym_is_iface {
+                    receiver_owner.clone()
+                } else {
+                    sym.internal_name.clone()
+                }
+                let eff_owner_is_iface = if ik is .Virtual && !recv_is_iface && !sym_is_iface {
+                    false
+                } else {
+                    sym_is_iface
+                }
                 let desc = javac.code.method_descriptor(m.param_types, m.return_type)
                 best_call = .Some(javac.code.ResolvedCall {
-                    owner: sym.internal_name.clone(),
+                    owner: move eff_owner,
                     name: m.name.clone(),
                     descriptor: move desc,
                     invoke_kind: ik,
                     param_types: m.param_types.clone(),
                     return_type: m.return_type.clone(),
                     is_varargs: m.is_varargs,
+                    owner_is_interface: eff_owner_is_iface,
                 })
-                if best_score == 0 { return best_call }
+                best_msym = .Some(m.clone())
+                if best_score == 0 {
+                    return .Some((0, best_call ?? { return .None }, move best_msym))
+                }
             }
         }
         let ifaces = sym.interfaces.clone()
         let next_sup = sym.super_name.clone()
-        // Check implemented interfaces
         for iface in ifaces {
-            if find_method(iface, name, arg_types, false, fm, mut st) is .Some(ic) {
-                if best_call is .None { best_call = .Some(ic) }
+            if find_method_scored(iface, name, arg_types, false, fm, mut st) is .Some(ic) {
+                if ic.0 < best_score {
+                    best_score = ic.0
+                    let ic_call = ic.1
+                    // If invoking an interface method through a concrete class, keep `.Interface` on the interface.
+                    best_call = .Some(move ic_call)
+                    best_msym = ic.2
+                }
             }
         }
         if next_sup == cur || cur == "java/lang/Object" { break }
@@ -370,11 +630,50 @@ priv fn find_method(owner: str, name: str, arg_types: Vec<javac.code.SemType>, f
         depth += 1
     }
 
-    if best_call is .Some(_) {
-        return best_call
+    if best_call is .Some(bc) {
+        return .Some((best_score, move bc, move best_msym))
     }
-    // Minimal offline fallback when running pure in-memory tests without ct.sym
-    offline_fallback_method(owner, name, arg_types)
+    if offline_fallback_method(receiver_owner, name, arg_types) is .Some(fb) {
+        return .Some((1, move fb, .None))
+    }
+    .None
+}
+
+/// Find a candidate method matching `name` and arity (used to extract target functional-interface
+/// types for lambda/method-ref arguments before full overload resolution!).
+priv fn peek_method_for_lambda_args(
+    receiver_owner: str,
+    name: str,
+    arg_count: u64,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+) -> Option<javac.code.MethodSymbol> needs { std.sys.Fs } {
+    ensure_class_loaded(receiver_owner, fm, mut st, 0)
+    let cur = receiver_owner.clone()
+    let depth: u32 = 0
+    while depth < 16 {
+        ensure_class_loaded(cur, fm, mut st, 0)
+        let Some(cidx) = st.find_class(cur) else { break }
+        let sym = st.classes[cidx.to_u64()]
+        for m in sym.methods {
+            if m.name == name && !javac.code.has_flag(m.flags, javac.code.ACC_BRIDGE) {
+                if m.param_types.len() == arg_count || (m.is_varargs && arg_count + 1 >= m.param_types.len()) {
+                    return .Some(m.clone())
+                }
+            }
+        }
+        let ifaces = sym.interfaces.clone()
+        let next_sup = sym.super_name.clone()
+        for iface in ifaces {
+            if peek_method_for_lambda_args(iface, name, arg_count, fm, mut st) is .Some(im) {
+                return .Some(im)
+            }
+        }
+        if next_sup == cur || cur == "java/lang/Object" { break }
+        cur = next_sup
+        depth += 1
+    }
+    .None
 }
 
 priv fn offline_fallback_method(owner: str, name: str, arg_types: Vec<javac.code.SemType>) -> Option<javac.code.ResolvedCall> {
@@ -416,7 +715,7 @@ priv fn find_ctor(owner: str, arg_types: Vec<javac.code.SemType>, fm: javac.file
         let best_score: u32 = 999
         let best: Option<javac.code.ResolvedCall> = .None
         for c in sym.ctors {
-            let score = call_match_score(st, c.param_types, arg_types)
+            let score = call_match_score(st, c.param_types, arg_types, c.is_varargs)
             if score < best_score {
                 best_score = score
                 let desc = javac.code.method_descriptor(c.param_types, javac.code.SemType.void())
@@ -434,7 +733,6 @@ priv fn find_ctor(owner: str, arg_types: Vec<javac.code.SemType>, fm: javac.file
         }
         if best is .Some(_) { return best }
     }
-    // Offline fallback for MemFs unit tests
     if owner == "java/lang/Object" || owner == "java/util/ArrayList" || owner == "java/lang/IllegalArgumentException" || owner == "java/lang/RuntimeException" {
         let desc = javac.code.method_descriptor(arg_types, javac.code.SemType.void())
         return .Some(javac.code.ResolvedCall { owner: owner.clone(), name: "<init>", descriptor: move desc, invoke_kind: .Special, param_types: arg_types.clone(), return_type: javac.code.SemType.void(), is_varargs: false })
@@ -442,7 +740,15 @@ priv fn find_ctor(owner: str, arg_types: Vec<javac.code.SemType>, fm: javac.file
     .None
 }
 
-priv fn register_type_decl(pool: javac.tree.AstPool, units: Vec<javac.tree.CompilationUnit>, unit_idx: u32, decl_idx: u32, enclosing_internal: str, mut st: javac.code.SymbolTable, mut log: javac.util.Log) {
+priv fn register_type_decl(
+    pool: javac.tree.AstPool,
+    units: Vec<javac.tree.CompilationUnit>,
+    unit_idx: u32,
+    decl_idx: u32,
+    enclosing_internal: str,
+    mut st: javac.code.SymbolTable,
+    mut log: javac.util.Log,
+) {
     let unit = units[unit_idx.to_u64()]
     let td = pool.type_decls[decl_idx.to_u64()]
     let pkg: str = match unit.package_name { .Some(p) => p.clone(), .None => "" }
@@ -458,6 +764,10 @@ priv fn register_type_decl(pool: javac.tree.AstPool, units: Vec<javac.tree.Compi
     st.by_internal.insert(internal.clone(), cidx)
     if !st.by_simple.contains(td.name) { st.by_simple.insert(td.name.clone(), cidx) }
     let default_super = match td.kind { .Record => "java/lang/Record", .Enum => "java/lang/Enum", _ => "java/lang/Object" }
+    let is_nested = !enclosing_internal.is_empty()
+    let has_outer_this = is_nested
+        && (td.kind is .Class)
+        && !javac.code.has_flag(td.flags, javac.code.FLAG_STATIC)
     st.classes.push(javac.code.ClassSymbol {
         internal_name: internal.clone(),
         simple_name: td.name.clone(),
@@ -476,124 +786,276 @@ priv fn register_type_decl(pool: javac.tree.AstPool, units: Vec<javac.tree.Compi
         ctors: [],
         type_decl_idx: decl_idx,
         unit_idx,
+        type_params: td.type_params.clone(),
+        enclosing_class: if is_nested { .Some(enclosing_internal.clone()) } else { .None },
+        has_outer_this,
     })
-    for nested_idx in td.nested_types { register_type_decl(pool, units, unit_idx, nested_idx, internal, mut st, mut log) }
+    if is_nested {
+        if st.find_class(enclosing_internal) is .Some(eidx) {
+            st.classes[eidx.to_u64()].nested_classes.push(internal.clone())
+        }
+    }
+    for nested_idx in td.nested_types {
+        register_type_decl(pool, units, unit_idx, nested_idx, internal, mut st, mut log)
+    }
 }
 
-priv fn populate_class_members(pool: javac.tree.AstPool, units: Vec<javac.tree.CompilationUnit>, fm: javac.file.JavacFileManager, mut st: javac.code.SymbolTable, mut resolved_types: Map<u32, javac.code.SemType>, mut log: javac.util.Log) needs { std.sys.Fs } {
-    let source_class_count = st.classes.len()
-    for ci in 0..source_class_count {
-        let decl_idx = st.classes[ci].type_decl_idx
-        let unit_idx = st.classes[ci].unit_idx
-        let unit = units[unit_idx.to_u64()]
-        let td = pool.type_decls[decl_idx.to_u64()]
-        let pkg: str = match unit.package_name { .Some(p) => p.clone(), .None => "" }
-        let self_internal = st.classes[ci].internal_name.clone()
+priv fn populate_single_class(
+    ci: u64,
+    pool: javac.tree.AstPool,
+    units: Vec<javac.tree.CompilationUnit>,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+    mut resolved_types: Map<u32, javac.code.SemType>,
+    mut log: javac.util.Log,
+) needs { std.sys.Fs } {
+    let decl_idx = st.classes[ci].type_decl_idx
+    let unit_idx = st.classes[ci].unit_idx
+    let unit = units[unit_idx.to_u64()]
+    let td = pool.type_decls[decl_idx.to_u64()]
+    let pkg: str = match unit.package_name { .Some(p) => p.clone(), .None => "" }
+    let self_internal = st.classes[ci].internal_name.clone()
+    let has_outer_this = st.classes[ci].has_outer_this
+    let enc_cls_opt = st.classes[ci].enclosing_class.clone()
 
-        let super_name = st.classes[ci].super_name.clone()
-        let ifaces: Vec<str> = []
-        if td.kind is .Interface {
-            for ext in td.extends_types {
-                let t = resolve_ast_type(pool, ext, pkg, unit.imports, fm, mut st, td.type_params, mut resolved_types)
-                if t is .Class { internal_name } { ifaces.push(internal_name) }
-            }
-        } else {
-            if !td.extends_types.is_empty() {
-                let t = resolve_ast_type(pool, td.extends_types[0], pkg, unit.imports, fm, mut st, td.type_params, mut resolved_types)
-                if t is .Class { internal_name } { super_name = internal_name }
-            }
-            for imp_ty in td.implements_types {
-                let t = resolve_ast_type(pool, imp_ty, pkg, unit.imports, fm, mut st, td.type_params, mut resolved_types)
-                if t is .Class { internal_name } { ifaces.push(internal_name) }
+    let tp_built = build_type_param_bounds(td.type_param_decls, self_internal, pkg, unit.imports, fm, mut st, pool, mut resolved_types)
+    let cls_bounds = tp_built.0
+    let cls_tp_sigs = tp_built.1
+
+    let super_name = st.classes[ci].super_name.clone()
+    let super_gen = javac.code.GenType.Class { internal_name: super_name.clone(), type_args: [] }
+    let ifaces: Vec<str> = []
+    let iface_gens: Vec<javac.code.GenType> = []
+    let has_generic_header = !td.type_params.is_empty()
+
+    if td.kind is .Interface || td.kind is .Annotation {
+        if td.kind is .Annotation {
+            ifaces.push("java/lang/annotation/Annotation")
+            iface_gens.push(javac.code.GenType.Class { internal_name: "java/lang/annotation/Annotation", type_args: [] })
+        }
+        for ext in td.extends_types {
+            let r = resolve_ast_type_full(pool, ext, self_internal, pkg, unit.imports, fm, mut st, td.type_params, cls_bounds, Map.new(), mut resolved_types)
+            if r.0 is .Class { internal_name } {
+                ifaces.push(internal_name)
+                if r.1 is .Class { type_args, .. } { if !type_args.is_empty() { has_generic_header = true } }
+                iface_gens.push(r.1)
             }
         }
-        let permits: Vec<str> = []
-        for pt in td.permits_types {
-            let t = resolve_ast_type(pool, pt, pkg, unit.imports, fm, mut st, td.type_params, mut resolved_types)
-            if t is .Class { internal_name } { permits.push(internal_name) }
-        }
-
-        let fields: Vec<javac.code.FieldSymbol> = []
-        let methods: Vec<javac.code.MethodSymbol> = []
-        let ctors: Vec<javac.code.CtorSymbol> = []
-        let rec_comps: Vec<javac.code.FieldSymbol> = []
-        let enum_consts: Vec<str> = []
-
-        if td.kind is .Record {
-            let ctor_params: Vec<javac.code.SemType> = []
-            for comp in td.record_components {
-                let cty = resolve_ast_type(pool, comp.ty, pkg, unit.imports, fm, mut st, td.type_params, mut resolved_types)
-                rec_comps.push(javac.code.FieldSymbol { name: comp.name.clone(), ty: cty.clone(), flags: javac.code.FLAG_PRIVATE | javac.code.FLAG_FINAL })
-                fields.push(javac.code.FieldSymbol { name: comp.name.clone(), ty: cty.clone(), flags: javac.code.FLAG_PRIVATE | javac.code.FLAG_FINAL })
-                methods.push(javac.code.MethodSymbol { name: comp.name.clone(), param_types: [], return_type: cty.clone(), flags: javac.code.FLAG_PUBLIC, is_varargs: false })
-                ctor_params.push(move cty)
-            }
-            ctors.push(javac.code.CtorSymbol { param_types: move ctor_params, flags: javac.code.FLAG_PUBLIC, is_varargs: false })
-        }
-
-        if td.kind is .Enum {
-            let self_ty = javac.code.SemType.Class { internal_name: self_internal }
-            for ec in td.enum_constants {
-                enum_consts.push(ec.name.clone())
-                fields.push(javac.code.FieldSymbol { name: ec.name.clone(), ty: self_ty.clone(), flags: javac.code.FLAG_PUBLIC | javac.code.FLAG_STATIC | javac.code.FLAG_FINAL })
-            }
-            methods.push(javac.code.MethodSymbol { name: "values", param_types: [], return_type: self_ty.with_array_dims(1), flags: javac.code.FLAG_PUBLIC | javac.code.FLAG_STATIC, is_varargs: false })
-            methods.push(javac.code.MethodSymbol { name: "valueOf", param_types: [javac.code.SemType.string()], return_type: move self_ty, flags: javac.code.FLAG_PUBLIC | javac.code.FLAG_STATIC, is_varargs: false })
-        }
-
-        let has_explicit_ctor = false
-        for m in td.members {
-            match m {
-                .Field { decl } => {
-                    let base_ty = resolve_ast_type(pool, decl.ty, pkg, unit.imports, fm, mut st, td.type_params, mut resolved_types)
-                    for d in decl.decls {
-                        fields.push(javac.code.FieldSymbol { name: d.name.clone(), ty: base_ty.with_array_dims(d.extra_dims), flags: decl.flags })
-                    }
+    } else {
+        if !td.extends_types.is_empty() {
+            let r = resolve_ast_type_full(pool, td.extends_types[0], self_internal, pkg, unit.imports, fm, mut st, td.type_params, cls_bounds, Map.new(), mut resolved_types)
+            if r.0 is .Class { internal_name } {
+                ensure_class_loaded(internal_name, fm, mut st, 0)
+                // Anonymous classes extending an interface actually `implements` it!
+                let is_iface = if st.find_class(internal_name) is .Some(tidx) {
+                    st.classes[tidx.to_u64()].kind is .Interface
+                } else { false }
+                if st.classes[ci].is_anonymous && is_iface {
+                    super_name = "java/lang/Object"
+                    ifaces.push(internal_name)
+                    iface_gens.push(r.1)
+                } else {
+                    super_name = internal_name
+                    if r.1 is .Class { type_args, .. } { if !type_args.is_empty() { has_generic_header = true } }
+                    super_gen = r.1
                 }
-                .Method { decl } => {
-                    let all_tp = td.type_params.clone()
-                    for mtp in decl.type_params { all_tp.push(mtp.clone()) }
-                    let rty = resolve_ast_type(pool, decl.return_ty, pkg, unit.imports, fm, mut st, all_tp, mut resolved_types)
-                    let ptys: Vec<javac.code.SemType> = []
-                    let is_va = false
-                    for prm in decl.params {
-                        ptys.push(resolve_ast_type(pool, prm.ty, pkg, unit.imports, fm, mut st, all_tp, mut resolved_types))
-                        if prm.is_varargs { is_va = true }
-                    }
-                    let eff_flags = if td.kind is .Interface && !javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC) && !javac.code.has_flag(decl.flags, javac.code.FLAG_PRIVATE) {
-                        decl.flags | javac.code.FLAG_PUBLIC
-                    } else { decl.flags }
-                    methods.push(javac.code.MethodSymbol { name: decl.name.clone(), param_types: move ptys, return_type: move rty, flags: eff_flags, is_varargs: is_va })
-                }
-                .Constructor { decl } => {
-                    has_explicit_ctor = true
-                    let ptys: Vec<javac.code.SemType> = []
-                    for prm in decl.params { ptys.push(resolve_ast_type(pool, prm.ty, pkg, unit.imports, fm, mut st, td.type_params, mut resolved_types)) }
-                    if !(td.kind is .Record && decl.params.is_empty() && !rec_comps.is_empty()) {
-                        ctors.push(javac.code.CtorSymbol { param_types: move ptys, flags: decl.flags, is_varargs: false })
-                    }
-                }
-                .InitBlock { .. } => ()
             }
         }
-
-        if !has_explicit_ctor && (td.kind is .Class || td.kind is .Enum) {
-            ctors.push(javac.code.CtorSymbol { param_types: [], flags: javac.code.FLAG_PUBLIC, is_varargs: false })
+        for imp_ty in td.implements_types {
+            let r = resolve_ast_type_full(pool, imp_ty, self_internal, pkg, unit.imports, fm, mut st, td.type_params, cls_bounds, Map.new(), mut resolved_types)
+            if r.0 is .Class { internal_name } {
+                ifaces.push(internal_name)
+                if r.1 is .Class { type_args, .. } { if !type_args.is_empty() { has_generic_header = true } }
+                iface_gens.push(r.1)
+            }
         }
-        if javac.code.has_flag(td.flags, javac.code.FLAG_SEALED) && permits.is_empty() {
-            log.error(td.span, "sealed type '${td.name}' must declare a 'permits' clause")
-        }
-
-        st.classes[ci].super_name = move super_name
-        st.classes[ci].interfaces = move ifaces
-        st.classes[ci].permitted_subclasses = move permits
-        st.classes[ci].record_components = move rec_comps
-        st.classes[ci].enum_constants = move enum_consts
-        st.classes[ci].fields = move fields
-        st.classes[ci].methods = move methods
-        st.classes[ci].ctors = move ctors
     }
 
+    let c_sig_obj = javac.code.ClassSig {
+        type_params: move cls_tp_sigs,
+        super_class: move super_gen,
+        interfaces: move iface_gens,
+    }
+    let c_sig_str: Option<str> = if has_generic_header {
+        .Some(javac.code.encode_class_signature(c_sig_obj))
+    } else { .None }
+
+    let permits: Vec<str> = []
+    for pt in td.permits_types {
+        let t = resolve_ast_type(pool, pt, pkg, unit.imports, fm, mut st, td.type_params, mut resolved_types)
+        if t is .Class { internal_name } { permits.push(internal_name) }
+    }
+
+    let fields: Vec<javac.code.FieldSymbol> = []
+    let methods: Vec<javac.code.MethodSymbol> = []
+    let ctors: Vec<javac.code.CtorSymbol> = []
+    let rec_comps: Vec<javac.code.FieldSymbol> = []
+    let enum_consts: Vec<str> = []
+
+    if has_outer_this {
+        if enc_cls_opt is .Some(enc_name) {
+            fields.push(javac.code.FieldSymbol {
+                name: "this$$0",
+                ty: javac.code.SemType.Class { internal_name: enc_name.clone() },
+                flags: javac.code.FLAG_FINAL | javac.code.FLAG_SYNTHETIC,
+            })
+        }
+    }
+    let cap_vars = st.classes[ci].captured_vars.clone()
+    for cv in cap_vars {
+        fields.push(javac.code.FieldSymbol {
+            name: "val$$${cv.0}",
+            ty: cv.1.clone(),
+            flags: javac.code.FLAG_FINAL | javac.code.FLAG_SYNTHETIC,
+        })
+    }
+
+    if td.kind is .Record {
+        let ctor_params: Vec<javac.code.SemType> = []
+        for comp in td.record_components {
+            let r = resolve_ast_type_full(pool, comp.ty, self_internal, pkg, unit.imports, fm, mut st, td.type_params, cls_bounds, Map.new(), mut resolved_types)
+            let cty = r.0
+            let fsig: Option<str> = if has_generic_type_syntax(r.1) { .Some(javac.code.encode_gen_type(r.1)) } else { .None }
+            rec_comps.push(javac.code.FieldSymbol { name: comp.name.clone(), ty: cty.clone(), flags: javac.code.FLAG_PRIVATE | javac.code.FLAG_FINAL, signature: fsig.clone(), gen_type: .Some(r.1.clone()) })
+            fields.push(javac.code.FieldSymbol { name: comp.name.clone(), ty: cty.clone(), flags: javac.code.FLAG_PRIVATE | javac.code.FLAG_FINAL, signature: fsig, gen_type: .Some(r.1.clone()) })
+            let msig_obj = javac.code.MethodSig { type_params: [], param_types: [], return_type: r.1 }
+            let msig_str: Option<str> = if has_generic_type_syntax(msig_obj.return_type) { .Some(javac.code.encode_method_signature(msig_obj)) } else { .None }
+            methods.push(javac.code.MethodSymbol { name: comp.name.clone(), param_types: [], return_type: cty.clone(), flags: javac.code.FLAG_PUBLIC, is_varargs: false, signature: msig_str, gen_sig: .Some(move msig_obj) })
+            ctor_params.push(move cty)
+        }
+        ctors.push(javac.code.CtorSymbol { param_types: move ctor_params, flags: javac.code.FLAG_PUBLIC, is_varargs: false })
+    }
+
+    if td.kind is .Enum {
+        let self_ty = javac.code.SemType.Class { internal_name: self_internal.clone() }
+        for ec in td.enum_constants {
+            enum_consts.push(ec.name.clone())
+            fields.push(javac.code.FieldSymbol { name: ec.name.clone(), ty: self_ty.clone(), flags: javac.code.FLAG_PUBLIC | javac.code.FLAG_STATIC | javac.code.FLAG_FINAL })
+        }
+        methods.push(javac.code.MethodSymbol { name: "values", param_types: [], return_type: self_ty.with_array_dims(1), flags: javac.code.FLAG_PUBLIC | javac.code.FLAG_STATIC, is_varargs: false })
+        methods.push(javac.code.MethodSymbol { name: "valueOf", param_types: [javac.code.SemType.string()], return_type: move self_ty, flags: javac.code.FLAG_PUBLIC | javac.code.FLAG_STATIC, is_varargs: false })
+    }
+
+    let has_explicit_ctor = false
+    for m in td.members {
+        match m {
+            .Field { decl } => {
+                let r = resolve_ast_type_full(pool, decl.ty, self_internal, pkg, unit.imports, fm, mut st, td.type_params, cls_bounds, Map.new(), mut resolved_types)
+                let base_ty = r.0
+                let base_gen = r.1
+                let fsig: Option<str> = if has_generic_type_syntax(base_gen) { .Some(javac.code.encode_gen_type(base_gen)) } else { .None }
+                for d in decl.decls {
+                    fields.push(javac.code.FieldSymbol {
+                        name: d.name.clone(),
+                        ty: base_ty.with_array_dims(d.extra_dims),
+                        flags: decl.flags,
+                        signature: fsig.clone(),
+                        gen_type: .Some(base_gen.clone()),
+                    })
+                }
+            }
+            .Method { decl } => {
+                let all_tp = td.type_params.clone()
+                for mtp in decl.type_params { all_tp.push(mtp.clone()) }
+                let mtp_built = build_type_param_bounds(decl.type_param_decls, self_internal, pkg, unit.imports, fm, mut st, pool, mut resolved_types)
+                let eff_bounds = cls_bounds.clone()
+                for k in mtp_built.0.keys_view() {
+                    if mtp_built.0.lookup(k) is .Some(bv) { eff_bounds.insert(k.clone(), move bv) }
+                }
+                let rr = resolve_ast_type_full(pool, decl.return_ty, self_internal, pkg, unit.imports, fm, mut st, all_tp, eff_bounds, Map.new(), mut resolved_types)
+                let rty = rr.0
+                let rgen = rr.1
+                let ptys: Vec<javac.code.SemType> = []
+                let pgens: Vec<javac.code.GenType> = []
+                let is_va = false
+                let any_gen = !decl.type_params.is_empty() || has_generic_type_syntax(rgen)
+                for prm in decl.params {
+                    let pr = resolve_ast_type_full(pool, prm.ty, self_internal, pkg, unit.imports, fm, mut st, all_tp, eff_bounds, Map.new(), mut resolved_types)
+                    if has_generic_type_syntax(pr.1) { any_gen = true }
+                    ptys.push(pr.0)
+                    pgens.push(pr.1)
+                    if prm.is_varargs { is_va = true }
+                }
+                let eff_flags = if (td.kind is .Interface || td.kind is .Annotation) && !javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC) && !javac.code.has_flag(decl.flags, javac.code.FLAG_PRIVATE) {
+                    let f = decl.flags | javac.code.FLAG_PUBLIC
+                    if decl.body is .None { f | javac.code.FLAG_ABSTRACT } else { f }
+                } else { decl.flags }
+                let msig_obj = javac.code.MethodSig {
+                    type_params: mtp_built.1,
+                    param_types: move pgens,
+                    return_type: move rgen,
+                }
+                let msig_str: Option<str> = if any_gen {
+                    .Some(javac.code.encode_method_signature(msig_obj))
+                } else { .None }
+                methods.push(javac.code.MethodSymbol {
+                    name: decl.name.clone(),
+                    param_types: move ptys,
+                    return_type: move rty,
+                    flags: eff_flags,
+                    is_varargs: is_va,
+                    signature: move msig_str,
+                    type_params: decl.type_params.clone(),
+                    gen_sig: .Some(move msig_obj),
+                })
+            }
+            .Constructor { decl } => {
+                has_explicit_ctor = true
+                let ptys: Vec<javac.code.SemType> = []
+                let is_va = false
+                for prm in decl.params {
+                    let pr = resolve_ast_type_full(pool, prm.ty, self_internal, pkg, unit.imports, fm, mut st, td.type_params, cls_bounds, Map.new(), mut resolved_types)
+                    ptys.push(move pr.0)
+                    if prm.is_varargs { is_va = true }
+                }
+                if !(td.kind is .Record && decl.params.is_empty() && !rec_comps.is_empty()) {
+                    ctors.push(javac.code.CtorSymbol { param_types: move ptys, flags: decl.flags, is_varargs: is_va })
+                }
+            }
+            .InitBlock { .. } => ()
+        }
+    }
+
+    if !has_explicit_ctor && (td.kind is .Class || td.kind is .Enum) {
+        ctors.push(javac.code.CtorSymbol { param_types: [], flags: javac.code.FLAG_PUBLIC, is_varargs: false })
+    }
+    if javac.code.has_flag(td.flags, javac.code.FLAG_SEALED) && permits.is_empty() {
+        log.error(td.span, "sealed type '${td.name}' must declare a 'permits' clause")
+    }
+
+    st.classes[ci].super_name = move super_name
+    st.classes[ci].interfaces = move ifaces
+    st.classes[ci].permitted_subclasses = move permits
+    st.classes[ci].record_components = move rec_comps
+    st.classes[ci].enum_constants = move enum_consts
+    st.classes[ci].fields = move fields
+    st.classes[ci].methods = move methods
+    st.classes[ci].ctors = move ctors
+    st.classes[ci].signature = move c_sig_str
+    st.classes[ci].class_sig = .Some(move c_sig_obj)
+}
+
+priv fn has_generic_type_syntax(gt: javac.code.GenType) -> bool {
+    match gt {
+        .TypeVar { .. } | .Wildcard { .. } => true
+        .Class { type_args, .. } => !type_args.is_empty()
+        .Array { elem, .. } => !elem.is_empty() && has_generic_type_syntax(elem[0])
+        .Prim { .. } => false
+    }
+}
+
+priv fn populate_class_members(
+    pool: javac.tree.AstPool,
+    units: Vec<javac.tree.CompilationUnit>,
+    fm: javac.file.JavacFileManager,
+    mut st: javac.code.SymbolTable,
+    mut resolved_types: Map<u32, javac.code.SemType>,
+    mut log: javac.util.Log,
+) needs { std.sys.Fs } {
+    let source_class_count = st.classes.len()
+    for ci in 0..source_class_count {
+        populate_single_class(ci, pool, units, fm, mut st, mut resolved_types, mut log)
+    }
     for ci in 0..source_class_count {
         let sym = st.classes[ci]
         for sub_name in sym.permitted_subclasses {
@@ -617,7 +1079,8 @@ priv fn check_mutable_target(target: javac.tree.ExprId, pool: javac.tree.AstPool
     match tnode.kind {
         .Ident { name } => {
             if ctx.lookup_local(name) is .Some(lb) {
-                if lb.is_final { log.error(span, "cannot assign a value to final variable '$name'") }
+                // Blank final initialization is checked precisely by `Flow` (DA/DU).
+                if lb.is_final && !lb.is_blank_final { log.error(span, "cannot assign a value to final variable '$name'") }
             } else if prog.field_targets.lookup(target.raw) is .Some(rf) {
                 if rf.is_final && !ctx.in_ctor { log.error(span, "cannot assign a value to final field '$name'") }
             }
@@ -637,9 +1100,9 @@ priv fn check_assign_target(target: javac.tree.ExprId, pool: javac.tree.AstPool,
         match tnode.kind {
             .Ident { name } => {
                 if ctx.lookup_local(name) is .None {
-                    if find_field(ctx.owner_internal, name, fm, mut prog.symbols) is .Some(rf) {
-                        let fty = rf.field_type.clone()
-                        prog.field_targets.insert(target.raw, move rf)
+                    if find_field(ctx.owner_internal, name, fm, mut prog.symbols) is .Some(fr) {
+                        let fty = fr.0.field_type.clone()
+                        prog.field_targets.insert(target.raw, fr.0)
                         prog.expr_types[target.raw.to_u64()] = fty.clone()
                         return fty
                     }
@@ -647,10 +1110,10 @@ priv fn check_assign_target(target: javac.tree.ExprId, pool: javac.tree.AstPool,
             }
             .FieldAccess { target: obj_id, name } => {
                 if pool.exprs[obj_id.raw.to_u64()].kind is .This {
-                    if find_field(ctx.owner_internal, name, fm, mut prog.symbols) is .Some(rf) {
-                        let fty = rf.field_type.clone()
+                    if find_field(ctx.owner_internal, name, fm, mut prog.symbols) is .Some(fr) {
+                        let fty = fr.0.field_type.clone()
                         prog.expr_types[obj_id.raw.to_u64()] = .Class { internal_name: ctx.owner_internal.clone() }
-                        prog.field_targets.insert(target.raw, move rf)
+                        prog.field_targets.insert(target.raw, fr.0)
                         prog.expr_types[target.raw.to_u64()] = fty.clone()
                         return fty
                     }
@@ -664,10 +1127,161 @@ priv fn check_assign_target(target: javac.tree.ExprId, pool: javac.tree.AstPool,
     tt
 }
 
+priv fn expr_qname(pool: javac.tree.AstPool, eid: javac.tree.ExprId) -> Option<str> {
+    match pool.exprs[eid.raw.to_u64()].kind {
+        .Ident { name } => .Some(name.clone())
+        .FieldAccess { target, name } => {
+            if expr_qname(pool, target) is .Some(pre) { .Some("$pre.$name") } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn check_class_body(
+    ci: u64,
+    pool: javac.tree.AstPool,
+    units: Vec<javac.tree.CompilationUnit>,
+    fm: javac.file.JavacFileManager,
+    options: javac.util.Options,
+    mut prog: javac.code.TypedProgram,
+    mut log: javac.util.Log,
+) needs { std.sys.Fs } {
+    let sym_decl_idx = prog.symbols.classes[ci].type_decl_idx
+    let sym_unit_idx = prog.symbols.classes[ci].unit_idx
+    let owner_internal = prog.symbols.classes[ci].internal_name.clone()
+    let super_internal = prog.symbols.classes[ci].super_name.clone()
+    let td = pool.type_decls[sym_decl_idx.to_u64()]
+    let unit = units[sym_unit_idx.to_u64()]
+    let pkg: str = match unit.package_name { .Some(p) => p.clone(), .None => "" }
+
+    let cls_bounds_pair = build_type_param_bounds(td.type_param_decls, owner_internal, pkg, unit.imports, fm, mut prog.symbols, pool, mut prog.resolved_types)
+    let cls_bounds = cls_bounds_pair.0
+    let cap_vars = prog.symbols.classes[ci].captured_vars.clone()
+
+    for ec in td.enum_constants {
+        let ectx = make_check_ctx(sym_unit_idx, ci.to_u32(), owner_internal, super_internal, javac.code.SemType.void(), true, false, false, td.type_params, cls_bounds, Set.new())
+        for arg in ec.args { let _ = check_expr(arg, pool, units, fm, options, mut ectx, mut prog, mut log) }
+    }
+
+    for m in td.members {
+        match m {
+            .Field { decl } => {
+                let fctx = make_check_ctx(sym_unit_idx, ci.to_u32(), owner_internal, super_internal, javac.code.SemType.void(), javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC), false, false, td.type_params, cls_bounds, Set.new())
+                let r = resolve_ast_type_full(pool, decl.ty, owner_internal, pkg, unit.imports, fm, mut prog.symbols, td.type_params, cls_bounds, Map.new(), mut prog.resolved_types)
+                for d in decl.decls {
+                    if d.init is .Some(ie) {
+                        fctx.expected_type = .Some(r.0.with_array_dims(d.extra_dims))
+                        fctx.expected_gen_type = .Some(r.1.clone())
+                        let _ = check_expr(ie, pool, units, fm, options, mut fctx, mut prog, mut log)
+                        fctx.expected_type = .None
+                        fctx.expected_gen_type = .None
+                    }
+                }
+            }
+            .Method { decl } => {
+                if decl.body is .Some(body_id) {
+                    let all_tp = td.type_params.clone()
+                    for mtp in decl.type_params { all_tp.push(mtp.clone()) }
+                    let mtp_built = build_type_param_bounds(decl.type_param_decls, owner_internal, pkg, unit.imports, fm, mut prog.symbols, pool, mut prog.resolved_types)
+                    let eff_bounds = cls_bounds.clone()
+                    for k in mtp_built.0.keys_view() {
+                        if mtp_built.0.lookup(k) is .Some(bv) { eff_bounds.insert(k.clone(), move bv) }
+                    }
+                    let rr = resolve_ast_type_full(pool, decl.return_ty, owner_internal, pkg, unit.imports, fm, mut prog.symbols, all_tp, eff_bounds, Map.new(), mut prog.resolved_types)
+                    let rty = rr.0
+
+                    // Run Flow pass (reachability, missing return, DA/DU, effectively-final mutation set).
+                    let pnames: Vec<str> = []
+                    for prm in decl.params { if !prm.is_unnamed { pnames.push(prm.name.clone()) } }
+                    for cv in cap_vars { pnames.push(cv.0.clone()) }
+                    let flow_res = check_method_flow(body_id, pnames, rty, pool, decl.span, mut log)
+
+                    let mctx = make_check_ctx(sym_unit_idx, ci.to_u32(), owner_internal, super_internal, move rty, javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC), false, false, all_tp, eff_bounds, move flow_res.mutated_locals)
+                    mctx.push_scope()
+                    for cv in cap_vars {
+                        mctx.declare_full(cv.0, cv.1, .None, true, false, false, decl.span, mut log)
+                    }
+                    for prm in decl.params {
+                        let pr = resolve_ast_type_full(pool, prm.ty, owner_internal, pkg, unit.imports, fm, mut prog.symbols, all_tp, eff_bounds, Map.new(), mut prog.resolved_types)
+                        mctx.declare_full(prm.name, pr.0, .Some(pr.1), javac.code.has_flag(prm.flags, javac.code.FLAG_FINAL), false, prm.is_unnamed, prm.span, mut log)
+                    }
+                    check_stmt(body_id, pool, units, fm, options, mut mctx, mut prog, mut log)
+                    mctx.pop_scope()
+                }
+            }
+            .Constructor { decl } => {
+                let has_explicit = if pool.stmts[decl.body.raw.to_u64()].kind is .Block { stmts } {
+                    for st_id in stmts { if pool.stmts[st_id.raw.to_u64()].kind is .ExplicitCtorCall { .. } { break true } } else { false }
+                } else { false }
+                let pnames: Vec<str> = []
+                for prm in decl.params { if !prm.is_unnamed { pnames.push(prm.name.clone()) } }
+                if td.kind is .Record && decl.params.is_empty() {
+                    let rcs = prog.symbols.classes[ci].record_components.clone()
+                    for rc in rcs { pnames.push(rc.name.clone()) }
+                }
+                let flow_res = check_method_flow(decl.body, pnames, javac.code.SemType.void(), pool, decl.span, mut log)
+                let cctx = make_check_ctx(sym_unit_idx, ci.to_u32(), owner_internal, super_internal, javac.code.SemType.void(), false, true, has_explicit, td.type_params, cls_bounds, move flow_res.mutated_locals)
+                cctx.push_scope()
+                if td.kind is .Record && decl.params.is_empty() {
+                    let rcs = prog.symbols.classes[ci].record_components.clone()
+                    for rc in rcs { cctx.declare_full(rc.name, rc.ty, rc.gen_type, false, false, false, decl.span, mut log) }
+                } else {
+                    for prm in decl.params {
+                        let pr = resolve_ast_type_full(pool, prm.ty, owner_internal, pkg, unit.imports, fm, mut prog.symbols, td.type_params, cls_bounds, Map.new(), mut prog.resolved_types)
+                        cctx.declare_full(prm.name, pr.0, .Some(pr.1), javac.code.has_flag(prm.flags, javac.code.FLAG_FINAL), false, prm.is_unnamed, prm.span, mut log)
+                    }
+                }
+                check_stmt(decl.body, pool, units, fm, options, mut cctx, mut prog, mut log)
+                cctx.pop_scope()
+            }
+            .InitBlock { decl } => {
+                let flow_res = check_method_flow(decl.body, [], javac.code.SemType.void(), pool, decl.span, mut log)
+                let ictx = make_check_ctx(sym_unit_idx, ci.to_u32(), owner_internal, super_internal, javac.code.SemType.void(), decl.is_static, false, false, td.type_params, cls_bounds, move flow_res.mutated_locals)
+                check_stmt(decl.body, pool, units, fm, options, mut ictx, mut prog, mut log)
+            }
+        }
+    }
+}
+
+priv fn make_check_ctx(
+    unit_idx: u32,
+    class_idx: u32,
+    owner_internal: str,
+    super_internal: str,
+    move return_type: javac.code.SemType,
+    in_static: bool,
+    in_ctor: bool,
+    in_ctor_prologue: bool,
+    type_params: Vec<str>,
+    type_param_bounds: Map<str, javac.code.SemType>,
+    move mutated_locals: Set<str>,
+) -> CheckCtx {
+    CheckCtx {
+        unit_idx,
+        class_idx,
+        owner_internal: owner_internal.clone(),
+        super_internal: super_internal.clone(),
+        return_type: move return_type,
+        in_static,
+        in_ctor,
+        in_ctor_prologue,
+        seen_explicit_ctor: false,
+        switch_depth: 0,
+        type_params: type_params.clone(),
+        type_param_bounds: type_param_bounds.clone(),
+        mutated_locals: move mutated_locals,
+        expected_type: .None,
+        expected_gen_type: .None,
+        lambda_seq: 0,
+        anon_seq: 0,
+        local_type_map: Map.new(),
+        scopes: [],
+    }
+}
+
 priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<javac.tree.CompilationUnit>, fm: javac.file.JavacFileManager, opts: javac.util.Options, mut ctx: CheckCtx, mut prog: javac.code.TypedProgram, mut log: javac.util.Log) -> javac.code.SemType needs { std.sys.Fs } {
     let node = pool.exprs[eid.raw.to_u64()]
     let unit = units[ctx.unit_idx.to_u64()]
-    let td = pool.type_decls[prog.symbols.classes[ctx.class_idx.to_u64()].type_decl_idx.to_u64()]
     let pkg: str = match unit.package_name { .Some(p) => p.clone(), .None => "" }
     let src_level = javac.code.Source.from_release(opts.release) ?? javac.code.SOURCE_DEFAULT
     let preview = javac.code.Preview.new(opts.enable_preview)
@@ -689,21 +1303,46 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
             if ctx.in_static { log.error(node.span, "non-static variable 'super' cannot be referenced from a static context") }
             .Class { internal_name: ctx.super_internal.clone() }
         }
+        .ClassLiteral { ty: tid } => {
+            let cr = resolve_ast_type_full(pool, tid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types)
+            let targ = match cr.1 {
+                .Prim { prim } => javac.code.GenType.Class { internal_name: javac.code.boxed_class_name(prim), type_args: [] }
+                _ => cr.1
+            }
+            prog.expr_gen_types.insert(eid.raw, javac.code.GenType.Class { internal_name: "java/lang/Class", type_args: [move targ] })
+            .Class { internal_name: "java/lang/Class" }
+        }
         .Paren { inner } => check_expr(inner, pool, units, fm, opts, mut ctx, mut prog, mut log)
         .Ident { name } => {
             if name == "_" {
                 log.error(node.span, "unnamed variable '_' cannot be read in an expression")
                 .Error
             } else if ctx.lookup_local(name) is .Some(lb) {
+                if lb.gen_ty is .Some(gt) { prog.expr_gen_types.insert(eid.raw, gt) }
                 lb.ty
-            } else if find_field(ctx.owner_internal, name, fm, mut prog.symbols) is .Some(rf) {
+            } else if find_field(ctx.owner_internal, name, fm, mut prog.symbols) is .Some(fr) {
+                let rf = fr.0
                 if !rf.is_static && ctx.in_static { log.error(node.span, "non-static field '$name' cannot be referenced from a static context") }
                 if !rf.is_static && ctx.in_ctor_prologue { log.error(node.span, "cannot read field '$name' before supertype constructor has been called") }
                 let fty = rf.field_type.clone()
+                if fr.1 is .Some(fg) {
+                    // Substitute inherited class type arguments (e.g. `class StrBox extends Box<String>` reading `T value`).
+                    let owner_gen = javac.code.GenType.Class { internal_name: ctx.owner_internal.clone(), type_args: [] }
+                    let bmap = build_type_arg_map(prog.symbols, owner_gen)
+                    let subst = javac.code.subst_gen_type(fg, bmap)
+                    let spec_sem = javac.code.erase_gen_type(subst, ctx.type_param_bounds)
+                    prog.expr_gen_types.insert(eid.raw, move subst)
+                    if spec_sem != fty && spec_sem.is_reference() && fty.is_reference() {
+                        rf.cast_to = .Some(spec_sem.clone())
+                        fty = spec_sem
+                    }
+                }
                 prog.field_targets.insert(eid.raw, move rf)
                 fty
+            } else if ctx.local_type_map.lookup(name) is .Some(lt_internal) {
+                .Class { internal_name: move lt_internal }
             } else {
-                let resolved_cls = resolve_type_name(name, pkg, unit.imports, fm, mut prog.symbols, td.type_params)
+                let resolved_cls = resolve_type_name_in_owner(name, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds)
                 if prog.symbols.by_internal.contains(resolved_cls) || fm.has_binary_class(resolved_cls) || offline_fallback_class(name, unit.imports) is .Some(_) {
                     .Class { internal_name: move resolved_cls }
                 } else {
@@ -716,7 +1355,7 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
             let inner_ty = check_expr(expr, pool, units, fm, opts, mut ctx, mut prog, mut log)
             match op {
                 .LogNot => {
-                    if !inner_ty.is_boolean() && !(inner_ty is .Error) { log.error(node.span, "bad operand type for unary '!'") }
+                    if !is_boolean_or_boxed(inner_ty) && !(inner_ty is .Error) { log.error(node.span, "bad operand type for unary '!'") }
                     javac.code.SemType.boolean()
                 }
                 .BitNot | .Pos | .Neg => javac.code.unary_numeric_promotion(inner_ty)
@@ -730,13 +1369,19 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
                 .Add => if lt.is_string() || rt.is_string() { javac.code.SemType.string() } else { javac.code.binary_numeric_promotion(lt, rt) }
                 .Sub | .Mul | .Div | .Mod => javac.code.binary_numeric_promotion(lt, rt)
                 .Shl | .Shr | .UShr => javac.code.unary_numeric_promotion(lt)
-                .BitAnd | .BitOr | .BitXor => if lt.is_boolean() && rt.is_boolean() { javac.code.SemType.boolean() } else { javac.code.binary_numeric_promotion(lt, rt) }
+                .BitAnd | .BitOr | .BitXor => if is_boolean_or_boxed(lt) && is_boolean_or_boxed(rt) { javac.code.SemType.boolean() } else { javac.code.binary_numeric_promotion(lt, rt) }
                 .LogAnd | .LogOr | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => javac.code.SemType.boolean()
             }
         }
         .Assign { op, target, value } => {
             let tt = check_assign_target(target, pool, units, fm, opts, mut ctx, mut prog, mut log)
+            let saved_et = ctx.expected_type.clone()
+            let saved_eg = ctx.expected_gen_type.clone()
+            ctx.expected_type = .Some(tt.clone())
+            ctx.expected_gen_type = prog.expr_gen_types.lookup(target.raw)
             let vt = check_expr(value, pool, units, fm, opts, mut ctx, mut prog, mut log)
+            ctx.expected_type = move saved_et
+            ctx.expected_gen_type = move saved_eg
             if !(op is .AddAssign && tt.is_string()) {
                 if !is_assignable(prog.symbols, tt, vt) { log.error(node.span, "incompatible types in assignment") }
             }
@@ -744,7 +1389,7 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
         }
         .Ternary { cond, then_expr, else_expr } => {
             let ct = check_expr(cond, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            if !ct.is_boolean() && !(ct is .Error) { log.error(node.span, "ternary condition must be boolean") }
+            if !is_boolean_or_boxed(ct) && !(ct is .Error) { log.error(node.span, "ternary condition must be boolean") }
             let tt = check_expr(then_expr, pool, units, fm, opts, mut ctx, mut prog, mut log)
             let et = check_expr(else_expr, pool, units, fm, opts, mut ctx, mut prog, mut log)
             if tt == et { tt }
@@ -757,11 +1402,14 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
         }
         .Cast { ty: tid, expr } => {
             let _ = check_expr(expr, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            resolve_ast_type(pool, tid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types)
+            let r = resolve_ast_type_full(pool, tid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types)
+            prog.expr_gen_types.insert(eid.raw, r.1)
+            r.0
         }
         .InstanceOf { expr, ty: tid, binding, is_unnamed } => {
             let src_ty = check_expr(expr, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            let pat_ty = resolve_ast_type(pool, tid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types)
+            let pat_r = resolve_ast_type_full(pool, tid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types)
+            let pat_ty = pat_r.0
             if pat_ty.is_primitive() || src_ty.is_primitive() {
                 if preview.check_feature(.PrimitivePatterns, src_level) is .Some(msg) {
                     log.error(node.span, msg)
@@ -769,7 +1417,7 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
                     if javac.code.primitive_exactness(sp, tp) is .NotApplicable { log.error(node.span, "inconvertible primitive types in instanceof") }
                 }
             }
-            if binding is .Some(bname) { ctx.declare(bname, pat_ty, false, is_unnamed, node.span, mut log) }
+            if binding is .Some(bname) { ctx.declare_full(bname, pat_ty, .Some(pat_r.1), false, false, is_unnamed, node.span, mut log) }
             javac.code.SemType.boolean()
         }
         .FieldAccess { target, name } => {
@@ -778,8 +1426,28 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
                 prog.field_targets.insert(eid.raw, javac.code.ResolvedField { owner: "", name: "length", descriptor: "I", field_type: javac.code.SemType.int(), is_static: false, is_final: true, is_array_length: true })
                 javac.code.SemType.int()
             } else if target_ty is .Class { internal_name } {
-                if find_field(internal_name, name, fm, mut prog.symbols) is .Some(rf) {
+                // Check if `target.name` is actually a nested class name `Outer.Inner`
+                let nested_cand = "$internal_name$$$name"
+                if prog.symbols.by_internal.contains(nested_cand) || fm.has_binary_class(nested_cand) {
+                    ensure_class_loaded(nested_cand, fm, mut prog.symbols, 0)
+                    .Class { internal_name: move nested_cand }
+                } else if find_field(internal_name, name, fm, mut prog.symbols) is .Some(fr) {
+                    let rf = fr.0
                     let fty = rf.field_type.clone()
+                    if fr.1 is .Some(fg) {
+                        if prog.expr_gen_types.lookup(target.raw) is .Some(recv_gen) {
+                            let bmap = build_type_arg_map(prog.symbols, recv_gen)
+                            let subst = javac.code.subst_gen_type(fg, bmap)
+                            let spec_sem = javac.code.erase_gen_type(subst, Map.new())
+                            prog.expr_gen_types.insert(eid.raw, move subst)
+                            if spec_sem != fty && spec_sem.is_reference() && fty.is_reference() {
+                                rf.cast_to = .Some(spec_sem.clone())
+                                fty = spec_sem
+                            }
+                        } else {
+                            prog.expr_gen_types.insert(eid.raw, fg)
+                        }
+                    }
                     prog.field_targets.insert(eid.raw, move rf)
                     fty
                 } else {
@@ -794,59 +1462,217 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
         .ArrayAccess { target, index } => {
             let tt = check_expr(target, pool, units, fm, opts, mut ctx, mut prog, mut log)
             let it = check_expr(index, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            if !it.is_integral() && !(it is .Error) { log.error(node.span, "array index must be an integral type") }
+            if !is_integral_or_boxed(it) && !(it is .Error) { log.error(node.span, "array index must be an integral type") }
             tt.array_element() ?? { if !(tt is .Error) { log.error(node.span, "array required, but non-array type found") }; .Error }
         }
-        .Call { callee, name, args } => {
-            let arg_types: Vec<javac.code.SemType> = []
-            for a in args { arg_types.push(check_expr(a, pool, units, fm, opts, mut ctx, mut prog, mut log)) }
+        .Call { callee, name, args, type_args } => {
+            // Evaluate receiver first so we can propagate target SAM types to lambda/method-ref args!
+            let recv_owner = ctx.owner_internal.clone()
+            let recv_gen: Option<javac.code.GenType> = .None
+            let is_super = false
+            let recv_ok = true
             if callee is .Some(recv_id) {
-                let is_super = pool.exprs[recv_id.raw.to_u64()].kind is .Super
+                is_super = pool.exprs[recv_id.raw.to_u64()].kind is .Super
                 let recv_ty = check_expr(recv_id, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                recv_gen = prog.expr_gen_types.lookup(recv_id.raw)
                 if recv_ty is .Class { internal_name } {
-                    if find_method(internal_name, name, arg_types, is_super, fm, mut prog.symbols) is .Some(rc) {
-                        let rty = rc.return_type.clone()
-                        prog.call_targets.insert(eid.raw, move rc)
-                        rty
-                    } else {
-                        log.error(node.span, "cannot find method '$name' on '$internal_name'")
-                        .Error
-                    }
+                    recv_owner = move internal_name
                 } else {
                     log.error(node.span, "cannot invoke method '$name' on non-class type")
-                    .Error
+                    recv_ok = false
                 }
-            } else {
-                if find_method(ctx.owner_internal, name, arg_types, false, fm, mut prog.symbols) is .Some(rc) {
+            }
+
+            let explicit_gens: Vec<javac.code.GenType> = []
+            for ta in type_args {
+                let tr = resolve_ast_type_full(pool, ta, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types)
+                explicit_gens.push(tr.1)
+            }
+
+            // Peek candidate method to provide expected functional-interface types to lambda/method-ref arguments.
+            let peek_m: Option<javac.code.MethodSymbol> = if recv_ok { peek_method_for_lambda_args(recv_owner, name, args.len(), fm, mut prog.symbols) } else { .None }
+            let recv_bindings: Map<str, javac.code.GenType> = match recv_gen {
+                .Some(rg) => build_type_arg_map(prog.symbols, rg)
+                .None => Map.new()
+            }
+            let peek_mtp_set: Set<str> = Set.new()
+            if peek_m is .Some(pm) {
+                if pm.gen_sig is .Some(msig) {
+                    for tp in msig.type_params { let _ = peek_mtp_set.insert(tp.name.clone()) }
+                }
+            }
+
+            let arg_types: Vec<javac.code.SemType> = []
+            let arg_gens: Vec<javac.code.GenType> = []
+            for ai in 0..args.len() {
+                let a = args[ai]
+                let saved_et = ctx.expected_type.clone()
+                let saved_eg = ctx.expected_gen_type.clone()
+                if peek_m is .Some(pm) {
+                    if ai < pm.param_types.len() {
+                        ctx.expected_type = .Some(pm.param_types[ai].clone())
+                        if pm.gen_sig is .Some(msig) {
+                            if ai < msig.param_types.len() {
+                                let pg = javac.code.subst_gen_type(msig.param_types[ai], recv_bindings)
+                                ctx.expected_gen_type = .Some(move pg)
+                            }
+                        }
+                    }
+                }
+                let at = check_expr(a, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                ctx.expected_type = move saved_et
+                ctx.expected_gen_type = move saved_eg
+                let ag = prog.expr_gen_types.lookup(a.raw) ?? javac.code.GenType.from_sem(at)
+                // Propagate method type-parameter bindings inferred from earlier arguments (e.g. `Collections.sort(list, (a,b) -> ...)`).
+                if peek_m is .Some(pm) {
+                    if pm.gen_sig is .Some(msig) {
+                        if ai < msig.param_types.len() {
+                            unify_gen_type(prog.symbols, msig.param_types[ai], ag, peek_mtp_set, mut recv_bindings)
+                        }
+                    }
+                }
+                arg_types.push(move at)
+                arg_gens.push(move ag)
+            }
+
+            if !recv_ok {
+                .Error
+            } else if find_method_scored(recv_owner, name, arg_types, is_super, fm, mut prog.symbols) is .Some(found) {
+                let rc = found.1
+                if callee is .None {
                     if !(rc.invoke_kind is .Static) && ctx.in_static { log.error(node.span, "non-static method '$name' cannot be referenced from a static context") }
                     if !(rc.invoke_kind is .Static) && ctx.in_ctor_prologue { log.error(node.span, "cannot call instance method '$name' before supertype constructor has been called") }
-                    let rty = rc.return_type.clone()
-                    prog.call_targets.insert(eid.raw, move rc)
-                    rty
-                } else {
-                    log.error(node.span, "cannot find method '$name'")
-                    .Error
                 }
+                let rty = rc.return_type.clone()
+                if found.2 is .Some(msym) {
+                    if infer_method_return(prog.symbols, recv_gen, msym, arg_gens, explicit_gens) is .Some(inf) {
+                        prog.expr_gen_types.insert(eid.raw, inf.0.clone())
+                        if inf.1 is .Some(cast_ty) {
+                            rc.cast_return_to = .Some(cast_ty.clone())
+                            rty = cast_ty
+                        }
+                    }
+                }
+                prog.call_targets.insert(eid.raw, move rc)
+                rty
+            } else {
+                log.error(node.span, "cannot find method '$name' on '$recv_owner'")
+                .Error
             }
         }
-        .NewObject { ty: tid, args } => {
-            let obj_ty = resolve_ast_type(pool, tid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types)
+        .NewObject { ty: tid, args, anon_body } => {
+            let obj_r = resolve_ast_type_full(pool, tid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types)
+            let obj_ty = obj_r.0
+            let obj_gen = obj_r.1
+            // Diamond inference: `ArrayList<String> x = new ArrayList<>();`
+            let diamond_gen: Option<javac.code.GenType> = .None
+            if pool.types[tid.raw.to_u64()].kind is .Named { is_diamond: true, .. } {
+                if ctx.expected_gen_type is .Some(eg) {
+                    if eg is .Class { type_args: eargs, .. } {
+                        if obj_gen is .Class { internal_name: oname, .. } {
+                            diamond_gen = .Some(javac.code.GenType.Class { internal_name: oname.clone(), type_args: eargs.clone() })
+                        }
+                    }
+                }
+            }
+            if diamond_gen is .Some(dg) { obj_gen = move dg }
+            prog.expr_gen_types.insert(eid.raw, move obj_gen)
+
             let arg_types: Vec<javac.code.SemType> = []
             for a in args { arg_types.push(check_expr(a, pool, units, fm, opts, mut ctx, mut prog, mut log)) }
-            if obj_ty is .Class { internal_name } {
-                if find_ctor(internal_name, arg_types, fm, mut prog.symbols) is .Some(rc) {
-                    prog.ctor_targets.insert(eid.raw, move rc)
-                } else {
-                    log.error(node.span, "no matching constructor for '$internal_name'")
+
+            if anon_body is .Some(anon_decl_idx) {
+                // Synthesize anonymous subclass `Outer$1`, `Outer$2`, ...
+                ctx.anon_seq += 1
+                let anon_num = ctx.anon_seq
+                let anon_internal = "${ctx.owner_internal}$$${anon_num}"
+                let outer_locals = ctx.collect_outer_locals()
+                let owner_fields: Set<str> = Set.new()
+                if prog.symbols.find_class(ctx.owner_internal) is .Some(oidx) {
+                    for f in prog.symbols.classes[oidx.to_u64()].fields {
+                        if !javac.code.has_flag(f.flags, javac.code.FLAG_STATIC) {
+                            let _ = owner_fields.insert(f.name.clone())
+                        }
+                    }
                 }
+                let atd = pool.type_decls[anon_decl_idx.to_u64()]
+                let cap = scan_captures_for_anon_class(atd, pool, outer_locals, ctx.mutated_locals, owner_fields, mut log)
+                let cap_pairs: Vec<(str, javac.code.SemType)> = []
+                for i in 0..cap.names.len() {
+                    cap_pairs.push((cap.names[i].clone(), cap.types[i].clone()))
+                }
+                let anon_cidx = prog.symbols.classes.len().to_u32()
+                let base_internal = if obj_ty is .Class { internal_name } { internal_name.clone() } else { "java/lang/Object" }
+                ensure_class_loaded(base_internal, fm, mut prog.symbols, 0)
+                let base_is_iface = if prog.symbols.find_class(base_internal) is .Some(bidx) {
+                    prog.symbols.classes[bidx.to_u64()].kind is .Interface
+                } else { false }
+                let sup_cls = if base_is_iface { "java/lang/Object" } else { base_internal.clone() }
+                prog.symbols.by_internal.insert(anon_internal.clone(), anon_cidx)
+                prog.symbols.classes.push(javac.code.ClassSymbol {
+                    internal_name: anon_internal.clone(),
+                    simple_name: "",
+                    package_name: pkg.clone(),
+                    kind: .Class,
+                    flags: javac.code.FLAG_FINAL | javac.code.FLAG_FROM_SOURCE,
+                    is_compact: false,
+                    from_binary: false,
+                    super_name: sup_cls.clone(),
+                    interfaces: if base_is_iface { [base_internal.clone()] } else { [] },
+                    permitted_subclasses: [],
+                    record_components: [],
+                    enum_constants: [],
+                    fields: [],
+                    methods: [],
+                    ctors: [],
+                    type_decl_idx: anon_decl_idx,
+                    unit_idx: ctx.unit_idx,
+                    enclosing_class: .Some(ctx.owner_internal.clone()),
+                    is_anonymous: true,
+                    captured_vars: move cap_pairs,
+                    has_outer_this: !ctx.in_static && cap.captures_this,
+                })
+                if prog.symbols.find_class(ctx.owner_internal) is .Some(oidx) {
+                    prog.symbols.classes[oidx.to_u64()].nested_classes.push(anon_internal.clone())
+                }
+                populate_single_class(anon_cidx.to_u64(), pool, units, fm, mut prog.symbols, mut prog.resolved_types, mut log)
+                // Check superclass constructor for args
+                if !base_is_iface {
+                    if find_ctor(sup_cls, arg_types, fm, mut prog.symbols) is .Some(src_ctor) {
+                        prog.ctor_targets.insert(eid.raw, move src_ctor)
+                    } else {
+                        log.error(node.span, "no matching superclass constructor for anonymous '$sup_cls'")
+                    }
+                } else {
+                    prog.ctor_targets.insert(eid.raw, javac.code.ResolvedCall {
+                        owner: "java/lang/Object",
+                        name: "<init>",
+                        descriptor: "()V",
+                        invoke_kind: .Special,
+                        param_types: [],
+                        return_type: javac.code.SemType.void(),
+                        is_varargs: false,
+                    })
+                }
+                prog.anon_class_for_new.insert(eid.raw, anon_cidx)
+                check_class_body(anon_cidx.to_u64(), pool, units, fm, opts, mut prog, mut log)
+                .Class { internal_name: move anon_internal }
+            } else {
+                if obj_ty is .Class { internal_name } {
+                    if find_ctor(internal_name, arg_types, fm, mut prog.symbols) is .Some(rc) {
+                        prog.ctor_targets.insert(eid.raw, move rc)
+                    } else {
+                        log.error(node.span, "no matching constructor for '$internal_name'")
+                    }
+                }
+                obj_ty
             }
-            obj_ty
         }
         .NewArray { elem_ty, dims, init } => {
-            let base = resolve_ast_type(pool, elem_ty, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types)
+            let base = resolve_ast_type_full(pool, elem_ty, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
             for d in dims {
                 let dt = check_expr(d, pool, units, fm, opts, mut ctx, mut prog, mut log)
-                if !dt.is_integral() && !(dt is .Error) { log.error(node.span, "array dimension must be an integral type") }
+                if !is_integral_or_boxed(dt) && !(dt is .Error) { log.error(node.span, "array dimension must be an integral type") }
             }
             for e in init { let _ = check_expr(e, pool, units, fm, opts, mut ctx, mut prog, mut log) }
             base.with_array_dims(if !dims.is_empty() { dims.len().to_u32() } else { 1 })
@@ -861,17 +1687,237 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
         }
         .SwitchExpr { selector, cases } => check_switch(selector, cases, true, node.span, pool, units, fm, opts, mut ctx, mut prog, mut log)
         .Lambda { params, body_expr, body_stmt } => {
-            ctx.push_scope()
-            for lp in params {
-                let pty = if lp.ty is .Some(ptid) { resolve_ast_type(pool, ptid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types) } else { javac.code.SemType.object() }
-                ctx.declare(lp.name, pty, false, lp.name == "_", lp.span, mut log)
+            let target_iface = match ctx.expected_type {
+                .Some(et) => match et {
+                    .Class { internal_name } => internal_name.clone()
+                    _ => if params.is_empty() { "java/lang/Runnable" } else { "java/util/function/Function" }
+                }
+                .None => if params.is_empty() { "java/lang/Runnable" } else { "java/util/function/Function" }
             }
-            if body_expr is .Some(be) { let _ = check_expr(be, pool, units, fm, opts, mut ctx, mut prog, mut log) }
-            if body_stmt is .Some(bs) { check_stmt(bs, pool, units, fm, opts, mut ctx, mut prog, mut log) }
-            ctx.pop_scope()
-            javac.code.SemType.object()
+            let Some(sam_info) = find_functional_sam(target_iface, ctx.expected_gen_type, fm, mut prog.symbols) else {
+                log.error(node.span, "'$target_iface' is not a functional interface")
+                return .Error
+            }
+            let sam_sym = sam_info.0
+            let spec_params = sam_info.1
+            let spec_ret = sam_info.2
+
+            if params.len() != spec_params.len() {
+                log.error(node.span, "lambda parameter count (${params.len()}) does not match SAM '${sam_sym.name}' (${spec_params.len()})")
+            }
+
+            let outer_locals = ctx.collect_outer_locals()
+            let owner_fields: Set<str> = Set.new()
+            if prog.symbols.find_class(ctx.owner_internal) is .Some(oidx) {
+                for f in prog.symbols.classes[oidx.to_u64()].fields {
+                    if !javac.code.has_flag(f.flags, javac.code.FLAG_STATIC) {
+                        let _ = owner_fields.insert(f.name.clone())
+                    }
+                }
+            }
+            let cap = scan_captures_for_lambda(params, body_expr, body_stmt, pool, outer_locals, ctx.mutated_locals, owner_fields, mut log)
+            let impl_is_static = !cap.captures_this || ctx.in_static
+
+            // Build concrete param types (explicit overrides inferred)
+            let pnames: Vec<str> = []
+            let ptypes: Vec<javac.code.SemType> = []
+            for i in 0..params.len() {
+                let lp = params[i]
+                let pty = if lp.ty is .Some(ptid) {
+                    resolve_ast_type_full(pool, ptid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
+                } else if i < spec_params.len() {
+                    spec_params[i].clone()
+                } else {
+                    javac.code.SemType.object()
+                }
+                pnames.push(lp.name.clone())
+                ptypes.push(move pty)
+            }
+
+            // Type-check lambda body in an isolated CheckCtx with SAM return type!
+            let lctx = make_check_ctx(ctx.unit_idx, ctx.class_idx, ctx.owner_internal, ctx.super_internal, spec_ret.clone(), impl_is_static, false, false, ctx.type_params, ctx.type_param_bounds, Set.new())
+            lctx.push_scope()
+            for ci_v in 0..cap.names.len() {
+                lctx.declare(cap.names[ci_v], cap.types[ci_v], true, false, node.span, mut log)
+            }
+            for i in 0..params.len() {
+                lctx.declare(pnames[i], ptypes[i], false, params[i].is_unnamed, params[i].span, mut log)
+            }
+            if body_expr is .Some(be) {
+                let bt = check_expr(be, pool, units, fm, opts, mut lctx, mut prog, mut log)
+                if !spec_ret.is_void() && !is_assignable(prog.symbols, spec_ret, bt) {
+                    log.error(node.span, "incompatible return type in lambda expression")
+                }
+            }
+            if body_stmt is .Some(bs) {
+                check_stmt(bs, pool, units, fm, opts, mut lctx, mut prog, mut log)
+            }
+            lctx.pop_scope()
+
+            ctx.lambda_seq += 1
+            let lseq = ctx.lambda_seq
+            let impl_name = "lambda$$${eid.raw}$$$lseq"
+            let impl_params: Vec<javac.code.SemType> = []
+            for ct in cap.types { impl_params.push(ct.clone()) }
+            for pt in ptypes { impl_params.push(pt.clone()) }
+            let impl_desc = javac.code.method_descriptor(impl_params, spec_ret)
+            let sam_erased_desc = javac.code.method_descriptor(sam_sym.param_types, sam_sym.return_type)
+            let inst_desc = javac.code.method_descriptor(ptypes, spec_ret)
+            let ref_kind: u8 = if impl_is_static { 6u8 } else { 7u8 } // REF_invokeStatic / REF_invokeSpecial
+
+            prog.lambda_targets.insert(eid.raw, javac.code.LambdaTarget {
+                owner_internal: ctx.owner_internal.clone(),
+                impl_method_name: move impl_name,
+                impl_method_desc: move impl_desc,
+                impl_is_static,
+                impl_ref_kind: ref_kind,
+                sam_interface: target_iface.clone(),
+                sam_name: sam_sym.name.clone(),
+                sam_erased_desc: move sam_erased_desc,
+                instantiated_desc: move inst_desc,
+                captured_names: move cap.names,
+                captured_types: move cap.types,
+                captures_this: !impl_is_static,
+                param_names: move pnames,
+                param_types: move ptypes,
+                return_type: move spec_ret,
+                is_method_ref: false,
+                mref_owner: "",
+                mref_owner_is_interface: false,
+                mref_name: "",
+                mref_desc: "",
+                mref_bound_receiver: false,
+            })
+            .Class { internal_name: move target_iface }
         }
-        .MethodRef { target, .. } => { let _ = check_expr(target, pool, units, fm, opts, mut ctx, mut prog, mut log); javac.code.SemType.object() }
+        .MethodRef { target, target_ty, name } => {
+            let target_iface = match ctx.expected_type {
+                .Some(et) => match et {
+                    .Class { internal_name } => internal_name.clone()
+                    _ => "java/util/function/Function"
+                }
+                .None => "java/util/function/Function"
+            }
+            let Some(sam_info) = find_functional_sam(target_iface, ctx.expected_gen_type, fm, mut prog.symbols) else {
+                log.error(node.span, "'$target_iface' is not a functional interface for method reference")
+                return .Error
+            }
+            let sam_sym = sam_info.0
+            let spec_params = sam_info.1
+            let spec_ret = sam_info.2
+
+            // Determine whether target is a type (`String::length`, `Integer::parseInt`, `ArrayList::new`)
+            // or a bound receiver expression (`System.out::println`, `obj::m`).
+            let is_type_ref = false
+            let owner_cls = ""
+            if target_ty is .Some(ttid) {
+                is_type_ref = true
+                let tsem = resolve_ast_type_full(pool, ttid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
+                owner_cls = tsem.jvm_class_name()
+            } else if expr_qname(pool, target) is .Some(qn) {
+                // If `qn` is a local or field, it's a bound receiver value; otherwise resolve as type name!
+                let is_local_or_field = if !qn.contains(".") {
+                    ctx.lookup_local(qn) is .Some(_) || find_field(ctx.owner_internal, qn, fm, mut prog.symbols) is .Some(_)
+                } else { false }
+                if !is_local_or_field {
+                    let cand = resolve_type_name_in_owner(qn, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds)
+                    if prog.symbols.by_internal.contains(cand) || fm.has_binary_class(cand) {
+                        ensure_class_loaded(cand, fm, mut prog.symbols, 0)
+                        is_type_ref = true
+                        owner_cls = move cand
+                    }
+                }
+            }
+            if !is_type_ref {
+                let rty = check_expr(target, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                if rty is .Class { internal_name } { owner_cls = move internal_name }
+            }
+
+            let owner_is_iface = if prog.symbols.find_class(owner_cls) is .Some(oidx) {
+                prog.symbols.classes[oidx.to_u64()].kind is .Interface
+            } else { false }
+
+            let mref_name = name.clone()
+            let mref_desc = ""
+            let ref_kind: u8 = 6u8
+            let bound_recv = !is_type_ref
+
+            if name == "new" {
+                mref_name = "<init>"
+                ref_kind = 8u8 // REF_newInvokeSpecial
+                bound_recv = false
+                if find_ctor(owner_cls, spec_params, fm, mut prog.symbols) is .Some(ct) {
+                    mref_desc = ct.descriptor
+                } else {
+                    mref_desc = javac.code.method_descriptor(spec_params, javac.code.SemType.void())
+                }
+            } else if bound_recv {
+                if find_method_scored(owner_cls, name, spec_params, false, fm, mut prog.symbols) is .Some(found) {
+                    let rc = found.1
+                    mref_desc = rc.descriptor
+                    owner_cls = rc.owner
+                    owner_is_iface = rc.owner_is_interface
+                    ref_kind = if rc.invoke_kind is .Interface { 9u8 } else if rc.invoke_kind is .Special { 7u8 } else { 5u8 }
+                } else {
+                    log.error(node.span, "cannot resolve bound method reference '$name' on '$owner_cls'")
+                }
+            } else {
+                // Static method (`Integer::parseInt`) vs unbound instance method (`String::length` / `String::compareTo`)
+                let matched_static = find_method_scored(owner_cls, name, spec_params, false, fm, mut prog.symbols)
+                let use_static = match matched_static {
+                    .Some(f) => f.1.invoke_kind is .Static
+                    .None => false
+                }
+                if use_static {
+                    if matched_static is .Some(f) {
+                        mref_desc = f.1.descriptor
+                        owner_cls = f.1.owner
+                        owner_is_iface = f.1.owner_is_interface
+                        ref_kind = 6u8 // REF_invokeStatic
+                    }
+                } else if !spec_params.is_empty() {
+                    let tail: Vec<javac.code.SemType> = []
+                    for i in 1..spec_params.len() { tail.push(spec_params[i].clone()) }
+                    if find_method_scored(owner_cls, name, tail, false, fm, mut prog.symbols) is .Some(found) {
+                        mref_desc = found.1.descriptor
+                        owner_cls = found.1.owner
+                        owner_is_iface = found.1.owner_is_interface
+                        ref_kind = if found.1.invoke_kind is .Interface { 9u8 } else { 5u8 }
+                    } else {
+                        log.error(node.span, "cannot resolve method reference '$owner_cls::$name'")
+                    }
+                } else {
+                    log.error(node.span, "cannot resolve method reference '$owner_cls::$name'")
+                }
+            }
+
+            let sam_erased_desc = javac.code.method_descriptor(sam_sym.param_types, sam_sym.return_type)
+            let inst_desc = javac.code.method_descriptor(spec_params, spec_ret)
+            prog.lambda_targets.insert(eid.raw, javac.code.LambdaTarget {
+                owner_internal: ctx.owner_internal.clone(),
+                impl_method_name: mref_name.clone(),
+                impl_method_desc: mref_desc.clone(),
+                impl_is_static: ref_kind == 6u8,
+                impl_ref_kind: ref_kind,
+                sam_interface: target_iface.clone(),
+                sam_name: sam_sym.name.clone(),
+                sam_erased_desc: move sam_erased_desc,
+                instantiated_desc: move inst_desc,
+                captured_names: [],
+                captured_types: [],
+                captures_this: false,
+                param_names: [],
+                param_types: move spec_params,
+                return_type: move spec_ret,
+                is_method_ref: true,
+                mref_owner: owner_cls.clone(),
+                mref_owner_is_interface: owner_is_iface,
+                mref_name: move mref_name,
+                mref_desc: move mref_desc,
+                mref_bound_receiver: bound_recv,
+            })
+            .Class { internal_name: move target_iface }
+        }
     }
 
     prog.expr_types[eid.raw.to_u64()] = ty.clone()
@@ -881,7 +1927,6 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
 priv fn check_switch(selector: javac.tree.ExprId, cases: Vec<javac.tree.SwitchCase>, is_expr: bool, span: javac.util.Span, pool: javac.tree.AstPool, units: Vec<javac.tree.CompilationUnit>, fm: javac.file.JavacFileManager, opts: javac.util.Options, mut ctx: CheckCtx, mut prog: javac.code.TypedProgram, mut log: javac.util.Log) -> javac.code.SemType needs { std.sys.Fs } {
     let sel_ty = check_expr(selector, pool, units, fm, opts, mut ctx, mut prog, mut log)
     let unit = units[ctx.unit_idx.to_u64()]
-    let td = pool.type_decls[prog.symbols.classes[ctx.class_idx.to_u64()].type_decl_idx.to_u64()]
     let pkg: str = match unit.package_name { .Some(p) => p.clone(), .None => "" }
     let src_level = javac.code.Source.from_release(opts.release) ?? javac.code.SOURCE_DEFAULT
     let preview = javac.code.Preview.new(opts.enable_preview)
@@ -902,50 +1947,56 @@ priv fn check_switch(selector: javac.tree.ExprId, cases: Vec<javac.tree.SwitchCa
 
     ctx.switch_depth += 1
     for sw_case in cases {
-        if seen_default || seen_unconditional { log.error(sw_case.span, "this case label is dominated by a preceding case label") }
         ctx.push_scope()
         let has_guard = sw_case.guard is .Some(_)
         for lbl in sw_case.labels {
             match lbl {
-                .Default => { if seen_default { log.error(sw_case.span, "duplicate default label") }; seen_default = true }
+                .Default => { seen_default = true }
                 .Null => ()
-                .Expr { expr: le } => {
-                    let enode = pool.exprs[le.raw.to_u64()]
-                    if enode.kind is .BoolLit { value } { if value { seen_true = true } else { seen_false = true } }
-                    if enode.kind is .Ident { name } && sel_ty is .Class { internal_name } {
-                        if prog.symbols.find_class(internal_name) is .Some(eidx) {
+                .Expr { expr: ce } => {
+                    if seen_unconditional { log.error(sw_case.span, "case label is dominated by a preceding unconditional pattern") }
+                    if sel_ty is .Class { internal_name: enum_cls } {
+                        if prog.symbols.find_class(enum_cls) is .Some(eidx) {
                             let esym = prog.symbols.classes[eidx.to_u64()]
-                            if esym.kind is .Enum && esym.enum_constants.contains(name) {
-                                let _ = covered_enums.insert(name.clone())
-                                prog.expr_types[le.raw.to_u64()] = sel_ty.clone()
-                                continue
+                            if esym.kind is .Enum {
+                                if pool.exprs[ce.raw.to_u64()].kind is .Ident { name: ename } {
+                                    if esym.enum_constants.contains(ename) {
+                                        prog.expr_types[ce.raw.to_u64()] = sel_ty.clone()
+                                        let _ = covered_enums.insert(ename.clone())
+                                        continue
+                                    }
+                                }
                             }
                         }
                     }
-                    let _ = check_expr(le, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                    let _ = check_expr(ce, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                    if pool.exprs[ce.raw.to_u64()].kind is .BoolLit { value } {
+                        if value { seen_true = true } else { seen_false = true }
+                    }
                 }
-                .Pattern { pat } => {
-                    let pnode = pool.patterns[pat.raw.to_u64()]
+                .Pattern { pat: pid } => {
+                    if seen_unconditional { log.error(sw_case.span, "pattern case is dominated by a preceding unconditional pattern") }
+                    let pnode = pool.patterns[pid.raw.to_u64()]
                     match pnode.kind {
                         .TypePattern { ty: ptid, binding, is_unnamed } => {
-                            let pat_ty = resolve_ast_type(pool, ptid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types)
-                            if pat_ty.is_primitive() || sel_ty.is_primitive() {
+                            let pat_ty = resolve_ast_type_full(pool, ptid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
+                            if pat_ty.is_primitive() {
                                 if preview.check_feature(.PrimitivePatterns, src_level) is .Some(msg) { log.error(pnode.span, msg) }
                                 else if sel_ty is .Prim { prim: sp } && pat_ty is .Prim { prim: tp } {
                                     let ex = javac.code.primitive_exactness(sp, tp)
-                                    if ex is .NotApplicable { log.error(pnode.span, "incompatible primitive pattern type for switch selector") }
-                                    else if ex is .UnconditionallyExact && !has_guard { seen_unconditional = true }
+                                    if ex is .NotApplicable { log.error(pnode.span, "inconvertible primitive pattern type") }
+                                    else if (ex is .UnconditionallyExact) && !has_guard { seen_unconditional = true }
                                 }
-                            } else if pat_ty is .Class { internal_name: pc } {
+                            } else if pat_ty is .Class { internal_name: pn } {
                                 if !has_guard {
-                                    let _ = covered_subtypes.insert(pc.clone())
-                                    if sel_ty is .Class { internal_name: sc } && is_subclass_of(prog.symbols, sc, pc) { seen_unconditional = true }
+                                    let _ = covered_subtypes.insert(pn.clone())
+                                    if sel_ty is .Class { internal_name: sn } { if is_subclass_of(prog.symbols, sn, pn) { seen_unconditional = true } }
                                 }
                             }
                             if binding is .Some(bname) { ctx.declare(bname, pat_ty, false, is_unnamed, pnode.span, mut log) }
                         }
                         .RecordPattern { ty: ptid, subpatterns } => {
-                            let pat_ty = resolve_ast_type(pool, ptid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types)
+                            let pat_ty = resolve_ast_type_full(pool, ptid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
                             if pat_ty is .Class { internal_name: rc_name } {
                                 if !has_guard { let _ = covered_subtypes.insert(rc_name.clone()) }
                                 if prog.symbols.find_class(rc_name) is .Some(ridx) {
@@ -953,7 +2004,7 @@ priv fn check_switch(selector: javac.tree.ExprId, cases: Vec<javac.tree.SwitchCa
                                     for si in 0..subpatterns.len() {
                                         let spn = pool.patterns[subpatterns[si].raw.to_u64()]
                                         if spn.kind is .TypePattern { ty: stid, binding, is_unnamed } {
-                                            let st_ty = resolve_ast_type(pool, stid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types)
+                                            let st_ty = resolve_ast_type_full(pool, stid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
                                             let eff_ty = if st_ty is .Error && si < rcomps.len() { rcomps[si].ty.clone() } else { st_ty }
                                             if binding is .Some(bname) { ctx.declare(bname, eff_ty, false, is_unnamed, spn.span, mut log) }
                                         }
@@ -967,33 +2018,34 @@ priv fn check_switch(selector: javac.tree.ExprId, cases: Vec<javac.tree.SwitchCa
         }
         if sw_case.guard is .Some(ge) {
             let gt = check_expr(ge, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            if !gt.is_boolean() && !(gt is .Error) { log.error(sw_case.span, "switch guard expression must be boolean") }
+            if !is_boolean_or_boxed(gt) && !(gt is .Error) { log.error(sw_case.span, "switch guard must be boolean") }
         }
         if sw_case.body_expr is .Some(be) {
             let bt = check_expr(be, pool, units, fm, opts, mut ctx, mut prog, mut log)
             if result_ty is .None { result_ty = .Some(move bt) }
         }
-        for st_id in sw_case.body_stmts {
-            check_stmt(st_id, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            if result_ty is .None {
-                if find_yield_type(st_id, pool, prog) is .Some(yt) { result_ty = .Some(move yt) }
+        for s in sw_case.body_stmts {
+            check_stmt(s, pool, units, fm, opts, mut ctx, mut prog, mut log)
+            if is_expr && result_ty is .None {
+                if find_yield_type(s, pool, prog) is .Some(yt) { result_ty = .Some(move yt) }
             }
         }
         ctx.pop_scope()
     }
     ctx.switch_depth -= 1
 
-    if is_expr {
-        let exhaustive = seen_default || seen_unconditional || (sel_ty.is_boolean() && seen_true && seen_false)
-        if !exhaustive && sel_ty is .Class { internal_name } {
-            if prog.symbols.find_class(internal_name) is .Some(cidx) {
-                let csym = prog.symbols.classes[cidx.to_u64()]
-                if csym.kind is .Enum && !csym.enum_constants.is_empty() {
-                    let all_ec = for ec in csym.enum_constants { if !covered_enums.contains(ec) { break false } } else { true }
-                    if all_ec { exhaustive = true }
-                } else if javac.code.has_flag(csym.flags, javac.code.FLAG_SEALED) && !csym.permitted_subclasses.is_empty() {
-                    let all_perm = for ps in csym.permitted_subclasses { if !covered_subtypes.contains(ps) { break false } } else { true }
-                    if all_perm { exhaustive = true }
+    if is_expr && !seen_default && !seen_unconditional {
+        let exhaustive = false
+        if sel_ty.is_boolean() && seen_true && seen_false { exhaustive = true }
+        else if sel_ty is .Class { internal_name: sn } {
+            if prog.symbols.find_class(sn) is .Some(sidx) {
+                let ssym = prog.symbols.classes[sidx.to_u64()]
+                if javac.code.has_flag(ssym.flags, javac.code.FLAG_SEALED) && !ssym.permitted_subclasses.is_empty() {
+                    exhaustive = true
+                    for p in ssym.permitted_subclasses { if !covered_subtypes.contains(p) { exhaustive = false; break } }
+                } else if ssym.kind is .Enum && !ssym.enum_constants.is_empty() {
+                    exhaustive = true
+                    for ec in ssym.enum_constants { if !covered_enums.contains(ec) { exhaustive = false; break } }
                 }
             }
         }
@@ -1003,13 +2055,10 @@ priv fn check_switch(selector: javac.tree.ExprId, cases: Vec<javac.tree.SwitchCa
 }
 
 priv fn find_yield_type(sid: javac.tree.StmtId, pool: javac.tree.AstPool, prog: javac.code.TypedProgram) -> Option<javac.code.SemType> {
-    let snode = pool.stmts[sid.raw.to_u64()]
-    match snode.kind {
+    match pool.stmts[sid.raw.to_u64()].kind {
         .Yield { value } => .Some(prog.expr_types[value.raw.to_u64()].clone())
-        .Block { stmts } => { for s in stmts { if find_yield_type(s, pool, prog) is .Some(t) { return .Some(t) } }; .None }
-        .If { then_branch, else_branch, .. } => {
-            if find_yield_type(then_branch, pool, prog) is .Some(t) { return .Some(t) }
-            if else_branch is .Some(eb) { return find_yield_type(eb, pool, prog) }
+        .Block { stmts } => {
+            for s in stmts { if find_yield_type(s, pool, prog) is .Some(t) { return .Some(t) } }
             .None
         }
         _ => .None
@@ -1019,52 +2068,105 @@ priv fn find_yield_type(sid: javac.tree.StmtId, pool: javac.tree.AstPool, prog: 
 priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<javac.tree.CompilationUnit>, fm: javac.file.JavacFileManager, opts: javac.util.Options, mut ctx: CheckCtx, mut prog: javac.code.TypedProgram, mut log: javac.util.Log) needs { std.sys.Fs } {
     let snode = pool.stmts[sid.raw.to_u64()]
     let unit = units[ctx.unit_idx.to_u64()]
-    let td = pool.type_decls[prog.symbols.classes[ctx.class_idx.to_u64()].type_decl_idx.to_u64()]
     let pkg: str = match unit.package_name { .Some(p) => p.clone(), .None => "" }
 
     match snode.kind {
         .Empty => ()
         .Block { stmts } => { ctx.push_scope(); for s in stmts { check_stmt(s, pool, units, fm, opts, mut ctx, mut prog, mut log) }; ctx.pop_scope() }
+        .LocalType { type_idx } => {
+            let ltd = pool.type_decls[type_idx.to_u64()]
+            ctx.anon_seq += 1
+            let lnum = ctx.anon_seq
+            let local_internal = "${ctx.owner_internal}$$${lnum}${ltd.name}"
+            let local_cidx = prog.symbols.classes.len().to_u32()
+            prog.symbols.by_internal.insert(local_internal.clone(), local_cidx)
+            ctx.local_type_map.insert(ltd.name.clone(), local_internal.clone())
+            let default_super = match ltd.kind { .Record => "java/lang/Record", .Enum => "java/lang/Enum", _ => "java/lang/Object" }
+            prog.symbols.classes.push(javac.code.ClassSymbol {
+                internal_name: local_internal.clone(),
+                simple_name: ltd.name.clone(),
+                package_name: pkg.clone(),
+                kind: ltd.kind,
+                flags: ltd.flags,
+                is_compact: false,
+                from_binary: false,
+                super_name: default_super,
+                interfaces: [],
+                permitted_subclasses: [],
+                record_components: [],
+                enum_constants: [],
+                fields: [],
+                methods: [],
+                ctors: [],
+                type_decl_idx: type_idx,
+                unit_idx: ctx.unit_idx,
+                type_params: ltd.type_params.clone(),
+                enclosing_class: .Some(ctx.owner_internal.clone()),
+                is_local: true,
+            })
+            if prog.symbols.find_class(ctx.owner_internal) is .Some(oidx) {
+                prog.symbols.classes[oidx.to_u64()].nested_classes.push(local_internal.clone())
+            }
+            populate_single_class(local_cidx.to_u64(), pool, units, fm, mut prog.symbols, mut prog.resolved_types, mut log)
+            check_class_body(local_cidx.to_u64(), pool, units, fm, opts, mut prog, mut log)
+        }
         .LocalVar { flags, ty: tid, decls } => {
             let is_var = pool.types[tid.raw.to_u64()].kind is .Var
-            let base_ty = if is_var { javac.code.SemType.Error } else { resolve_ast_type(pool, tid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types) }
+            let base_pair = if is_var {
+                (javac.code.SemType.Error, javac.code.GenType.Class { internal_name: "java/lang/Object", type_args: [] })
+            } else {
+                resolve_ast_type_full(pool, tid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types)
+            }
+            let base_ty = base_pair.0
+            let base_gen = base_pair.1
             let is_final = javac.code.has_flag(flags, javac.code.FLAG_FINAL)
             for d in decls {
+                let decl_gen: Option<javac.code.GenType> = .None
+                let is_blank_final = is_final && (d.init is .None)
                 let vty = if is_var {
                     if d.init is .Some(ie) {
                         let it = check_expr(ie, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                        decl_gen = prog.expr_gen_types.lookup(ie.raw)
                         if it is .Null || it.is_void() { log.error(d.span, "cannot infer type for local variable '${d.name}'"); javac.code.SemType.object() } else { it }
                     } else { log.error(d.span, "cannot use 'var' on variable without initializer"); javac.code.SemType.Error }
                 } else {
                     let dt = base_ty.with_array_dims(d.extra_dims)
+                    decl_gen = .Some(base_gen.clone())
                     if d.init is .Some(ie) {
+                        let saved_et = ctx.expected_type.clone()
+                        let saved_eg = ctx.expected_gen_type.clone()
+                        ctx.expected_type = .Some(dt.clone())
+                        ctx.expected_gen_type = .Some(base_gen.clone())
                         let it = check_expr(ie, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                        ctx.expected_type = move saved_et
+                        ctx.expected_gen_type = move saved_eg
                         if !is_assignable(prog.symbols, dt, it) { log.error(d.span, "incompatible types in initializer for '${d.name}'") }
                     }
                     dt
                 }
                 prog.local_var_types.insert(sid.raw, vty.clone())
-                ctx.declare(d.name, vty, is_final, d.is_unnamed, d.span, mut log)
+                prog.local_var_decl_types.insert("${sid.raw}:${d.name}", vty.clone())
+                ctx.declare_full(d.name, vty, decl_gen, is_final, is_blank_final, d.is_unnamed, d.span, mut log)
             }
         }
         .Expr { expr } => { let _ = check_expr(expr, pool, units, fm, opts, mut ctx, mut prog, mut log) }
         .If { cond, then_branch, else_branch } => {
             ctx.push_scope()
             let ct = check_expr(cond, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            if !ct.is_boolean() && !(ct is .Error) { log.error(snode.span, "if condition must be boolean") }
+            if !is_boolean_or_boxed(ct) && !(ct is .Error) { log.error(snode.span, "if condition must be boolean") }
             check_stmt(then_branch, pool, units, fm, opts, mut ctx, mut prog, mut log)
             ctx.pop_scope()
             if else_branch is .Some(eb) { check_stmt(eb, pool, units, fm, opts, mut ctx, mut prog, mut log) }
         }
         .While { cond, body } => {
             let ct = check_expr(cond, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            if !ct.is_boolean() && !(ct is .Error) { log.error(snode.span, "while condition must be boolean") }
+            if !is_boolean_or_boxed(ct) && !(ct is .Error) { log.error(snode.span, "while condition must be boolean") }
             check_stmt(body, pool, units, fm, opts, mut ctx, mut prog, mut log)
         }
         .DoWhile { body, cond } => {
             check_stmt(body, pool, units, fm, opts, mut ctx, mut prog, mut log)
             let ct = check_expr(cond, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            if !ct.is_boolean() && !(ct is .Error) { log.error(snode.span, "do-while condition must be boolean") }
+            if !is_boolean_or_boxed(ct) && !(ct is .Error) { log.error(snode.span, "do-while condition must be boolean") }
         }
         .For { init_var, init_exprs, cond, update, body } => {
             ctx.push_scope()
@@ -1072,7 +2174,7 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
             for ie in init_exprs { let _ = check_expr(ie, pool, units, fm, opts, mut ctx, mut prog, mut log) }
             if cond is .Some(c) {
                 let ct = check_expr(c, pool, units, fm, opts, mut ctx, mut prog, mut log)
-                if !ct.is_boolean() && !(ct is .Error) { log.error(snode.span, "for condition must be boolean") }
+                if !is_boolean_or_boxed(ct) && !(ct is .Error) { log.error(snode.span, "for condition must be boolean") }
             }
             for u in update { let _ = check_expr(u, pool, units, fm, opts, mut ctx, mut prog, mut log) }
             check_stmt(body, pool, units, fm, opts, mut ctx, mut prog, mut log)
@@ -1080,18 +2182,38 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
         }
         .ForEach { flags, ty: tid, name, is_unnamed, iterable, body } => {
             let iter_ty = check_expr(iterable, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            let elem_ty = if pool.types[tid.raw.to_u64()].kind is .Var { iter_ty.array_element() ?? javac.code.SemType.object() }
-            else { resolve_ast_type(pool, tid, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types) }
+            let elem_gen: Option<javac.code.GenType> = .None
+            let elem_ty = if pool.types[tid.raw.to_u64()].kind is .Var {
+                if iter_ty.array_element() is .Some(ae) {
+                    ae
+                } else if prog.expr_gen_types.lookup(iterable.raw) is .Some(ig) {
+                    if infer_iterable_element(prog.symbols, ig) is .Some(eg) {
+                        let es = javac.code.erase_gen_type(eg, Map.new())
+                        elem_gen = .Some(move eg)
+                        es
+                    } else { javac.code.SemType.object() }
+                } else { javac.code.SemType.object() }
+            } else {
+                let r = resolve_ast_type_full(pool, tid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types)
+                elem_gen = .Some(r.1)
+                r.0
+            }
             prog.local_var_types.insert(sid.raw, elem_ty.clone())
             ctx.push_scope()
-            ctx.declare(name, elem_ty, javac.code.has_flag(flags, javac.code.FLAG_FINAL), is_unnamed, snode.span, mut log)
+            ctx.declare_full(name, elem_ty, elem_gen, javac.code.has_flag(flags, javac.code.FLAG_FINAL), false, is_unnamed, snode.span, mut log)
             check_stmt(body, pool, units, fm, opts, mut ctx, mut prog, mut log)
             ctx.pop_scope()
         }
         .Switch { selector, cases } => { let _ = check_switch(selector, cases, false, snode.span, pool, units, fm, opts, mut ctx, mut prog, mut log) }
         .Return { value } => {
             if value is .Some(ve) {
+                let saved_et = ctx.expected_type.clone()
+                let saved_eg = ctx.expected_gen_type.clone()
+                ctx.expected_type = .Some(ctx.return_type.clone())
+                ctx.expected_gen_type = .None
                 let vt = check_expr(ve, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                ctx.expected_type = move saved_et
+                ctx.expected_gen_type = move saved_eg
                 if ctx.return_type.is_void() { log.error(snode.span, "incompatible types: unexpected return value in void method") }
                 else if !is_assignable(prog.symbols, ctx.return_type, vt) { log.error(snode.span, "incompatible return type") }
             } else if !ctx.return_type.is_void() && !ctx.in_ctor { log.error(snode.span, "missing return value") }
@@ -1108,8 +2230,8 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
             check_stmt(body, pool, units, fm, opts, mut ctx, mut prog, mut log)
             for c in catches {
                 ctx.push_scope()
-                let ex_ty = if !c.types.is_empty() { resolve_ast_type(pool, c.types[0], pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types) } else { javac.code.SemType.Class { internal_name: "java/lang/Throwable" } }
-                for ct_id in c.types { let _ = resolve_ast_type(pool, ct_id, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types) }
+                let ex_ty = if !c.types.is_empty() { resolve_ast_type_full(pool, c.types[0], ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0 } else { javac.code.SemType.Class { internal_name: "java/lang/Throwable" } }
+                for ct_id in c.types { let _ = resolve_ast_type_full(pool, ct_id, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types) }
                 ctx.declare(c.name, ex_ty, false, c.is_unnamed, c.span, mut log)
                 check_stmt(c.body, pool, units, fm, opts, mut ctx, mut prog, mut log)
                 ctx.pop_scope()
@@ -1119,7 +2241,7 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
         }
         .Assert { cond, message } => {
             let ct = check_expr(cond, pool, units, fm, opts, mut ctx, mut prog, mut log)
-            if !ct.is_boolean() && !(ct is .Error) { log.error(snode.span, "assert condition must be boolean") }
+            if !is_boolean_or_boxed(ct) && !(ct is .Error) { log.error(snode.span, "assert condition must be boolean") }
             if message is .Some(me) { let _ = check_expr(me, pool, units, fm, opts, mut ctx, mut prog, mut log) }
         }
         .Labeled { body, .. } => check_stmt(body, pool, units, fm, opts, mut ctx, mut prog, mut log)
@@ -1140,7 +2262,8 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
     }
 }
 
-/// Run multi-file JLS 26 Enter -> MemberEnter -> Attr -> Check with real `ClassReader` binary loading.
+/// Run multi-file JLS 26 Enter -> MemberEnter -> Attr -> Flow -> Infer -> TransTypes -> Lower
+/// backed by real `ClassReader` binary loading (`ct.sym` + `-classpath`).
 pub fn analyze(
     pool: javac.tree.AstPool,
     units: Vec<javac.tree.CompilationUnit>,
@@ -1149,7 +2272,11 @@ pub fn analyze(
     mut log: javac.util.Log,
 ) -> javac.code.TypedProgram needs { std.sys.Fs } {
     let st = javac.code.SymbolTable.new()
+    let compiled_modules: Vec<javac.code.CompiledModule> = []
     for ui in 0..units.len() {
+        if units[ui].module_decl is .Some(md) {
+            compiled_modules.push(compile_module_decl(md))
+        }
         for tidx in units[ui].type_indices {
             register_type_decl(pool, units, ui.to_u32(), tidx, "", mut st, mut log)
         }
@@ -1157,6 +2284,18 @@ pub fn analyze(
     let source_class_count = st.classes.len()
     let resolved_types: Map<u32, javac.code.SemType> = Map.new()
     populate_class_members(pool, units, fm, mut st, mut resolved_types, mut log)
+
+    // Discover source `@interface` types annotated with `@Retention(RetentionPolicy.RUNTIME)`.
+    let runtime_vis: Set<str> = Set.new()
+    for ci in 0..source_class_count {
+        let sym = st.classes[ci]
+        if sym.kind is .Annotation {
+            let td = pool.type_decls[sym.type_decl_idx.to_u64()]
+            if has_runtime_retention(td, pool) {
+                let _ = runtime_vis.insert(sym.internal_name.clone())
+            }
+        }
+    }
 
     let expr_types = Vec.filled<javac.code.SemType>(pool.exprs.len(), .Error)
     let prog = javac.code.TypedProgram {
@@ -1168,67 +2307,65 @@ pub fn analyze(
         explicit_ctor_targets: Map.new(),
         local_var_types: Map.new(),
         resolved_types: move resolved_types,
+        compiled_modules: move compiled_modules,
     }
 
+    // Compile annotations on classes, fields, and methods
     for ci in 0..source_class_count {
-        let sym_decl_idx = prog.symbols.classes[ci].type_decl_idx
-        let sym_unit_idx = prog.symbols.classes[ci].unit_idx
-        let owner_internal = prog.symbols.classes[ci].internal_name.clone()
-        let super_internal = prog.symbols.classes[ci].super_name.clone()
-        let td = pool.type_decls[sym_decl_idx.to_u64()]
-        let unit = units[sym_unit_idx.to_u64()]
+        let decl_idx = prog.symbols.classes[ci].type_decl_idx
+        let unit_idx = prog.symbols.classes[ci].unit_idx
+        let cname = prog.symbols.classes[ci].internal_name.clone()
+        let td = pool.type_decls[decl_idx.to_u64()]
+        let unit = units[unit_idx.to_u64()]
         let pkg: str = match unit.package_name { .Some(p) => p.clone(), .None => "" }
 
-        for ec in td.enum_constants {
-            let ectx = CheckCtx { unit_idx: sym_unit_idx, class_idx: ci.to_u32(), owner_internal: owner_internal.clone(), super_internal: super_internal.clone(), return_type: javac.code.SemType.void(), in_static: true, in_ctor: false, in_ctor_prologue: false, seen_explicit_ctor: false, switch_depth: 0, scopes: [] }
-            for arg in ec.args { let _ = check_expr(arg, pool, units, fm, options, mut ectx, mut prog, mut log) }
+        if !td.annotations.is_empty() {
+            let ca = compile_annotations(td.annotations, pkg, unit.imports, runtime_vis, fm, mut prog.symbols, pool)
+            if !ca.is_empty() { prog.class_annotations.insert(cname.clone(), move ca) }
         }
-
+        let m_idx: u64 = 0
         for m in td.members {
             match m {
                 .Field { decl } => {
-                    let fctx = CheckCtx { unit_idx: sym_unit_idx, class_idx: ci.to_u32(), owner_internal: owner_internal.clone(), super_internal: super_internal.clone(), return_type: javac.code.SemType.void(), in_static: javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC), in_ctor: false, in_ctor_prologue: false, seen_explicit_ctor: false, switch_depth: 0, scopes: [] }
-                    for d in decl.decls { if d.init is .Some(ie) { let _ = check_expr(ie, pool, units, fm, options, mut fctx, mut prog, mut log) } }
+                    if !decl.annotations.is_empty() {
+                        let fa = compile_annotations(decl.annotations, pkg, unit.imports, runtime_vis, fm, mut prog.symbols, pool)
+                        if !fa.is_empty() {
+                            for d in decl.decls {
+                                prog.field_annotations.insert("$cname:${d.name}", fa.clone())
+                            }
+                        }
+                    }
                 }
                 .Method { decl } => {
-                    if decl.body is .Some(body_id) {
-                        let all_tp = td.type_params.clone()
-                        for mtp in decl.type_params { all_tp.push(mtp.clone()) }
-                        let rty = resolve_ast_type(pool, decl.return_ty, pkg, unit.imports, fm, mut prog.symbols, all_tp, mut prog.resolved_types)
-                        let mctx = CheckCtx { unit_idx: sym_unit_idx, class_idx: ci.to_u32(), owner_internal: owner_internal.clone(), super_internal: super_internal.clone(), return_type: move rty, in_static: javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC), in_ctor: false, in_ctor_prologue: false, seen_explicit_ctor: false, switch_depth: 0, scopes: [] }
-                        mctx.push_scope()
-                        for prm in decl.params {
-                            let pty = resolve_ast_type(pool, prm.ty, pkg, unit.imports, fm, mut prog.symbols, all_tp, mut prog.resolved_types)
-                            mctx.declare(prm.name, pty, javac.code.has_flag(prm.flags, javac.code.FLAG_FINAL), prm.is_unnamed, prm.span, mut log)
-                        }
-                        check_stmt(body_id, pool, units, fm, options, mut mctx, mut prog, mut log)
-                        mctx.pop_scope()
-                    }
-                }
-                .Constructor { decl } => {
-                    let has_explicit = if pool.stmts[decl.body.raw.to_u64()].kind is .Block { stmts } {
-                        for st_id in stmts { if pool.stmts[st_id.raw.to_u64()].kind is .ExplicitCtorCall { .. } { break true } } else { false }
-                    } else { false }
-                    let cctx = CheckCtx { unit_idx: sym_unit_idx, class_idx: ci.to_u32(), owner_internal: owner_internal.clone(), super_internal: super_internal.clone(), return_type: javac.code.SemType.void(), in_static: false, in_ctor: true, in_ctor_prologue: has_explicit, seen_explicit_ctor: false, switch_depth: 0, scopes: [] }
-                    cctx.push_scope()
-                    if td.kind is .Record && decl.params.is_empty() {
-                        let rcs = prog.symbols.classes[ci].record_components.clone()
-                        for rc in rcs { cctx.declare(rc.name, rc.ty, false, false, decl.span, mut log) }
-                    } else {
-                        for prm in decl.params {
-                            let pty = resolve_ast_type(pool, prm.ty, pkg, unit.imports, fm, mut prog.symbols, td.type_params, mut prog.resolved_types)
-                            cctx.declare(prm.name, pty, javac.code.has_flag(prm.flags, javac.code.FLAG_FINAL), prm.is_unnamed, prm.span, mut log)
+                    if !decl.annotations.is_empty() {
+                        let ma = compile_annotations(decl.annotations, pkg, unit.imports, runtime_vis, fm, mut prog.symbols, pool)
+                        if !ma.is_empty() {
+                            prog.method_annotations.insert("$cname:${decl.name}:$m_idx", move ma)
                         }
                     }
-                    check_stmt(decl.body, pool, units, fm, options, mut cctx, mut prog, mut log)
-                    cctx.pop_scope()
+                    m_idx += 1
                 }
-                .InitBlock { decl } => {
-                    let ictx = CheckCtx { unit_idx: sym_unit_idx, class_idx: ci.to_u32(), owner_internal: owner_internal.clone(), super_internal: super_internal.clone(), return_type: javac.code.SemType.void(), in_static: decl.is_static, in_ctor: false, in_ctor_prologue: false, seen_explicit_ctor: false, switch_depth: 0, scopes: [] }
-                    check_stmt(decl.body, pool, units, fm, options, mut ictx, mut prog, mut log)
-                }
+                _ => ()
             }
         }
     }
+
+    // Type-check + Flow-check every top-level and nested class (also creates anonymous & local classes!)
+    for ci in 0..source_class_count {
+        check_class_body(ci, pool, units, fm, options, mut prog, mut log)
+    }
+
+    // TransTypes: compute synthetic `ACC_BRIDGE | ACC_SYNTHETIC` bridge methods for every source class
+    let total_classes = prog.symbols.classes.len()
+    for ci in 0..total_classes {
+        if !prog.symbols.classes[ci].from_binary {
+            let sym = prog.symbols.classes[ci]
+            let bridges = compute_bridge_methods(prog.symbols, sym)
+            if !bridges.is_empty() {
+                prog.class_bridges.insert(sym.internal_name.clone(), move bridges)
+            }
+        }
+    }
+
     prog
 }

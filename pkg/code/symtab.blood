@@ -7,6 +7,7 @@ pub enum TypeDeclKind {
     Record
     Enum
     Annotation
+    Module
 }
 
 @derive(Copy, Eq, Show)
@@ -26,6 +27,8 @@ pub struct ResolvedCall {
     pub param_types: Vec<SemType>
     pub return_type: SemType
     pub is_varargs: bool
+    pub owner_is_interface: bool = false
+    pub cast_return_to: Option<SemType> = .None
 }
 
 @derive(Eq, Show)
@@ -37,6 +40,101 @@ pub struct ResolvedField {
     pub is_static: bool
     pub is_final: bool
     pub is_array_length: bool
+    pub cast_to: Option<SemType> = .None
+}
+
+/// JVMS §4.7.16 annotation element_value payload for ClassWriter emission.
+@derive(Eq, Show)
+pub enum AnnoElementVal {
+    IntVal { tag: u8, val: i32 }
+    LongVal { val: i64 }
+    FloatVal { val: f32 }
+    DoubleVal { val: f64 }
+    StrVal { val: str }
+    EnumVal { enum_desc: str, const_name: str }
+    ClassVal { desc: str }
+    ArrayVal { items: Vec<AnnoElementVal> }
+}
+
+@derive(Eq, Show)
+pub struct CompiledAnnotation {
+    pub type_desc: str
+    pub visible: bool
+    pub pairs: Vec<(str, AnnoElementVal)>
+}
+
+/// Lowered lambda or method-reference target emitted via `invokedynamic LambdaMetafactory.metafactory`.
+@derive(Eq, Show)
+pub struct LambdaTarget {
+    pub owner_internal: str
+    pub impl_method_name: str
+    pub impl_method_desc: str
+    pub impl_is_static: bool
+    pub impl_ref_kind: u8
+    pub sam_interface: str
+    pub sam_name: str
+    pub sam_erased_desc: str
+    pub instantiated_desc: str
+    pub captured_names: Vec<str>
+    pub captured_types: Vec<SemType>
+    pub captures_this: bool
+    pub param_names: Vec<str>
+    pub param_types: Vec<SemType>
+    pub return_type: SemType
+    pub is_method_ref: bool
+    pub mref_owner: str
+    pub mref_owner_is_interface: bool
+    pub mref_name: str
+    pub mref_desc: str
+    pub mref_bound_receiver: bool
+}
+
+/// Synthetic `ACC_BRIDGE | ACC_SYNTHETIC` method emitted by `TransTypes`.
+@derive(Eq, Show)
+pub struct BridgeMethodSpec {
+    pub name: str
+    pub bridge_params: Vec<SemType>
+    pub bridge_ret: SemType
+    pub target_params: Vec<SemType>
+    pub target_ret: SemType
+}
+
+/// Compiled JPMS `module-info.class` metadata (JVMS §4.7.25).
+@derive(Eq, Show)
+pub struct CompiledModuleRequires {
+    pub module_name: str
+    pub flags: u16
+}
+
+@derive(Eq, Show)
+pub struct CompiledModuleExports {
+    pub pkg_internal: str
+    pub flags: u16
+    pub to_modules: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct CompiledModuleOpens {
+    pub pkg_internal: str
+    pub flags: u16
+    pub to_modules: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct CompiledModuleProvides {
+    pub service_internal: str
+    pub impl_internals: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct CompiledModule {
+    pub name: str
+    pub flags: u16
+    pub req_list: Vec<CompiledModuleRequires>
+    pub export_list: Vec<CompiledModuleExports>
+    pub open_list: Vec<CompiledModuleOpens>
+    pub uses_list: Vec<str>
+    pub provide_list: Vec<CompiledModuleProvides>
 }
 
 /// Decoded binary field from a JVM `.class` or JDK `ct.sym` `.sig` file.
@@ -44,6 +142,7 @@ pub struct BinaryField {
     pub access_flags: u16
     pub name: str
     pub descriptor: str
+    pub signature: Option<str> = .None
 }
 
 /// Decoded binary method from a JVM `.class` or JDK `ct.sym` `.sig` file.
@@ -55,6 +154,7 @@ pub struct BinaryMethod {
     pub max_locals: u16
     pub code_bytes: Vec<u8>
     pub has_stack_map: bool
+    pub signature: Option<str> = .None
 }
 
 /// Decoded binary JVM class produced by `javac.jvm.ClassReader`.
@@ -72,12 +172,16 @@ pub struct BinaryClass {
     pub class_attributes: Vec<str>
     pub permitted_subclasses: Vec<str>
     pub record_components: Vec<BinaryField>
+    pub signature: Option<str> = .None
+    pub module_name: Option<str> = .None
 }
 
 pub struct FieldSymbol {
     pub name: str
     pub ty: SemType
     pub flags: u64
+    pub signature: Option<str> = .None
+    pub gen_type: Option<GenType> = .None
 }
 
 pub struct MethodSymbol {
@@ -86,12 +190,17 @@ pub struct MethodSymbol {
     pub return_type: SemType
     pub flags: u64
     pub is_varargs: bool
+    pub signature: Option<str> = .None
+    pub type_params: Vec<str> = []
+    pub gen_sig: Option<MethodSig> = .None
 }
 
 pub struct CtorSymbol {
     pub param_types: Vec<SemType>
     pub flags: u64
     pub is_varargs: bool
+    pub signature: Option<str> = .None
+    pub gen_sig: Option<MethodSig> = .None
 }
 
 pub struct ClassSymbol {
@@ -112,6 +221,16 @@ pub struct ClassSymbol {
     pub ctors: Vec<CtorSymbol>
     pub type_decl_idx: u32
     pub unit_idx: u32
+    pub type_params: Vec<str> = []
+    pub signature: Option<str> = .None
+    pub class_sig: Option<ClassSig> = .None
+    pub enclosing_class: Option<str> = .None
+    pub nested_classes: Vec<str> = []
+    pub is_anonymous: bool = false
+    pub is_local: bool = false
+    pub enclosing_method: Option<(str, str)> = .None
+    pub captured_vars: Vec<(str, SemType)> = []
+    pub has_outer_this: bool = false
 }
 
 /// Compiler symbol table (`com.sun.tools.javac.code.Symtab`) storing both
@@ -157,7 +276,9 @@ pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -
     }
     let (pkg, simple) = simple_from_internal(bc.this_class)
     let flags = bc.access_flags.to_u64() | FLAG_CLASS_SEEN
-    let kind: TypeDeclKind = if (bc.access_flags & 0x2000) != 0 {
+    let kind: TypeDeclKind = if (bc.access_flags & 0x8000) != 0 {
+        .Module
+    } else if (bc.access_flags & 0x2000) != 0 {
         .Annotation
     } else if (bc.access_flags & 0x0200) != 0 {
         .Interface
@@ -169,6 +290,17 @@ pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -
         .Class
     }
 
+    let class_sig: Option<ClassSig> = match bc.signature {
+        .Some(s) => parse_class_signature(s)
+        .None => .None
+    }
+    let cls_tparams: Vec<str> = []
+    if class_sig is .Some(cs) {
+        for tp in cs.type_params {
+            cls_tparams.push(tp.name.clone())
+        }
+    }
+
     let fields: Vec<FieldSymbol> = []
     let enum_consts: Vec<str> = []
     for bf in bc.fields {
@@ -176,10 +308,16 @@ pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -
             if (bf.access_flags & 0x4000) != 0 {
                 enum_consts.push(bf.name.clone())
             }
+            let fgen: Option<GenType> = match bf.signature {
+                .Some(fs) => parse_field_signature(fs)
+                .None => .None
+            }
             fields.push(FieldSymbol {
                 name: bf.name.clone(),
                 ty: move fty,
                 flags: bf.access_flags.to_u64(),
+                signature: bf.signature.clone(),
+                gen_type: move fgen,
             })
         }
     }
@@ -187,10 +325,16 @@ pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -
     let rec_comps: Vec<FieldSymbol> = []
     for rc in bc.record_components {
         if parse_field_desc(rc.descriptor) is .Some(cty) {
+            let rgen: Option<GenType> = match rc.signature {
+                .Some(rs) => parse_field_signature(rs)
+                .None => .None
+            }
             rec_comps.push(FieldSymbol {
                 name: rc.name.clone(),
                 ty: move cty,
                 flags: FLAG_PRIVATE | FLAG_FINAL,
+                signature: rc.signature.clone(),
+                gen_type: move rgen,
             })
         }
     }
@@ -198,14 +342,25 @@ pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -
     let methods: Vec<MethodSymbol> = []
     let ctors: Vec<CtorSymbol> = []
     for bm in bc.methods {
-        // Ignore bridge & synthetic members during overload resolution unless needed.
         let is_va = (bm.access_flags & 0x0080) != 0
         if parse_method_desc(bm.descriptor) is .Some(sig) {
+            let mgen: Option<MethodSig> = match bm.signature {
+                .Some(ms) => parse_method_signature(ms)
+                .None => .None
+            }
+            let mtp: Vec<str> = []
+            if mgen is .Some(mg) {
+                for tp in mg.type_params {
+                    mtp.push(tp.name.clone())
+                }
+            }
             if bm.name == "<init>" {
                 ctors.push(CtorSymbol {
                     param_types: sig.0,
                     flags: bm.access_flags.to_u64(),
                     is_varargs: is_va,
+                    signature: bm.signature.clone(),
+                    gen_sig: move mgen,
                 })
             } else if bm.name != "<clinit>" {
                 methods.push(MethodSymbol {
@@ -214,6 +369,9 @@ pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -
                     return_type: sig.1,
                     flags: bm.access_flags.to_u64(),
                     is_varargs: is_va,
+                    signature: bm.signature.clone(),
+                    type_params: move mtp,
+                    gen_sig: move mgen,
                 })
             }
         }
@@ -239,6 +397,9 @@ pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -
         ctors: move ctors,
         type_decl_idx: 0,
         unit_idx: 0,
+        type_params: move cls_tparams,
+        signature: bc.signature.clone(),
+        class_sig: move class_sig,
     })
     cidx
 }
@@ -253,4 +414,13 @@ pub struct TypedProgram {
     pub explicit_ctor_targets: Map<u32, ResolvedCall>
     pub local_var_types: Map<u32, SemType>
     pub resolved_types: Map<u32, SemType>
+    pub expr_gen_types: Map<u32, GenType> = Map.new()
+    pub lambda_targets: Map<u32, LambdaTarget> = Map.new()
+    pub anon_class_for_new: Map<u32, u32> = Map.new()
+    pub local_var_decl_types: Map<str, SemType> = Map.new()
+    pub class_bridges: Map<str, Vec<BridgeMethodSpec>> = Map.new()
+    pub class_annotations: Map<str, Vec<CompiledAnnotation>> = Map.new()
+    pub field_annotations: Map<str, Vec<CompiledAnnotation>> = Map.new()
+    pub method_annotations: Map<str, Vec<CompiledAnnotation>> = Map.new()
+    pub compiled_modules: Vec<CompiledModule> = []
 }

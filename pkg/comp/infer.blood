@@ -1,0 +1,271 @@
+namespace javac.comp
+
+/// Build a `Map<TypeVarName, GenType>` mapping all type parameters of `receiver_class`
+/// AND every superclass/superinterface along its `ClassSig` inheritance chain to concrete `GenType`s.
+pub fn build_type_arg_map(
+    st: javac.code.SymbolTable,
+    receiver_gen: javac.code.GenType,
+) -> Map<str, javac.code.GenType> {
+    let out: Map<str, javac.code.GenType> = Map.new()
+    collect_bindings(st, receiver_gen, mut out, 0)
+    out
+}
+
+priv fn collect_bindings(
+    st: javac.code.SymbolTable,
+    cur_gen: javac.code.GenType,
+    mut out: Map<str, javac.code.GenType>,
+    depth: u32,
+) {
+    if depth > 12 { return }
+    let javac.code.GenType.Class { internal_name, type_args } = cur_gen else { return }
+    let Some(cidx) = st.find_class(internal_name) else { return }
+    let sym = st.classes[cidx.to_u64()]
+    let local_map: Map<str, javac.code.GenType> = Map.new()
+    let tp_count = sym.type_params.len()
+    for i in 0..tp_count {
+        let tp_name = sym.type_params[i]
+        let bound_ty = if i < type_args.len() {
+            type_args[i].clone()
+        } else {
+            javac.code.GenType.Class { internal_name: "java/lang/Object", type_args: [] }
+        }
+        local_map.insert(tp_name.clone(), bound_ty.clone())
+        if !out.contains(tp_name) {
+            out.insert(tp_name.clone(), move bound_ty)
+        }
+    }
+    if sym.class_sig is .Some(cs) {
+        let sup_sub = javac.code.subst_gen_type(cs.super_class, local_map)
+        collect_bindings(st, sup_sub, mut out, depth + 1)
+        for ifc in cs.interfaces {
+            let ifc_sub = javac.code.subst_gen_type(ifc, local_map)
+            collect_bindings(st, ifc_sub, mut out, depth + 1)
+        }
+    }
+}
+
+/// Find the `GenType` instantiation of `target_internal` in the supertype hierarchy of `actual`.
+priv fn find_super_instantiation(
+    st: javac.code.SymbolTable,
+    actual: javac.code.GenType,
+    target_internal: str,
+    depth: u32,
+) -> Option<javac.code.GenType> {
+    if depth > 12 { return .None }
+    let javac.code.GenType.Class { internal_name, type_args } = actual else { return .None }
+    if internal_name == target_internal {
+        return .Some(actual.clone())
+    }
+    let Some(cidx) = st.find_class(internal_name) else { return .None }
+    let sym = st.classes[cidx.to_u64()]
+    let local_map: Map<str, javac.code.GenType> = Map.new()
+    for i in 0..sym.type_params.len() {
+        let bound_ty = if i < type_args.len() {
+            type_args[i].clone()
+        } else {
+            javac.code.GenType.Class { internal_name: "java/lang/Object", type_args: [] }
+        }
+        local_map.insert(sym.type_params[i].clone(), move bound_ty)
+    }
+    if sym.class_sig is .Some(cs) {
+        let sup_sub = javac.code.subst_gen_type(cs.super_class, local_map)
+        if find_super_instantiation(st, sup_sub, target_internal, depth + 1) is .Some(found) {
+            return .Some(found)
+        }
+        for ifc in cs.interfaces {
+            let ifc_sub = javac.code.subst_gen_type(ifc, local_map)
+            if find_super_instantiation(st, ifc_sub, target_internal, depth + 1) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+/// Bind method-level type variables (`<T> T identity(T x)`) by unifying formal `MethodSig`
+/// parameter types against concrete argument `GenType`s (including supertype alignment like `List<T>` vs `ArrayList<String>`).
+pub fn unify_gen_type(
+    st: javac.code.SymbolTable,
+    formal: javac.code.GenType,
+    actual: javac.code.GenType,
+    method_tparams: Set<str>,
+    mut bindings: Map<str, javac.code.GenType>,
+) {
+    match formal {
+        .TypeVar { name } => {
+            if method_tparams.contains(name) && !bindings.contains(name) {
+                let boxed = match actual {
+                    .Prim { prim } => javac.code.GenType.Class {
+                        internal_name: javac.code.boxed_class_name(prim),
+                        type_args: [],
+                    }
+                    _ => actual.clone()
+                }
+                bindings.insert(name.clone(), move boxed)
+            }
+        }
+        .Class { internal_name: fname, type_args: fargs } => {
+            let aligned = find_super_instantiation(st, actual, fname, 0) ?? actual.clone()
+            if aligned is .Class { type_args: aargs, .. } {
+                let n = if fargs.len() < aargs.len() { fargs.len() } else { aargs.len() }
+                for i in 0..n {
+                    unify_gen_type(st, fargs[i], aargs[i], method_tparams, mut bindings)
+                }
+            }
+        }
+        .Wildcard { bound, .. } => {
+            if !bound.is_empty() {
+                unify_gen_type(st, bound[0], actual, method_tparams, mut bindings)
+            }
+        }
+        .Array { elem: fe, dims: fd } => {
+            if actual is .Array { elem: ae, dims: ad } {
+                if fd == ad && !fe.is_empty() && !ae.is_empty() {
+                    unify_gen_type(st, fe[0], ae[0], method_tparams, mut bindings)
+                }
+            }
+        }
+        .Prim { .. } => ()
+    }
+}
+
+/// Infer the specialized generic return type for a method invocation (`Infer.java`).
+/// Returns `(inferred_gen_type, optional_checkcast_sem_type)`.
+pub fn infer_method_return(
+    st: javac.code.SymbolTable,
+    receiver_gen: Option<javac.code.GenType>,
+    method_sym: javac.code.MethodSymbol,
+    arg_gen_types: Vec<javac.code.GenType>,
+    explicit_targs: Vec<javac.code.GenType>,
+) -> Option<(javac.code.GenType, Option<javac.code.SemType>)> {
+    let Some(msig) = method_sym.gen_sig else { return .None }
+    let bindings: Map<str, javac.code.GenType> = match receiver_gen {
+        .Some(rg) => build_type_arg_map(st, rg)
+        .None => Map.new()
+    }
+    let mtp_set: Set<str> = Set.new()
+    for i in 0..msig.type_params.len() {
+        let tp_name = msig.type_params[i].name
+        let _ = mtp_set.insert(tp_name.clone())
+        if i < explicit_targs.len() {
+            bindings.insert(tp_name.clone(), explicit_targs[i].clone())
+        }
+    }
+    let pn = if msig.param_types.len() < arg_gen_types.len() {
+        msig.param_types.len()
+    } else {
+        arg_gen_types.len()
+    }
+    for i in 0..pn {
+        unify_gen_type(st, msig.param_types[i], arg_gen_types[i], mtp_set, mut bindings)
+    }
+
+    let subst_ret = javac.code.subst_gen_type(msig.return_type, bindings)
+    let empty_bounds: Map<str, javac.code.SemType> = Map.new()
+    let inferred_sem = javac.code.erase_gen_type(subst_ret, empty_bounds)
+    let erased_ret = method_sym.return_type
+
+    // If bytecode returns erased superclass (e.g. `Object`) while specialized type is a concrete subtype,
+    // instruct `Gen` to emit `OP_CHECKCAST` immediately after the invoke!
+    let need_cast: Option<javac.code.SemType> = if inferred_sem != erased_ret
+        && inferred_sem.is_reference()
+        && erased_ret.is_reference()
+        && !(inferred_sem is .Class { internal_name: "java/lang/Object" })
+    {
+        .Some(inferred_sem)
+    } else {
+        .None
+    }
+    .Some((move subst_ret, move need_cast))
+}
+
+/// Infer generic element type for enhanced `for (T x : iterable)` from `Iterable<T>` / `Collection<T>`.
+pub fn infer_iterable_element(
+    st: javac.code.SymbolTable,
+    iter_gen: javac.code.GenType,
+) -> Option<javac.code.GenType> {
+    let bindings = build_type_arg_map(st, iter_gen)
+    if bindings.lookup("E") is .Some(et) { return .Some(et) }
+    if bindings.lookup("T") is .Some(tt) { return .Some(tt) }
+    .None
+}
+
+/// Port of `com.sun.tools.javac.comp.TransTypes`: compute required `ACC_BRIDGE | ACC_SYNTHETIC`
+/// bridge methods whenever a concrete class overrides a superclass/interface method with a
+/// more specific erased signature (covariant returns or generic type-parameter specialization).
+pub fn compute_bridge_methods(
+    st: javac.code.SymbolTable,
+    sym: javac.code.ClassSymbol,
+) -> Vec<javac.code.BridgeMethodSpec> {
+    let bridges: Vec<javac.code.BridgeMethodSpec> = []
+    if sym.kind is .Interface || sym.kind is .Annotation || sym.kind is .Module {
+        return bridges
+    }
+
+    let seen_bridge_keys: Set<str> = Set.new()
+    for m in sym.methods {
+        let d = javac.code.method_descriptor(m.param_types, m.return_type)
+        let _ = seen_bridge_keys.insert("${m.name}:$d")
+    }
+
+    let ancestors: Vec<str> = []
+    if !sym.super_name.is_empty() && sym.super_name != "java/lang/Object" {
+        ancestors.push(sym.super_name.clone())
+    }
+    for ifc in sym.interfaces {
+        ancestors.push(ifc.clone())
+    }
+
+    for anc in ancestors {
+        let Some(aidx) = st.find_class(anc) else { continue }
+        let asym = st.classes[aidx.to_u64()]
+        for am in asym.methods {
+            if javac.code.has_flag(am.flags, javac.code.FLAG_STATIC)
+                || javac.code.has_flag(am.flags, javac.code.FLAG_PRIVATE)
+                || javac.code.has_flag(am.flags, javac.code.FLAG_FINAL)
+                || javac.code.has_flag(am.flags, javac.code.ACC_BRIDGE)
+                || javac.code.has_flag(am.flags, javac.code.FLAG_SYNTHETIC)
+            {
+                continue
+            }
+            let adesc = javac.code.method_descriptor(am.param_types, am.return_type)
+            let bkey = "${am.name}:$adesc"
+            if seen_bridge_keys.contains(bkey) { continue }
+
+            // Check if `sym` declares a non-static method with the same name & arity whose
+            // params/return specialize `am`'s erased signature.
+            for cm in sym.methods {
+                if cm.name != am.name || cm.param_types.len() != am.param_types.len() { continue }
+                if javac.code.has_flag(cm.flags, javac.code.FLAG_STATIC) || javac.code.has_flag(cm.flags, javac.code.FLAG_PRIVATE) {
+                    continue
+                }
+                let cdesc = javac.code.method_descriptor(cm.param_types, cm.return_type)
+                if cdesc == adesc { continue }
+                let compat = for i in 0..am.param_types.len() {
+                    if cm.param_types[i] != am.param_types[i] {
+                        if !(cm.param_types[i].is_reference() && am.param_types[i].is_reference()) {
+                            break false
+                        }
+                    }
+                } else { true }
+                if !compat { continue }
+                if cm.return_type != am.return_type {
+                    if !(cm.return_type.is_reference() && am.return_type.is_reference()) {
+                        continue
+                    }
+                }
+                let _ = seen_bridge_keys.insert(bkey.clone())
+                bridges.push(javac.code.BridgeMethodSpec {
+                    name: cm.name.clone(),
+                    bridge_params: am.param_types.clone(),
+                    bridge_ret: am.return_type.clone(),
+                    target_params: cm.param_types.clone(),
+                    target_ret: cm.return_type.clone(),
+                })
+                break
+            }
+        }
+    }
+    bridges
+}

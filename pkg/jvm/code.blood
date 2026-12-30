@@ -22,6 +22,7 @@ pub struct Code {
     pub line_numbers: Vec<LineNumberEntry>
     pub frames: Vec<StackMapFrame>
     pub last_line: u16
+    pub object_cp: u16
 }
 
 pub fn Code.new(init_locals: Vec<VType>) -> Code {
@@ -38,7 +39,12 @@ pub fn Code.new(init_locals: Vec<VType>) -> Code {
         line_numbers: [],
         frames: [],
         last_line: 0,
+        object_cp: 0,
     }
+}
+
+pub fn Code.set_object_cp(mut cb: Code, obj_cp: u16) {
+    cb.object_cp = obj_cp
 }
 
 pub fn vtype_of_sem(ty: javac.code.SemType, mut cp: PoolWriter) -> VType {
@@ -78,24 +84,27 @@ priv fn compress_locals(slots: Vec<VType>) -> Vec<VType> {
     out
 }
 
-priv fn merge_vtype(a: VType, b: VType) -> VType {
+priv fn merge_vtype(a: VType, b: VType, object_cp: u16) -> VType {
     if a == b { return a }
     if a is .Null && (b is .Object { .. }) { return b }
     if b is .Null && (a is .Object { .. }) { return a }
+    if (a is .Object { .. }) && (b is .Object { .. }) && object_cp > 0 {
+        return .Object { class_cp_idx: object_cp }
+    }
     .Top
 }
 
-priv fn merge_locals(a: Vec<VType>, b: Vec<VType>) -> Vec<VType> {
+priv fn merge_locals(a: Vec<VType>, b: Vec<VType>, object_cp: u16) -> Vec<VType> {
     let n = if a.len() < b.len() { a.len() } else { b.len() }
     let out: Vec<VType> = Vec.with_capacity<VType>(n)
-    for i in 0..n { out.push(merge_vtype(a[i], b[i])) }
+    for i in 0..n { out.push(merge_vtype(a[i], b[i], object_cp)) }
     out
 }
 
-priv fn merge_stacks(a: Vec<VType>, b: Vec<VType>) -> Vec<VType> {
+priv fn merge_stacks(a: Vec<VType>, b: Vec<VType>, object_cp: u16) -> Vec<VType> {
     let n = if a.len() < b.len() { a.len() } else { b.len() }
     let out: Vec<VType> = Vec.with_capacity<VType>(n)
-    for i in 0..n { out.push(merge_vtype(a[i], b[i])) }
+    for i in 0..n { out.push(merge_vtype(a[i], b[i], object_cp)) }
     out
 }
 
@@ -156,12 +165,12 @@ priv fn Code.record_incoming(mut cb: Code, lbl: u32) {
     let cur_l = cb.local_slots.clone()
     let cur_s = cb.stack_types.clone()
     if cb.labels[li].incoming_locals is .Some(prev_l) {
-        cb.labels[li].incoming_locals = .Some(merge_locals(prev_l, cur_l))
+        cb.labels[li].incoming_locals = .Some(merge_locals(prev_l, cur_l, cb.object_cp))
     } else {
         cb.labels[li].incoming_locals = .Some(move cur_l)
     }
     if cb.labels[li].incoming_stack is .Some(prev_s) {
-        cb.labels[li].incoming_stack = .Some(merge_stacks(prev_s, cur_s))
+        cb.labels[li].incoming_stack = .Some(merge_stacks(prev_s, cur_s, cb.object_cp))
     } else {
         cb.labels[li].incoming_stack = .Some(move cur_s)
     }
@@ -211,8 +220,8 @@ pub fn Code.mark_label(mut cb: Code, lbl: u32) {
             if cb.labels[li].incoming_stack is .Some(inc_s) { cb.stack_types = inc_s.clone() }
             cb.reachable = true
         } else {
-            if cb.labels[li].incoming_locals is .Some(inc_l) { cb.local_slots = merge_locals(cb.local_slots, inc_l) }
-            if cb.labels[li].incoming_stack is .Some(inc_s) { cb.stack_types = merge_stacks(cb.stack_types, inc_s) }
+            if cb.labels[li].incoming_locals is .Some(inc_l) { cb.local_slots = merge_locals(cb.local_slots, inc_l, cb.object_cp) }
+            if cb.labels[li].incoming_stack is .Some(inc_s) { cb.stack_types = merge_stacks(cb.stack_types, inc_s, cb.object_cp) }
         }
         cb.frames.push(StackMapFrame { pc, locals: compress_locals(cb.local_slots), stack: cb.stack_types.clone() })
     }
@@ -271,6 +280,11 @@ pub fn Code.emit_dconst(mut cb: Code, val: f64, mut cp: PoolWriter) {
 pub fn Code.emit_string(mut cb: Code, text: str, mut cp: PoolWriter) {
     cb.emit_ldc_idx(cp.add_string(text))
     cb.push_vtype(.Object { class_cp_idx: cp.add_class("java/lang/String") })
+}
+
+pub fn Code.emit_ldc_class(mut cb: Code, internal_name: str, mut cp: PoolWriter) {
+    cb.emit_ldc_idx(cp.add_class(internal_name))
+    cb.push_vtype(.Object { class_cp_idx: cp.add_class("java/lang/Class") })
 }
 
 pub fn Code.emit_load(mut cb: Code, slot: u16, ty: javac.code.SemType, mut cp: PoolWriter) {
@@ -357,6 +371,51 @@ pub fn Code.emit_return(mut cb: Code, ty: javac.code.SemType) {
     cb.reachable = false
 }
 
+pub fn Code.emit_invoke_ex(
+    mut cb: Code,
+    kind: javac.code.InvokeKind,
+    owner: str,
+    owner_is_interface: bool,
+    name: str,
+    desc: str,
+    param_types: Vec<javac.code.SemType>,
+    ret_ty: javac.code.SemType,
+    mut cp: PoolWriter,
+) {
+    cb.pop_n(param_types.len())
+    if !(kind is .Static) { let _ = cb.pop_vtype() }
+    match kind {
+        .Static => {
+            cb.code.push_byte(OP_INVOKESTATIC)
+            let mref = if owner_is_interface {
+                cp.add_interface_methodref(owner, name, desc)
+            } else {
+                cp.add_methodref(owner, name, desc)
+            }
+            cb.code.push_u16_be(mref)
+        }
+        .Virtual => { cb.code.push_byte(OP_INVOKEVIRTUAL); cb.code.push_u16_be(cp.add_methodref(owner, name, desc)) }
+        .Special => {
+            cb.code.push_byte(OP_INVOKESPECIAL)
+            let mref = if owner_is_interface {
+                cp.add_interface_methodref(owner, name, desc)
+            } else {
+                cp.add_methodref(owner, name, desc)
+            }
+            cb.code.push_u16_be(mref)
+        }
+        .Interface => {
+            cb.code.push_byte(OP_INVOKEINTERFACE)
+            cb.code.push_u16_be(cp.add_interface_methodref(owner, name, desc))
+            let count: u8 = 1
+            for pt in param_types { count += pt.slot_size().to_u8() }
+            cb.code.push_byte(count)
+            cb.code.push_byte(0)
+        }
+    }
+    if !ret_ty.is_void() { cb.push_vtype(vtype_of_sem(ret_ty, mut cp)) }
+}
+
 pub fn Code.emit_invoke(
     mut cb: Code,
     kind: javac.code.InvokeKind,
@@ -367,21 +426,20 @@ pub fn Code.emit_invoke(
     ret_ty: javac.code.SemType,
     mut cp: PoolWriter,
 ) {
+    cb.emit_invoke_ex(kind, owner, false, name, desc, param_types, ret_ty, mut cp)
+}
+
+pub fn Code.emit_invokedynamic(
+    mut cb: Code,
+    indy_cp_idx: u16,
+    param_types: Vec<javac.code.SemType>,
+    ret_ty: javac.code.SemType,
+    mut cp: PoolWriter,
+) {
     cb.pop_n(param_types.len())
-    if !(kind is .Static) { let _ = cb.pop_vtype() }
-    match kind {
-        .Static => { cb.code.push_byte(OP_INVOKESTATIC); cb.code.push_u16_be(cp.add_methodref(owner, name, desc)) }
-        .Virtual => { cb.code.push_byte(OP_INVOKEVIRTUAL); cb.code.push_u16_be(cp.add_methodref(owner, name, desc)) }
-        .Special => { cb.code.push_byte(OP_INVOKESPECIAL); cb.code.push_u16_be(cp.add_methodref(owner, name, desc)) }
-        .Interface => {
-            cb.code.push_byte(OP_INVOKEINTERFACE)
-            cb.code.push_u16_be(cp.add_interface_methodref(owner, name, desc))
-            let count: u8 = 1
-            for pt in param_types { count += pt.slot_size().to_u8() }
-            cb.code.push_byte(count)
-            cb.code.push_byte(0)
-        }
-    }
+    cb.code.push_byte(OP_INVOKEDYNAMIC)
+    cb.code.push_u16_be(indy_cp_idx)
+    cb.code.push_u16_be(0)
     if !ret_ty.is_void() { cb.push_vtype(vtype_of_sem(ret_ty, mut cp)) }
 }
 

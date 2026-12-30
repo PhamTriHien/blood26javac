@@ -1,0 +1,393 @@
+namespace javac.code
+
+/// Generic type representation parsed from JVMS §4.7.9.1 `Signature` attributes
+/// or constructed during generic type checking (`com.sun.tools.javac.code.Type`).
+@derive(Eq, Show)
+pub enum GenType {
+    Prim { prim: PrimType }
+    Class { internal_name: str, type_args: Vec<GenType> }
+    TypeVar { name: str }
+    /// `kind`: 0 = unbounded `?`, 1 = `? extends T`, 2 = `? super T`.
+    Wildcard { kind: u8, bound: Vec<GenType> }
+    /// `elem` contains 1 element `GenType`.
+    Array { elem: Vec<GenType>, dims: u32 }
+}
+
+@derive(Eq, Show)
+pub struct TypeParamSig {
+    pub name: str
+    pub bounds: Vec<GenType>
+}
+
+@derive(Eq, Show)
+pub struct ClassSig {
+    pub type_params: Vec<TypeParamSig>
+    pub super_class: GenType
+    pub interfaces: Vec<GenType>
+}
+
+@derive(Eq, Show)
+pub struct MethodSig {
+    pub type_params: Vec<TypeParamSig>
+    pub param_types: Vec<GenType>
+    pub return_type: GenType
+}
+
+pub fn GenType.from_sem(ty: SemType) -> GenType {
+    match ty {
+        .Prim { prim } => .Prim { prim }
+        .Null | .Error => .Class { internal_name: "java/lang/Object", type_args: [] }
+        .Class { internal_name } => .Class { internal_name: internal_name.clone(), type_args: [] }
+        .PrimArray { prim, dims } => .Array { elem: [.Prim { prim }], dims }
+        .ClassArray { internal_name, dims } => .Array {
+            elem: [.Class { internal_name: internal_name.clone(), type_args: [] }],
+            dims,
+        }
+    }
+}
+
+priv struct SigCursor {
+    src: str
+    pos: u64
+}
+
+priv fn SigCursor.eof(c: SigCursor) -> bool { c.pos >= c.src.len() }
+priv fn SigCursor.peek(c: SigCursor) -> u8 {
+    if c.pos < c.src.len() { c.src.byte(c.pos) } else { 0 }
+}
+priv fn SigCursor.advance(mut c: SigCursor) -> u8 {
+    if c.pos < c.src.len() {
+        let b = c.src.byte(c.pos)
+        c.pos += 1
+        b
+    } else {
+        0
+    }
+}
+
+priv fn parse_ident_until(mut c: SigCursor, stop1: u8, stop2: u8, stop3: u8) -> str {
+    let start = c.pos
+    while !c.eof() {
+        let b = c.peek()
+        if b == stop1 || b == stop2 || b == stop3 || b == ';' || b == '<' || b == '.' || b == ':' {
+            break
+        }
+        c.pos += 1
+    }
+    c.src[start..c.pos].clone()
+}
+
+priv fn parse_type_args_sig(mut c: SigCursor) -> Vec<GenType> {
+    let args: Vec<GenType> = []
+    if c.peek() != '<' { return args }
+    c.pos += 1
+    while !c.eof() && c.peek() != '>' {
+        let b = c.peek()
+        if b == '*' {
+            c.pos += 1
+            args.push(.Wildcard { kind: 0, bound: [] })
+        } else if b == '+' {
+            c.pos += 1
+            if parse_ref_type_sig(mut c) is .Some(bt) {
+                args.push(.Wildcard { kind: 1, bound: [move bt] })
+            } else {
+                args.push(.Wildcard { kind: 0, bound: [] })
+            }
+        } else if b == '-' {
+            c.pos += 1
+            if parse_ref_type_sig(mut c) is .Some(bt) {
+                args.push(.Wildcard { kind: 2, bound: [move bt] })
+            } else {
+                args.push(.Wildcard { kind: 0, bound: [] })
+            }
+        } else if parse_ref_type_sig(mut c) is .Some(at) {
+            args.push(move at)
+        } else {
+            break
+        }
+    }
+    if c.peek() == '>' { c.pos += 1 }
+    args
+}
+
+priv fn parse_class_type_sig(mut c: SigCursor) -> Option<GenType> {
+    if c.peek() != 'L' { return .None }
+    c.pos += 1
+    let name_buf = std.bytes.Bytes.new()
+    let base_name = parse_ident_until(mut c, ';', '<', '.')
+    name_buf.push_str(base_name)
+    let targs = if c.peek() == '<' { parse_type_args_sig(mut c) } else { [] }
+    while c.peek() == '.' {
+        c.pos += 1
+        let inner = parse_ident_until(mut c, ';', '<', '.')
+        name_buf.push_byte('$')
+        name_buf.push_str(inner)
+        if c.peek() == '<' {
+            targs = parse_type_args_sig(mut c)
+        } else {
+            targs = []
+        }
+    }
+    if c.peek() == ';' { c.pos += 1 }
+    let full = name_buf.to_str() ?? base_name
+    .Some(.Class { internal_name: move full, type_args: move targs })
+}
+
+priv fn parse_ref_type_sig(mut c: SigCursor) -> Option<GenType> {
+    if c.eof() { return .None }
+    let b = c.peek()
+    if b == 'L' {
+        return parse_class_type_sig(mut c)
+    }
+    if b == 'T' {
+        c.pos += 1
+        let start = c.pos
+        while !c.eof() && c.peek() != ';' { c.pos += 1 }
+        let name = c.src[start..c.pos].clone()
+        if c.peek() == ';' { c.pos += 1 }
+        return .Some(.TypeVar { name: move name })
+    }
+    if b == '[' {
+        let dims: u32 = 0
+        while c.peek() == '[' {
+            dims += 1
+            c.pos += 1
+        }
+        let Some(elem) = parse_java_type_sig(mut c) else { return .None }
+        return .Some(.Array { elem: [move elem], dims })
+    }
+    .None
+}
+
+priv fn parse_java_type_sig(mut c: SigCursor) -> Option<GenType> {
+    if c.eof() { return .None }
+    let b = c.peek()
+    if b == 'B' { c.pos += 1; return .Some(.Prim { prim: .Byte }) }
+    if b == 'C' { c.pos += 1; return .Some(.Prim { prim: .Char }) }
+    if b == 'D' { c.pos += 1; return .Some(.Prim { prim: .Double }) }
+    if b == 'F' { c.pos += 1; return .Some(.Prim { prim: .Float }) }
+    if b == 'I' { c.pos += 1; return .Some(.Prim { prim: .Int }) }
+    if b == 'J' { c.pos += 1; return .Some(.Prim { prim: .Long }) }
+    if b == 'S' { c.pos += 1; return .Some(.Prim { prim: .Short }) }
+    if b == 'Z' { c.pos += 1; return .Some(.Prim { prim: .Boolean }) }
+    if b == 'V' { c.pos += 1; return .Some(.Prim { prim: .Void }) }
+    parse_ref_type_sig(mut c)
+}
+
+priv fn parse_formal_type_params(mut c: SigCursor) -> Vec<TypeParamSig> {
+    let params: Vec<TypeParamSig> = []
+    if c.peek() != '<' { return params }
+    c.pos += 1
+    while !c.eof() && c.peek() != '>' {
+        let start = c.pos
+        while !c.eof() && c.peek() != ':' && c.peek() != '>' { c.pos += 1 }
+        let name = c.src[start..c.pos].clone()
+        let bounds: Vec<GenType> = []
+        // ClassBound: ':' [ReferenceTypeSignature]
+        if c.peek() == ':' {
+            c.pos += 1
+            if c.peek() != ':' && c.peek() != '>' {
+                if parse_ref_type_sig(mut c) is .Some(cb) {
+                    bounds.push(move cb)
+                }
+            }
+        }
+        // InterfaceBound*: (':' ReferenceTypeSignature)*
+        while c.peek() == ':' {
+            c.pos += 1
+            if parse_ref_type_sig(mut c) is .Some(ib) {
+                bounds.push(move ib)
+            } else {
+                break
+            }
+        }
+        params.push(TypeParamSig { name: move name, bounds: move bounds })
+    }
+    if c.peek() == '>' { c.pos += 1 }
+    params
+}
+
+/// Parse a JVMS §4.7.9.1 ClassSignature (e.g. `<E:Ljava/lang/Object;>Ljava/util/AbstractList<TE;>;`).
+pub fn parse_class_signature(sig: str) -> Option<ClassSig> {
+    let c = SigCursor { src: sig.clone(), pos: 0 }
+    let tparams = parse_formal_type_params(mut c)
+    let Some(sup) = parse_class_type_sig(mut c) else { return .None }
+    let ifaces: Vec<GenType> = []
+    while !c.eof() && c.peek() == 'L' {
+        if parse_class_type_sig(mut c) is .Some(ifc) {
+            ifaces.push(move ifc)
+        } else {
+            break
+        }
+    }
+    .Some(ClassSig { type_params: move tparams, super_class: move sup, interfaces: move ifaces })
+}
+
+/// Parse a JVMS §4.7.9.1 FieldSignature.
+pub fn parse_field_signature(sig: str) -> Option<GenType> {
+    let c = SigCursor { src: sig.clone(), pos: 0 }
+    parse_java_type_sig(mut c)
+}
+
+/// Parse a JVMS §4.7.9.1 MethodSignature (e.g. `<T:Ljava/lang/Object;>(TT;)Ljava/util/List<TT;>;`).
+pub fn parse_method_signature(sig: str) -> Option<MethodSig> {
+    let c = SigCursor { src: sig.clone(), pos: 0 }
+    let tparams = parse_formal_type_params(mut c)
+    if c.advance() != '(' { return .None }
+    let ptypes: Vec<GenType> = []
+    while !c.eof() && c.peek() != ')' {
+        let Some(pt) = parse_java_type_sig(mut c) else { return .None }
+        ptypes.push(move pt)
+    }
+    if c.advance() != ')' { return .None }
+    let Some(rty) = parse_java_type_sig(mut c) else { return .None }
+    .Some(MethodSig { type_params: move tparams, param_types: move ptypes, return_type: move rty })
+}
+
+/// Substitute type variable bindings into a `GenType`.
+pub fn subst_gen_type(ty: GenType, bindings: Map<str, GenType>) -> GenType {
+    match ty {
+        .Prim { prim } => .Prim { prim }
+        .TypeVar { name } => {
+            if bindings.lookup(name) is .Some(bound) {
+                bound
+            } else {
+                .TypeVar { name: name.clone() }
+            }
+        }
+        .Class { internal_name, type_args } => {
+            let new_args: Vec<GenType> = Vec.with_capacity<GenType>(type_args.len())
+            for a in type_args {
+                new_args.push(subst_gen_type(a, bindings))
+            }
+            .Class { internal_name: internal_name.clone(), type_args: move new_args }
+        }
+        .Wildcard { kind, bound } => {
+            let new_b: Vec<GenType> = Vec.with_capacity<GenType>(bound.len())
+            for b in bound {
+                new_b.push(subst_gen_type(b, bindings))
+            }
+            .Wildcard { kind, bound: move new_b }
+        }
+        .Array { elem, dims } => {
+            let new_e: Vec<GenType> = Vec.with_capacity<GenType>(elem.len())
+            for e in elem {
+                new_e.push(subst_gen_type(e, bindings))
+            }
+            .Array { elem: move new_e, dims }
+        }
+    }
+}
+
+/// Erase a `GenType` into its JVM erased `SemType`, resolving type variables via `var_bounds`.
+pub fn erase_gen_type(ty: GenType, var_bounds: Map<str, SemType>) -> SemType {
+    match ty {
+        .Prim { prim } => .Prim { prim }
+        .Class { internal_name, .. } => .Class { internal_name: internal_name.clone() }
+        .TypeVar { name } => var_bounds.lookup(name) ?? SemType.object()
+        .Wildcard { kind, bound } => {
+            if kind == 1 && !bound.is_empty() {
+                erase_gen_type(bound[0], var_bounds)
+            } else {
+                SemType.object()
+            }
+        }
+        .Array { elem, dims } => {
+            if elem.is_empty() {
+                SemType.object().with_array_dims(dims)
+            } else {
+                erase_gen_type(elem[0], var_bounds).with_array_dims(dims)
+            }
+        }
+    }
+}
+
+/// Encode a `GenType` into a valid JVMS §4.7.9.1 signature fragment.
+pub fn encode_gen_type(ty: GenType) -> str {
+    let out = std.bytes.Bytes.new()
+    write_gen_type(ty, mut out)
+    out.to_str() ?? "Ljava/lang/Object;"
+}
+
+priv fn write_gen_type(ty: GenType, mut out: std.bytes.Bytes) {
+    match ty {
+        .Prim { prim } => out.push_str((SemType.Prim { prim }).jvm_descriptor())
+        .TypeVar { name } => {
+            out.push_byte('T')
+            out.push_str(name)
+            out.push_byte(';')
+        }
+        .Wildcard { kind, bound } => {
+            if kind == 0 || bound.is_empty() {
+                out.push_byte('*')
+            } else if kind == 1 {
+                out.push_byte('+')
+                write_gen_type(bound[0], mut out)
+            } else {
+                out.push_byte('-')
+                write_gen_type(bound[0], mut out)
+            }
+        }
+        .Class { internal_name, type_args } => {
+            out.push_byte('L')
+            out.push_str(internal_name)
+            if !type_args.is_empty() {
+                out.push_byte('<')
+                for a in type_args {
+                    write_gen_type(a, mut out)
+                }
+                out.push_byte('>')
+            }
+            out.push_byte(';')
+        }
+        .Array { elem, dims } => {
+            for _ in 0..dims.to_u64() {
+                out.push_byte('[')
+            }
+            if !elem.is_empty() {
+                write_gen_type(elem[0], mut out)
+            } else {
+                out.push_str("Ljava/lang/Object;")
+            }
+        }
+    }
+}
+
+priv fn write_type_params(tparams: Vec<TypeParamSig>, mut out: std.bytes.Bytes) {
+    if tparams.is_empty() { return }
+    out.push_byte('<')
+    for tp in tparams {
+        out.push_str(tp.name)
+        if tp.bounds.is_empty() {
+            out.push_str(":Ljava/lang/Object;")
+        } else {
+            for i in 0..tp.bounds.len() {
+                out.push_byte(':')
+                write_gen_type(tp.bounds[i], mut out)
+            }
+        }
+    }
+    out.push_byte('>')
+}
+
+pub fn encode_class_signature(sig: ClassSig) -> str {
+    let out = std.bytes.Bytes.new()
+    write_type_params(sig.type_params, mut out)
+    write_gen_type(sig.super_class, mut out)
+    for ifc in sig.interfaces {
+        write_gen_type(ifc, mut out)
+    }
+    out.to_str() ?? "Ljava/lang/Object;"
+}
+
+pub fn encode_method_signature(sig: MethodSig) -> str {
+    let out = std.bytes.Bytes.new()
+    write_type_params(sig.type_params, mut out)
+    out.push_byte('(')
+    for pt in sig.param_types {
+        write_gen_type(pt, mut out)
+    }
+    out.push_byte(')')
+    write_gen_type(sig.return_type, mut out)
+    out.to_str() ?? "()V"
+}
