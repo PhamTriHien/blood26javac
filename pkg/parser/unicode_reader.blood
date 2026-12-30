@@ -64,7 +64,7 @@ pub fn preprocess_unicode(file_id: u32, raw: str, mut log: javac.util.Log) -> De
                 was_unicode_escape = true
                 was_backslash = (cp == 0x5Cu32) && !was_backslash
             } else {
-                log.error(javac26_span(file_id, esc_start, scan), "illegal unicode escape")
+                log.error(blood26javac_span(file_id, esc_start, scan), "illegal unicode escape")
                 pos = scan
                 was_backslash = false
                 was_unicode_escape = false
@@ -89,7 +89,7 @@ pub fn preprocess_unicode(file_id: u32, raw: str, mut log: javac.util.Log) -> De
     }
 }
 
-priv fn javac26_span(file_id: u32, start: u64, end: u64) -> javac.util.Span {
+priv fn blood26javac_span(file_id: u32, start: u64, end: u64) -> javac.util.Span {
     javac.util.Span.new(file_id, start.to_u32(), end.to_u32())
 }
 

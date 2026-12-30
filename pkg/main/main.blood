@@ -1,6 +1,6 @@
 namespace javac.main
 
-pub const VERSION_STRING: str = "javac26 26.1.0 (OpenJDK 26 port / Blood 0.0.26)"
+pub const VERSION_STRING: str = "blood26javac 26.1.1 (OpenJDK 26 port / Blood 0.0.26)"
 
 pub struct CliArgs {
     pub options: javac.util.Options
@@ -170,7 +170,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } {
 
 priv fn usage_text() -> str {
     """
-    Usage: javac26 [options] <source files> [-- <program args>]
+    Usage: blood26javac [options] <source files> [-- <program args>]
     Options:
       -d <dir>                 Output directory for generated .class files
       -cp, -classpath <path>   Classpath entries (.jar archives or class directories)

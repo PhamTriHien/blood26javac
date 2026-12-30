@@ -52,7 +52,7 @@ priv fn detect_host_jdk_release(system_jdk: Option<str>, fallback: u16) -> u16 n
 }
 
 /// Port of `com.sun.tools.javac.launcher.SourceLauncher` (JEP 330 / JEP 458):
-/// compiles Java source file(s) with `javac26-blood` into a fresh temporary directory
+/// compiles Java source file(s) with `blood26javac` into a fresh temporary directory
 /// and executes the primary class directly on the host HotSpot JVM (`java -Xverify:all`).
 pub fn launch_source_files(
     paths: Vec<str>,
@@ -98,7 +98,7 @@ pub fn launch_source_files(
 
     let pid = std.sys.Process.pid()
     let base_tmp = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? "/tmp")
-    let out_dir = std.path.join(base_tmp, "javac26_run_$pid")
+    let out_dir = std.path.join(base_tmp, "blood26javac_run_$pid")
     let dir_ok = try {
         std.sys.Fs.make_dir_all(out_dir)?
         true

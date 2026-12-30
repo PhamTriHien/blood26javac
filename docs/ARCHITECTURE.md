@@ -1,8 +1,8 @@
-# Architecture — `javac26-blood`
+# Architecture — `blood26javac`
 
 ## OpenJDK 26 11-Package Workspace DAG
 
-`javac26-blood` ports OpenJDK 26 (`src/jdk.compiler/share/classes`, pinned commit `baf63fbe`) into an acyclic 11-package Blood 0.0.26 workspace using Zero-RC Arena/ID ownership:
+`blood26javac` ports OpenJDK 26 (`src/jdk.compiler/share/classes`, pinned commit `baf63fbe`) into an acyclic 11-package Blood 0.0.26 workspace using Zero-RC Arena/ID ownership:
 
 ```text
                       javac.util
@@ -19,7 +19,7 @@
                    │
                javac.api  (CompilationTask, Multi-Round Processing, SourceLauncher)
                    │
-               javac.main (javac26.exe CLI)
+               javac.main (blood26javac.exe CLI)
 ```
 
 ## Full Compilation Pipeline (Phases 1–4)
@@ -67,4 +67,4 @@
   - Static nested, anonymous (capturing outer locals via `val$x`), and local classes with `InnerClasses`, `NestHost`, `NestMembers`.
   - Varargs (`ACC_VARARGS` + array packing, user + `String.format`) and `@Retention(RetentionPolicy.RUNTIME)` annotations verified live via Java Reflection (`Class.getAnnotation`).
   - JPMS `module-info.java` -> `module-info.class` (`ACC_MODULE`, `ACC_OPEN`, `ACC_MANDATED`, `ACC_TRANSITIVE`, `exports`, `uses`) verified via `javap -v`.
-  - JEP 330/458 `SourceLauncher` (`javac26.exe --run`) and `TreePretty` (`--pretty`).
+  - JEP 330/458 `SourceLauncher` (`blood26javac.exe --run`) and `TreePretty` (`--pretty`).

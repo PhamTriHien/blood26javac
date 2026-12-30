@@ -19,4 +19,4 @@
 | `com.sun.tools.javac.model` | 4 | 64,899 | `pkg/model` (`javac.model`) | Complete | `elements.blood` (`ElementKind`, `TypeKind`, `TypeMirror`, `TypeElement`, `ExecutableElement`, `VariableElement`, `Elements`, `Types`) |
 | `com.sun.tools.javac.processing` | 6 | 153,655 | `pkg/processing` (`javac.processing`) | Complete | `round.blood` (JSR 269 `Filer`, `RoundEnvironment`, `AnnotationProcessor`) |
 | `com.sun.tools.javac.api` + `launcher` | 23 | 327,008 | `pkg/api` (`javac.api`) | Complete | `task.blood` (`CompilationTask` + multi-round processing loop), `launcher.blood` (JEP 330/458 `SourceLauncher`) |
-| `com.sun.tools.javac.main` | 7 | 211,512 | `pkg/main` (`javac.main`) | Complete | `compiler.blood`, `main.blood` (`javac26.exe` CLI with `--run`, `--pretty`, `--emit-ast`, `--dump-bytecode`) |
+| `com.sun.tools.javac.main` | 7 | 211,512 | `pkg/main` (`javac.main`) | Complete | `compiler.blood`, `main.blood` (`blood26javac.exe` CLI with `--run`, `--pretty`, `--emit-ast`, `--dump-bytecode`) |

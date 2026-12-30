@@ -1,4 +1,4 @@
-# javac26-blood
+# blood26javac
 
 A native **Blood 0.0.26** port of the OpenJDK 26 Java compiler (`jdk.compiler` / `com.sun.tools.javac.*`), structured as an acyclic **11-package Blood workspace** mirroring OpenJDK 26 (`openjdk/jdk26u`, pinned reference commit `baf63fbe`).
 
@@ -16,7 +16,7 @@ A native **Blood 0.0.26** port of the OpenJDK 26 Java compiler (`jdk.compiler` /
 | `pkg/model` | `javac.model` | `com.sun.tools.javac.model` | `ElementKind`, `TypeKind`, `TypeMirror`, `TypeElement`, `ExecutableElement`, `VariableElement`, `Elements`, `Types` |
 | `pkg/processing` | `javac.processing` | `com.sun.tools.javac.processing` | JSR 269 `Filer`, `RoundEnvironment`, `AnnotationProcessor` multi-round compilation |
 | `pkg/api` | `javac.api` | `com.sun.tools.javac.{api,launcher}` | Programmatic `CompilationTask` (with multi-round annotation processing) & JEP 330/458 `SourceLauncher` |
-| `pkg/main` | `javac.main` | `com.sun.tools.javac.main` | Native `javac26.exe` CLI (`-d`, `-cp`, `--system`, `--release`, `--enable-preview`, `--run`, `--pretty`, `--emit-ast`, `--dump-bytecode`) |
+| `pkg/main` | `javac.main` | `com.sun.tools.javac.main` | Native `blood26javac.exe` CLI (`-d`, `-cp`, `--system`, `--release`, `--enable-preview`, `--run`, `--pretty`, `--emit-ast`, `--dump-bytecode`) |
 
 See [docs/PORT_MAP.md](docs/PORT_MAP.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details.
 
@@ -27,18 +27,18 @@ See [docs/PORT_MAP.md](docs/PORT_MAP.md) and [docs/ARCHITECTURE.md](docs/ARCHITE
 blood check --all-errors
 blood lint
 blood test
-blood build javac.main.main -o javac26.exe
+blood build javac.main.main -o blood26javac.exe
 
 # Compile Java 26 source to JVM classfile v70.0 (default --release 26)
-.\javac26.exe -d out App.java
+.\blood26javac.exe -d out App.java
 
 # Compile and immediately execute on host HotSpot JVM (SourceLauncher, JEP 330/458)
-.\javac26.exe --run App.java -- arg1 arg2
+.\blood26javac.exe --run App.java -- arg1 arg2
 
 # Compile JPMS module-info.java -> module-info.class
-.\javac26.exe --release 25 -d out module-info.java
+.\blood26javac.exe --release 25 -d out module-info.java
 
 # Compile with JEP 530 preview features and inspect bytecode or pretty-printed AST
-.\javac26.exe --release 26 --enable-preview --dump-bytecode -d out Patterns.java
-.\javac26.exe --pretty App.java
+.\blood26javac.exe --release 26 --enable-preview --dump-bytecode -d out Patterns.java
+.\blood26javac.exe --pretty App.java
 ```
