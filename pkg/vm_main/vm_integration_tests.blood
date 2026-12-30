@@ -1,12 +1,13 @@
 namespace vm.main
 
-priv fn compile_and_exec(src: str, main_class: str, gc_threshold: u64) -> vm.exec.VmRunResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn compile_and_exec(src: str, main_class: str, gc_threshold: u64, verify: bool) -> vm.exec.VmRunResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
     let opts = javac.util.Options.default()
     let inputs: Vec<javac.api.SourceInput> = [javac.api.SourceInput { file_name: "$main_class.java", source: src.clone() }]
     let task = javac.api.CompilationTask.new(inputs, opts)
     let cres = task.call()
     assert cres.ok()
     let vm = vm.exec.Vm.new([], 26, false, gc_threshold)
+    vm.loader.verify_bytecode = verify
     for c in cres.classes {
         let _ = vm.loader.load_class_bytes(c.bytes)
     }
@@ -15,55 +16,255 @@ priv fn compile_and_exec(src: str, main_class: str, gc_threshold: u64) -> vm.exe
 
 test "blood26java executes core Java, 0xFF, finally unwinding, synchronized, and multianewarray directly" {
     provide { std.sys.Host } {
-        let src = """
-            public class CoreVm {
-                static int fib(int n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
-                static int withFinally() {
-                    try { return 10; } finally { System.out.println("fin"); }
+        provide { vm.native.Kernel32 } {
+            let src = """
+                public class CoreVm {
+                    static int fib(int n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+                    static int withFinally() {
+                        try { return 10; } finally { System.out.println("fin"); }
+                    }
+                    public static void main(String[] args) {
+                        int hex = 0xFF;
+                        int[][] grid = new int[2][3];
+                        grid[1][2] = 42;
+                        Object lock = new Object();
+                        int s = 0;
+                        synchronized (lock) { s = fib(10) + grid[1][2]; }
+                        int f = withFinally();
+                        System.out.println("hex=" + hex + ",sum=" + s + ",f=" + f);
+                    }
                 }
-                public static void main(String[] args) {
-                    int hex = 0xFF;
-                    int[][] grid = new int[2][3];
-                    grid[1][2] = 42;
-                    Object lock = new Object();
-                    int s = 0;
-                    synchronized (lock) { s = fib(10) + grid[1][2]; }
-                    int f = withFinally();
-                    System.out.println("hex=" + hex + ",sum=" + s + ",f=" + f);
-                }
-            }
-            """
-        let res = compile_and_exec(src, "CoreVm", 4096)
-        assert res.exit_code == 0
-        assert res.stdout == "fin\nhex=255,sum=97,f=10\n"
+                """
+            let res = compile_and_exec(src, "CoreVm", 4096, true)
+            assert res.exit_code == 0
+            assert res.stdout == "fin\nhex=255,sum=97,f=10\n"
+        }
     }
 }
 
 test "blood26java executes record ObjectMethods, StringConcatFactory, enum static init, and Mark-Sweep GC" {
     provide { std.sys.Host } {
-        let src = """
-            record Point(int x, int y) {}
-            enum Color {
-                RED, GREEN;
-                static int INIT = 7;
-                static { INIT = INIT + 3; }
-            }
-            public class ModernVm {
-                public static void main(String[] args) {
-                    Point p1 = new Point(3, 4);
-                    Point p2 = new Point(3, 4);
-                    int live = 0;
-                    for (int i = 0; i < 600; i++) {
-                        Point tmp = new Point(i, i + 1);
-                        if (tmp.x() == 599) live = tmp.y();
-                    }
-                    System.out.println(p1.toString() + " eq=" + p1.equals(p2) + " enum=" + Color.GREEN.name() + ":" + Color.INIT + " live=" + live);
+        provide { vm.native.Kernel32 } {
+            let src = """
+                record Point(int x, int y) {}
+                enum Color {
+                    RED, GREEN;
+                    static int INIT = 7;
+                    static { INIT = INIT + 3; }
                 }
-            }
-            """
-        let res = compile_and_exec(src, "ModernVm", 256)
-        assert res.exit_code == 0
-        assert res.gc_runs > 0
-        assert res.stdout == "Point[x=3, y=4] eq=true enum=GREEN:10 live=600\n"
+                public class ModernVm {
+                    public static void main(String[] args) {
+                        Point p1 = new Point(3, 4);
+                        Point p2 = new Point(3, 4);
+                        int live = 0;
+                        for (int i = 0; i < 600; i++) {
+                            Point tmp = new Point(i, i + 1);
+                            if (tmp.x() == 599) live = tmp.y();
+                        }
+                        System.out.println(p1.toString() + " eq=" + p1.equals(p2) + " enum=" + Color.GREEN.name() + ":" + Color.INIT + " live=" + live);
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "ModernVm", 256, true)
+            assert res.exit_code == 0
+            assert res.gc_runs > 0
+            assert res.stdout == "Point[x=3, y=4] eq=true enum=GREEN:10 live=600\n"
+        }
+    }
+}
+
+test "blood26java executes LambdaMetafactory, Reflection, ByteBuffer, Base64, MessageDigest, and multi-thread wait/notify" {
+    provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } {
+            let src = """
+                import java.util.*;
+                import java.nio.ByteBuffer;
+                import java.security.MessageDigest;
+                import java.util.concurrent.atomic.AtomicInteger;
+
+                public class Phase3Vm {
+                    static int secret = 41;
+                    static int addOne(int x) { return x + 1; }
+                    public static void main(String[] args) throws Exception {
+                        ArrayList<String> list = new ArrayList<>();
+                        list.add("c"); list.add("a"); list.add("b");
+                        Collections.sort(list, (x, y) -> x.compareTo(y));
+                        StringBuilder sb = new StringBuilder();
+                        list.forEach(s -> sb.append(s));
+
+                        Class<?> cls = Class.forName("Phase3Vm");
+                        int fv = ((Integer) cls.getDeclaredField("secret").get(null)).intValue();
+                        int mv = ((Integer) cls.getDeclaredMethod("addOne", int.class).invoke(null, new Object[]{Integer.valueOf(fv)})).intValue();
+
+                        ByteBuffer bb = ByteBuffer.allocate(4);
+                        bb.putInt(0x12345678);
+                        bb.flip();
+                        int readBack = bb.getInt();
+
+                        String b64 = Base64.getEncoder().encodeToString("hi".getBytes());
+                        MessageDigest md = MessageDigest.getInstance("SHA-256");
+                        int dlen = md.digest("abc".getBytes()).length;
+
+                        AtomicInteger counter = new AtomicInteger(0);
+                        Thread t = new Thread(() -> {
+                            counter.addAndGet(21);
+                            counter.addAndGet(21);
+                        });
+                        t.start();
+                        t.join();
+
+                        System.out.println(sb.toString() + ":" + mv + ":" + Integer.toHexString(readBack) + ":" + b64 + ":" + dlen + ":" + counter.get());
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "Phase3Vm", 4096, true)
+            assert res.exit_code == 0
+            assert res.stdout == "abc:42:12345678:aGk=:32:42\n"
+        }
+    }
+}
+
+test "vm.runtime structural verifier rejects truncated bytecode" {
+    let bad = vm.runtime.LoadedMethod {
+        name: "bad",
+        descriptor: "()V",
+        access_flags: 0x0009,
+        max_stack: 1,
+        max_locals: 1,
+        code: [167u8, 0u8, 50u8],
+        handlers: [],
+        line_numbers: [],
+        is_native: false,
+    }
+    match vm.runtime.verify_method_code("Bad", bad) {
+        .Ok(()) => assert false
+        .Err(msg) => assert msg.contains("VerifyError")
+    }
+}
+
+test "blood26java executes regex Pattern/Matcher, String.split, NumberFormatException, MethodHandles, and ClassLoader" {
+    provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } {
+            let src = """
+                import java.util.regex.Pattern;
+                import java.util.regex.Matcher;
+                import java.lang.invoke.MethodHandles;
+                import java.lang.invoke.MethodType;
+                import java.lang.invoke.MethodHandle;
+
+                public class Wave1Vm {
+                    static int mul(int a, int b) { return a * b; }
+                    public static void main(String[] args) throws Throwable {
+                        String[] parts = "26.4.1".split("\\\\.");
+                        Pattern p = Pattern.compile("[0-9a-zA-Z-]+(\\\\.[0-9a-zA-Z-]+)*");
+                        boolean mOk = p.matcher("beta.1-rc2").matches();
+                        boolean mBad = p.matcher("bad..id").matches();
+                        String nfe = "no";
+                        try {
+                            Integer.parseInt("abc");
+                        } catch (NumberFormatException e) {
+                            nfe = "yes";
+                        }
+                        int hex = Integer.parseInt("1f", 16);
+                        ClassLoader cl = Wave1Vm.class.getClassLoader();
+                        boolean clOk = cl != null;
+                        MethodHandle mh = MethodHandles.lookup().findStatic(
+                            Wave1Vm.class,
+                            "mul",
+                            MethodType.methodType(int.class, int.class, int.class)
+                        );
+                        int prod = (int) mh.invokeExact(6, 7);
+                        System.out.println(parts.length + ":" + parts[0] + ":" + parts[1] + ":" + parts[2] + ":" + mOk + ":" + mBad + ":" + nfe + ":" + hex + ":" + clOk + ":" + prod);
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "Wave1Vm", 4096, true)
+            assert res.exit_code == 0
+            assert res.stdout == "3:26:4:1:true:false:yes:31:true:42\n"
+        }
+    }
+}
+
+test "blood26java decodes char arrays in String and StringBuilder" {
+    provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } {
+            let src = """
+                public class CharArrayStringVm {
+                    public static void main(String[] args) {
+                        char[] buf = {'x', 'B', 'o', 'o', 't', '2', '6', 'z'};
+                        String s1 = new String(buf, 1, 6);
+                        String s2 = String.valueOf(buf, 1, 4);
+                        String s3 = new String(new char[]{'O', 'K'});
+                        StringBuilder sb = new StringBuilder();
+                        sb.append(buf, 1, 4).append(new char[]{'!'});
+                        System.out.println(s1 + ":" + s2 + ":" + s3 + ":" + sb.toString());
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "CharArrayStringVm", 4096, true)
+            assert res.exit_code == 0
+            assert res.stdout == "Boot26:Boot:OK:Boot!\n"
+        }
+    }
+}
+
+test "blood26java interns canonical Class mirrors and formats %n without consuming varargs" {
+    provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } {
+            let src = """
+                public class ClassIdVm {
+                    public static void main(String[] args) {
+                        ClassIdVm a = new ClassIdVm();
+                        boolean same = (a.getClass() == ClassIdVm.class);
+                        String fmt = String.format("%s=%d%n", new Object[]{"ok", Integer.valueOf(7)});
+                        System.out.print(same + ":" + fmt);
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "ClassIdVm", 4096, true)
+            assert res.exit_code == 0
+            assert res.stdout == "true:ok=7\n"
+        }
+    }
+}
+
+test "blood26java supports arbitrary-precision BigInteger, StringWriter/PrintWriter, Timer, UUID, and Package" {
+    provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } {
+            let src = """
+                import java.io.PrintWriter;
+                import java.io.StringWriter;
+                import java.math.BigInteger;
+                import java.util.Timer;
+                import java.util.TimerTask;
+                import java.util.UUID;
+
+                public class Wave6MathIoServiceVm {
+                    public static void main(String[] args) {
+                        BigInteger a = BigInteger.valueOf(2L).pow(100);
+                        BigInteger b = a.add(BigInteger.ONE).subtract(BigInteger.ONE);
+                        BigInteger c = BigInteger.valueOf(-7L).abs().multiply(BigInteger.valueOf(6L));
+                        boolean eq = a.equals(b) && (a.hashCode() == b.hashCode()) && (a.compareTo(BigInteger.ZERO) > 0);
+                        boolean negOk = c.negate().intValue() == -42 && BigInteger.valueOf(12345L).longValue() == 12345L;
+                        StringWriter sw = new StringWriter();
+                        PrintWriter pw = new PrintWriter(sw);
+                        pw.printf("%s=%d", new Object[]{"ans", Integer.valueOf(c.intValue())});
+                        pw.println();
+                        pw.close();
+                        Timer t = new Timer(true);
+                        t.schedule(new TimerTask() {
+                            public void run() {}
+                        }, 60000L);
+                        t.cancel();
+                        String u = UUID.randomUUID().toString();
+                        String pkg = Wave6MathIoServiceVm.class.getPackage().getName();
+                        System.out.println(a.bitLength() + ":" + eq + ":" + negOk + ":" + a.toString().length() + ":" + sw.getBuffer().length() + ":" + sw.toString().trim() + ":" + u.length() + ":" + pkg.isEmpty());
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "Wave6MathIoServiceVm", 4096, true)
+            assert res.exit_code == 0
+            assert res.stdout == "101:true:true:31:7:ans=42:36:true\n"
+        }
     }
 }

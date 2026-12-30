@@ -11,6 +11,40 @@ pub enum HeapArrayData {
     RefArr { items: Vec<JvmVal> }
 }
 
+pub struct LambdaClosure {
+    pub ref_kind: u8
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub sam_name: str
+    pub sam_desc: str
+    pub instantiated_desc: str
+    pub captures: Vec<JvmVal>
+}
+
+pub struct VmByteBuffer {
+    pub bytes: Vec<u8>
+    pub pos: u64
+    pub limit: u64
+    pub big_endian: bool
+}
+
+pub struct StackFrameInfo {
+    pub class_name: str
+    pub method_name: str
+    pub file_name: str
+    pub line_number: u16
+}
+
+pub struct ReflectMeta {
+    pub kind: u8
+    pub owner_class_id: u32
+    pub member_idx: u64
+    pub name: str
+    pub desc: str
+    pub access_flags: u16
+}
+
 pub struct HeapObject {
     pub class_id: u32
     pub fields: Vec<JvmVal>
@@ -20,7 +54,25 @@ pub struct HeapObject {
     pub class_name_val: Option<str>
     pub list_items: Option<Vec<JvmVal>>
     pub suppressed: Vec<JvmVal>
+    pub monitor_owner: u32 = 0
     pub monitor_depth: u32
+    pub wait_queue: Vec<u32> = []
+    pub lambda_target: Option<LambdaClosure> = .None
+    pub map_entries: Option<Vec<(JvmVal, JvmVal)>> = .None
+    pub byte_buf: Option<VmByteBuffer> = .None
+    pub stack_trace: Vec<StackFrameInfo> = []
+    pub cause: Option<JvmVal> = .None
+    pub reflect_meta: Option<ReflectMeta> = .None
+    pub zip_path: Option<str> = .None
+    pub rng_state: Option<u64> = .None
+    pub atomic_val: Option<JvmVal> = .None
+    pub thread_id: Option<u32> = .None
+    pub class_loader_jars: Option<Vec<str>> = .None
+    pub file_path: Option<str> = .None
+    pub io_bytes: Option<Vec<u8>> = .None
+    pub io_pos: u64 = 0
+    pub iter_idx: u64 = 0
+    pub digest_algo: Option<str> = .None
 }
 
 pub struct HeapArray {
@@ -44,6 +96,7 @@ pub struct VmHeap {
     pub gc_threshold: u64
     pub gc_runs: u64
     pub interned_strings: Map<str, u32>
+    pub interned_classes: Map<str, u32>
 }
 
 pub fn VmHeap.new(gc_threshold: u64) -> VmHeap {
@@ -56,6 +109,7 @@ pub fn VmHeap.new(gc_threshold: u64) -> VmHeap {
         gc_threshold: thresh,
         gc_runs: 0,
         interned_strings: Map.new(),
+        interned_classes: Map.new(),
     }
 }
 
@@ -112,6 +166,9 @@ pub fn VmHeap.alloc_string(mut heap: VmHeap, str_class_id: u32, text: str, inter
 }
 
 pub fn VmHeap.alloc_class_mirror(mut heap: VmHeap, class_cls_id: u32, internal_name: str) -> u32 {
+    if heap.interned_classes.lookup(internal_name) is .Some(existing) {
+        return existing
+    }
     let obj = HeapObject {
         class_id: class_cls_id,
         fields: [],
@@ -123,7 +180,9 @@ pub fn VmHeap.alloc_class_mirror(mut heap: VmHeap, class_cls_id: u32, internal_n
         suppressed: [],
         monitor_depth: 0,
     }
-    heap.insert_slot(.Obj { obj: move obj })
+    let id = heap.insert_slot(.Obj { obj: move obj })
+    heap.interned_classes.insert(internal_name.clone(), id)
+    id
 }
 
 pub fn VmHeap.alloc_string_builder(mut heap: VmHeap, sb_class_id: u32, init: str) -> u32 {
@@ -229,6 +288,11 @@ pub fn VmHeap.collect(mut heap: VmHeap, roots: Vec<u32>) {
             work.push(id)
         }
     })
+    heap.interned_classes.for_each(|_k, id| {
+        if id.to_u64() < heap.slots.len() {
+            work.push(id)
+        }
+    })
 
     // Mark phase
     let wi: u64 = 0
@@ -254,6 +318,23 @@ pub fn VmHeap.collect(mut heap: VmHeap, roots: Vec<u32>) {
                     }
                     for sv in mo.suppressed {
                         if sv is .Ref { id: child } { work.push(child) }
+                    }
+                    if mo.lambda_target is .Some(lc) {
+                        for cv in lc.captures {
+                            if cv is .Ref { id: child } { work.push(child) }
+                        }
+                    }
+                    if mo.map_entries is .Some(ents) {
+                        for pair in ents {
+                            if pair.0 is .Ref { id: child } { work.push(child) }
+                            if pair.1 is .Ref { id: child } { work.push(child) }
+                        }
+                    }
+                    if mo.cause is .Some(cv) {
+                        if cv is .Ref { id: child } { work.push(child) }
+                    }
+                    if mo.atomic_val is .Some(av) {
+                        if av is .Ref { id: child } { work.push(child) }
                     }
                     heap.slots[idx] = .Obj { obj: move mo }
                 } else {
@@ -353,6 +434,337 @@ pub fn VmHeap.push_suppressed(mut heap: VmHeap, oid: u32, val: JvmVal) {
     }
 }
 
+pub fn VmHeap.alloc_lambda(mut heap: VmHeap, class_id: u32, move lc: LambdaClosure) -> u32 {
+    let obj = HeapObject {
+        class_id,
+        fields: [],
+        marked: false,
+        str_val: .None,
+        sb_buf: .None,
+        class_name_val: .None,
+        list_items: .None,
+        suppressed: [],
+        monitor_depth: 0,
+        lambda_target: .Some(move lc),
+    }
+    heap.insert_slot(.Obj { obj: move obj })
+}
+
+pub fn VmHeap.alloc_reflect(mut heap: VmHeap, class_id: u32, move rm: ReflectMeta) -> u32 {
+    let obj = HeapObject {
+        class_id,
+        fields: [],
+        marked: false,
+        str_val: .None,
+        sb_buf: .None,
+        class_name_val: .None,
+        list_items: .None,
+        suppressed: [],
+        monitor_depth: 0,
+        reflect_meta: .Some(move rm),
+    }
+    heap.insert_slot(.Obj { obj: move obj })
+}
+
+pub fn VmHeap.alloc_byte_buf(mut heap: VmHeap, class_id: u32, cap: u64) -> u32 {
+    let obj = HeapObject {
+        class_id,
+        fields: [],
+        marked: false,
+        str_val: .None,
+        sb_buf: .None,
+        class_name_val: .None,
+        list_items: .None,
+        suppressed: [],
+        monitor_depth: 0,
+        byte_buf: .Some(VmByteBuffer { bytes: Vec.filled<u8>(cap, 0u8), pos: 0, limit: cap, big_endian: true }),
+    }
+    heap.insert_slot(.Obj { obj: move obj })
+}
+
+pub fn VmHeap.alloc_list(mut heap: VmHeap, class_id: u32, move items: Vec<JvmVal>) -> u32 {
+    let obj = HeapObject {
+        class_id,
+        fields: [],
+        marked: false,
+        str_val: .None,
+        sb_buf: .None,
+        class_name_val: .None,
+        list_items: .Some(move items),
+        suppressed: [],
+        monitor_depth: 0,
+    }
+    heap.insert_slot(.Obj { obj: move obj })
+}
+
+pub fn VmHeap.alloc_map(mut heap: VmHeap, class_id: u32) -> u32 {
+    let obj = HeapObject {
+        class_id,
+        fields: [],
+        marked: false,
+        str_val: .None,
+        sb_buf: .None,
+        class_name_val: .None,
+        list_items: .None,
+        suppressed: [],
+        monitor_depth: 0,
+        map_entries: .Some([]),
+    }
+    heap.insert_slot(.Obj { obj: move obj })
+}
+
+pub fn VmHeap.try_acquire_monitor(mut heap: VmHeap, oid: u32, thread_id: u32) -> bool {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return true }
+    let ok = false
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            if mo.monitor_owner == 0 || mo.monitor_owner == thread_id {
+                mo.monitor_owner = thread_id
+                mo.monitor_depth += 1
+                ok = true
+            }
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { ok = true; heap.slots[i] = move other }
+    }
+    ok
+}
+
+pub fn VmHeap.release_monitor(mut heap: VmHeap, oid: u32, thread_id: u32) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            if mo.monitor_owner == thread_id && mo.monitor_depth > 0 {
+                mo.monitor_depth -= 1
+                if mo.monitor_depth == 0 {
+                    mo.monitor_owner = 0
+                }
+            }
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.push_waiter(mut heap: VmHeap, oid: u32, thread_id: u32) -> u32 {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return 0 }
+    let saved_depth: u32 = 0
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            saved_depth = mo.monitor_depth
+            mo.monitor_depth = 0
+            mo.monitor_owner = 0
+            if !mo.wait_queue.contains(thread_id) { mo.wait_queue.push(thread_id) }
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+    saved_depth
+}
+
+pub fn VmHeap.pop_waiters(mut heap: VmHeap, oid: u32, notify_all: bool) -> Vec<u32> {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return [] }
+    let woken: Vec<u32> = []
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            if notify_all {
+                for tid in mo.wait_queue { woken.push(tid) }
+                mo.wait_queue.clear()
+            } else if !mo.wait_queue.is_empty() {
+                let first = mo.wait_queue[0]
+                woken.push(first)
+                let rest: Vec<u32> = []
+                for wi in 1..mo.wait_queue.len() { rest.push(mo.wait_queue[wi]) }
+                mo.wait_queue = move rest
+            }
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+    woken
+}
+
+pub fn VmHeap.set_stack_trace(mut heap: VmHeap, oid: u32, move trace: Vec<StackFrameInfo>) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.stack_trace = move trace
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_list_items(mut heap: VmHeap, oid: u32, move items: Vec<JvmVal>) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.list_items = .Some(move items)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_map_entries(mut heap: VmHeap, oid: u32, move entries: Vec<(JvmVal, JvmVal)>) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.map_entries = .Some(move entries)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_byte_buf(mut heap: VmHeap, oid: u32, move bb: VmByteBuffer) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.byte_buf = .Some(move bb)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_rng_state(mut heap: VmHeap, oid: u32, state: u64) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.rng_state = .Some(state)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_atomic_val(mut heap: VmHeap, oid: u32, val: JvmVal) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.atomic_val = .Some(val)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_io_state(mut heap: VmHeap, oid: u32, move data: Vec<u8>, pos: u64) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.io_bytes = .Some(move data)
+            mo.io_pos = pos
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_file_path(mut heap: VmHeap, oid: u32, move path: str) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.file_path = .Some(move path)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_zip_path(mut heap: VmHeap, oid: u32, move path: str) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.zip_path = .Some(move path)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_digest_algo(mut heap: VmHeap, oid: u32, move algo: str) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.digest_algo = .Some(move algo)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_cause(mut heap: VmHeap, oid: u32, val: JvmVal) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.cause = .Some(val)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.set_thread_id(mut heap: VmHeap, oid: u32, tid: u32) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.thread_id = .Some(tid)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
 pub fn VmHeap.update_monitor(mut heap: VmHeap, oid: u32, enter: bool) {
     let i = oid.to_u64()
     if i >= heap.slots.len() { return }
@@ -420,24 +832,30 @@ pub fn VmHeap.clone_array_slot(mut heap: VmHeap, oid: u32) -> Option<u32> {
 
 pub fn VmHeap.copy_array_range(mut heap: VmHeap, src_id: u32, sp: u64, dst_id: u32, dp: u64, ln: u64) {
     let si = src_id.to_u64()
-    if si >= heap.slots.len() { return }
+    if si >= heap.slots.len() || ln == 0 { return }
     let src_data: Option<HeapArrayData> = match heap.slots[si] {
         .Arr { arr } => match arr.data {
             .IntArr { items } => .Some(.IntArr { items: items[sp .. sp + ln].to_vec() })
+            .LongArr { items } => .Some(.LongArr { items: items[sp .. sp + ln].to_vec() })
+            .FloatArr { items } => .Some(.FloatArr { items: items[sp .. sp + ln].to_vec() })
+            .DoubleArr { items } => .Some(.DoubleArr { items: items[sp .. sp + ln].to_vec() })
+            .ByteArr { items } => .Some(.ByteArr { items: items[sp .. sp + ln].to_vec() })
+            .ShortArr { items } => .Some(.ShortArr { items: items[sp .. sp + ln].to_vec() })
+            .CharArr { items } => .Some(.CharArr { items: items[sp .. sp + ln].to_vec() })
             .RefArr { items } => .Some(.RefArr { items: items[sp .. sp + ln].to_vec() })
-            _ => .None
         }
         _ => .None
     }
     if src_data is .Some(sd) {
         match sd {
-            .IntArr { items: tmp } => {
-                for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Int { v: tmp[k] }) }
-            }
-            .RefArr { items: tmp } => {
-                for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, tmp[k]) }
-            }
-            _ => ()
+            .IntArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Int { v: tmp[k] }) } }
+            .LongArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Long { v: tmp[k] }) } }
+            .FloatArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Float { v: tmp[k] }) } }
+            .DoubleArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Double { v: tmp[k] }) } }
+            .ByteArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Int { v: tmp[k].to_i32() }) } }
+            .ShortArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Int { v: tmp[k].to_i32() }) } }
+            .CharArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Int { v: tmp[k].to_i32() }) } }
+            .RefArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, tmp[k]) } }
         }
     }
 }

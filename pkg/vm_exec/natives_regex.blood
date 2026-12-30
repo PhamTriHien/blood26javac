@@ -1,0 +1,672 @@
+namespace vm.exec
+
+@derive(Copy)
+priv struct RxRange {
+    lo: u8
+    hi: u8
+}
+
+priv enum RxAtom {
+    Lit { ch: u8 }
+    Any
+    Digit
+    NonDigit
+    Word
+    NonWord
+    Space
+    NonSpace
+    Class { negated: bool, ranges: Vec<RxRange> }
+    AnchorStart
+    AnchorEnd
+    Group { alts: Vec<Vec<RxNode>>, group_idx: i32 }
+}
+
+priv struct RxNode {
+    atom: RxAtom
+    min_rep: u32
+    max_rep: i32
+}
+
+priv fn rx_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn rx_is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+priv fn rx_is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11u8 || c == 12u8
+}
+
+priv fn rx_atom_matches_byte(atom: RxAtom, c: u8) -> bool {
+    match atom {
+        .Lit { ch } => c == ch
+        .Any => c != '\n' && c != '\r'
+        .Digit => rx_is_digit(c)
+        .NonDigit => !rx_is_digit(c)
+        .Word => rx_is_word(c)
+        .NonWord => !rx_is_word(c)
+        .Space => rx_is_space(c)
+        .NonSpace => !rx_is_space(c)
+        .Class { negated, ranges } => {
+            let hit = for r in ranges {
+                if c >= r.lo && c <= r.hi { break true }
+            } else { false }
+            if negated { !hit } else { hit }
+        }
+        _ => false
+    }
+}
+
+priv fn rx_parse_escape_byte(c: u8) -> u8 {
+    if c == 't' { '\t' }
+    else if c == 'n' { '\n' }
+    else if c == 'r' { '\r' }
+    else if c == 'f' { 12u8 }
+    else if c == 'a' { 7u8 }
+    else if c == 'e' { 27u8 }
+    else { c }
+}
+
+priv fn rx_parse_escape_atom(c: u8) -> RxAtom {
+    if c == 'd' { .Digit }
+    else if c == 'D' { .NonDigit }
+    else if c == 'w' { .Word }
+    else if c == 'W' { .NonWord }
+    else if c == 's' { .Space }
+    else if c == 'S' { .NonSpace }
+    else { .Lit { ch: rx_parse_escape_byte(c) } }
+}
+
+priv fn rx_push_class_escape(c: u8, mut ranges: Vec<RxRange>) {
+    if c == 'd' {
+        ranges.push(RxRange { lo: '0', hi: '9' })
+    } else if c == 'w' {
+        ranges.push(RxRange { lo: '0', hi: '9' })
+        ranges.push(RxRange { lo: 'A', hi: 'Z' })
+        ranges.push(RxRange { lo: 'a', hi: 'z' })
+        ranges.push(RxRange { lo: '_', hi: '_' })
+    } else if c == 's' {
+        ranges.push(RxRange { lo: ' ', hi: ' ' })
+        ranges.push(RxRange { lo: '\t', hi: '\r' })
+    } else {
+        let ch = rx_parse_escape_byte(c)
+        ranges.push(RxRange { lo: ch, hi: ch })
+    }
+}
+
+priv fn rx_parse_class(pat: str, start: u64) -> (RxAtom, u64) {
+    let i = start + 1
+    let n = pat.len()
+    let negated = false
+    if i < n && pat.byte(i) == '^' {
+        negated = true
+        i += 1
+    }
+    let ranges: Vec<RxRange> = []
+    let first = true
+    while i < n {
+        let c = pat.byte(i)
+        if c == ']' && !first {
+            i += 1
+            break
+        }
+        first = false
+        if c == '\\' && i + 1 < n {
+            let esc = pat.byte(i + 1)
+            if esc == 'd' || esc == 'w' || esc == 's' {
+                rx_push_class_escape(esc, mut ranges)
+                i += 2
+            } else {
+                let lo = rx_parse_escape_byte(esc)
+                i += 2
+                if i + 1 < n && pat.byte(i) == '-' && pat.byte(i + 1) != ']' {
+                    i += 1
+                    let hi = if pat.byte(i) == '\\' && i + 1 < n {
+                        let e2 = rx_parse_escape_byte(pat.byte(i + 1))
+                        i += 2
+                        e2
+                    } else {
+                        let b2 = pat.byte(i)
+                        i += 1
+                        b2
+                    }
+                    ranges.push(RxRange { lo, hi })
+                } else {
+                    ranges.push(RxRange { lo, hi: lo })
+                }
+            }
+        } else {
+            let lo = c
+            i += 1
+            if i + 1 < n && pat.byte(i) == '-' && pat.byte(i + 1) != ']' {
+                i += 1
+                let hi = if pat.byte(i) == '\\' && i + 1 < n {
+                    let e2 = rx_parse_escape_byte(pat.byte(i + 1))
+                    i += 2
+                    e2
+                } else {
+                    let b2 = pat.byte(i)
+                    i += 1
+                    b2
+                }
+                ranges.push(RxRange { lo, hi })
+            } else {
+                ranges.push(RxRange { lo, hi: lo })
+            }
+        }
+    }
+    (.Class { negated, ranges: move ranges }, i)
+}
+
+priv fn rx_parse_uint(pat: str, start: u64) -> (bool, u32, u64) {
+    let i = start
+    let n = pat.len()
+    let v: u32 = 0
+    let any = false
+    while i < n && rx_is_digit(pat.byte(i)) {
+        v = v * 10u32 + (pat.byte(i) - '0').to_u32()
+        i += 1
+        any = true
+    }
+    (any, v, i)
+}
+
+priv fn rx_parse_quant(pat: str, start: u64) -> (u32, i32, u64) {
+    if start >= pat.len() { return (1, 1, start) }
+    let c = pat.byte(start)
+    if c == '*' {
+        let next = if start + 1 < pat.len() && pat.byte(start + 1) == '?' { start + 2 } else { start + 1 }
+        return (0, -1, next)
+    }
+    if c == '+' {
+        let next = if start + 1 < pat.len() && pat.byte(start + 1) == '?' { start + 2 } else { start + 1 }
+        return (1, -1, next)
+    }
+    if c == '?' {
+        let next = if start + 1 < pat.len() && pat.byte(start + 1) == '?' { start + 2 } else { start + 1 }
+        return (0, 1, next)
+    }
+    if c == '{' {
+        let (ok1, lo, p1) = rx_parse_uint(pat, start + 1)
+        if ok1 && p1 < pat.len() {
+            if pat.byte(p1) == '}' {
+                let next = if p1 + 1 < pat.len() && pat.byte(p1 + 1) == '?' { p1 + 2 } else { p1 + 1 }
+                return (lo, lo.to_i32(), next)
+            }
+            if pat.byte(p1) == ',' {
+                if p1 + 1 < pat.len() && pat.byte(p1 + 1) == '}' {
+                    let next = if p1 + 2 < pat.len() && pat.byte(p1 + 2) == '?' { p1 + 3 } else { p1 + 2 }
+                    return (lo, -1, next)
+                }
+                let (ok2, hi, p2) = rx_parse_uint(pat, p1 + 1)
+                if ok2 && p2 < pat.len() && pat.byte(p2) == '}' {
+                    let next = if p2 + 1 < pat.len() && pat.byte(p2 + 1) == '?' { p2 + 2 } else { p2 + 1 }
+                    return (lo, hi.to_i32(), next)
+                }
+            }
+        }
+    }
+    (1, 1, start)
+}
+
+priv fn rx_parse_alts(pat: str, start: u64, stop_at_paren: bool, mut next_gid: i32) -> (Vec<Vec<RxNode>>, u64) {
+    let alts: Vec<Vec<RxNode>> = []
+    let cur: Vec<RxNode> = []
+    let i = start
+    let n = pat.len()
+    while i < n {
+        let c = pat.byte(i)
+        if stop_at_paren && c == ')' {
+            i += 1
+            break
+        }
+        if c == '|' {
+            alts.push(move cur)
+            cur = []
+            i += 1
+            continue
+        }
+        let atom: RxAtom = .Any
+        if c == '(' {
+            let inner_start = i + 1
+            let gid: i32 = 0
+            // Skip non-capturing prefix (?: ... )
+            if inner_start + 1 < n && pat.byte(inner_start) == '?' && pat.byte(inner_start + 1) == ':' {
+                inner_start += 2
+            } else {
+                gid = next_gid
+                next_gid += 1
+            }
+            let (inner_alts, next_i) = rx_parse_alts(pat, inner_start, true, mut next_gid)
+            atom = .Group { alts: move inner_alts, group_idx: gid }
+            i = next_i
+        } else if c == '[' {
+            let (cls_atom, next_i) = rx_parse_class(pat, i)
+            atom = move cls_atom
+            i = next_i
+        } else if c == '^' {
+            atom = .AnchorStart
+            i += 1
+        } else if c == '$' {
+            atom = .AnchorEnd
+            i += 1
+        } else if c == '.' {
+            atom = .Any
+            i += 1
+        } else if c == '\\' && i + 1 < n {
+            let esc = pat.byte(i + 1)
+            if esc == 'Q' {
+                i += 2
+                let q_nodes: Vec<RxNode> = []
+                while i < n {
+                    if pat.byte(i) == '\\' && i + 1 < n && pat.byte(i + 1) == 'E' {
+                        i += 2
+                        break
+                    }
+                    q_nodes.push(RxNode { atom: .Lit { ch: pat.byte(i) }, min_rep: 1, max_rep: 1 })
+                    i += 1
+                }
+                cur.push(RxNode { atom: .Group { alts: [move q_nodes], group_idx: 0 }, min_rep: 1, max_rep: 1 })
+                continue
+            }
+            atom = rx_parse_escape_atom(esc)
+            i += 2
+        } else {
+            atom = .Lit { ch: c }
+            i += 1
+        }
+        let (min_r, max_r, q_next) = rx_parse_quant(pat, i)
+        i = q_next
+        cur.push(RxNode { atom: move atom, min_rep: min_r, max_rep: max_r })
+    }
+    alts.push(move cur)
+    (move alts, i)
+}
+
+priv fn rx_set_cap(mut caps: Vec<Option<(u64, u64)>>, gid: i32, span: Option<(u64, u64)>) {
+    if gid <= 0 { return }
+    let idx = gid.to_u64()
+    if caps.len() <= idx {
+        let need = idx + 1 - caps.len()
+        caps.reserve(need)
+        for _ in 0..need { caps.push(.None) }
+    }
+    caps[idx] = span
+}
+
+priv fn rx_match_seq(nodes: [RxNode], ni: u64, text: str, pos: u64, must_end: bool, depth: u32, mut caps: Vec<Option<(u64, u64)>>) -> Option<u64> {
+    if depth > 256 { return .None }
+    if ni >= nodes.len() {
+        if must_end && pos != text.len() { return .None }
+        return .Some(pos)
+    }
+    let node = nodes[ni]
+    match node.atom {
+        .AnchorStart => {
+            if pos != 0 { return .None }
+            rx_match_seq(nodes, ni + 1, text, pos, must_end, depth + 1, mut caps)
+        }
+        .AnchorEnd => {
+            if pos != text.len() { return .None }
+            rx_match_seq(nodes, ni + 1, text, pos, must_end, depth + 1, mut caps)
+        }
+        .Group { alts, group_idx } => {
+            rx_match_group_rep(alts, group_idx, node.min_rep, node.max_rep, 0, nodes, ni + 1, text, pos, must_end, depth + 1, mut caps)
+        }
+        _ => {
+            let max_possible = text.len() - pos
+            let limit: u64 = if node.max_rep < 0 { max_possible } else {
+                let mr = node.max_rep.to_u64()
+                if mr < max_possible { mr } else { max_possible }
+            }
+            let min_r = node.min_rep.to_u64()
+            if max_possible < min_r { return .None }
+            let matched: u64 = 0
+            while matched < limit && rx_atom_matches_byte(node.atom, text.byte(pos + matched)) {
+                matched += 1
+            }
+            if matched < min_r { return .None }
+            let k = matched
+            while true {
+                let saved = caps.clone()
+                if rx_match_seq(nodes, ni + 1, text, pos + k, must_end, depth + 1, mut caps) is .Some(end_p) {
+                    return .Some(end_p)
+                }
+                caps = saved
+                if k == min_r { break }
+                k -= 1
+            }
+            .None
+        }
+    }
+}
+
+priv fn rx_match_group_rep(
+    alts: [Vec<RxNode>],
+    group_idx: i32,
+    min_rep: u32,
+    max_rep: i32,
+    done: u32,
+    rest: [RxNode],
+    rest_i: u64,
+    text: str,
+    pos: u64,
+    must_end: bool,
+    depth: u32,
+    mut caps: Vec<Option<(u64, u64)>>,
+) -> Option<u64> {
+    if depth > 256 { return .None }
+    let can_more = max_rep < 0 || done.to_i32() < max_rep
+    if can_more {
+        for alt in alts {
+            let saved = caps.clone()
+            if rx_match_seq(alt, 0, text, pos, false, depth + 1, mut caps) is .Some(next_pos) {
+                if next_pos == pos && done >= min_rep {
+                    caps = saved
+                    continue
+                }
+                rx_set_cap(mut caps, group_idx, .Some((pos, next_pos)))
+                if rx_match_group_rep(alts, group_idx, min_rep, max_rep, done + 1, rest, rest_i, text, next_pos, must_end, depth + 1, mut caps) is .Some(end_p) {
+                    return .Some(end_p)
+                }
+            }
+            caps = saved
+        }
+    }
+    if done >= min_rep {
+        return rx_match_seq(rest, rest_i, text, pos, must_end, depth + 1, mut caps)
+    }
+    .None
+}
+
+pub fn regex_matches_caps(pattern: str, text: str) -> Option<(Vec<Option<(u64, u64)>>, i32)> {
+    let next_gid: i32 = 1
+    let (alts, _) = rx_parse_alts(pattern, 0, false, mut next_gid)
+    for alt in alts {
+        let caps: Vec<Option<(u64, u64)>> = []
+        for _ in 0..next_gid.to_u64() { caps.push(.None) }
+        if rx_match_seq(alt, 0, text, 0, true, 0, mut caps) is .Some(end_p) {
+            caps[0] = .Some((0, end_p))
+            return .Some((move caps, next_gid - 1))
+        }
+    }
+    .None
+}
+
+pub fn regex_matches(pattern: str, text: str) -> bool {
+    regex_matches_caps(pattern, text) is .Some(_)
+}
+
+pub fn regex_looking_at_caps(pattern: str, text: str) -> Option<(u64, Vec<Option<(u64, u64)>>)> {
+    let next_gid: i32 = 1
+    let (alts, _) = rx_parse_alts(pattern, 0, false, mut next_gid)
+    for alt in alts {
+        let caps: Vec<Option<(u64, u64)>> = []
+        for _ in 0..next_gid.to_u64() { caps.push(.None) }
+        if rx_match_seq(alt, 0, text, 0, false, 0, mut caps) is .Some(end_p) {
+            caps[0] = .Some((0, end_p))
+            return .Some((end_p, move caps))
+        }
+    }
+    .None
+}
+
+pub fn regex_looking_at(pattern: str, text: str) -> Option<u64> {
+    if regex_looking_at_caps(pattern, text) is .Some((ep, _)) { .Some(ep) } else { .None }
+}
+
+pub fn regex_find_caps(pattern: str, text: str, start: u64) -> Option<(u64, u64, Vec<Option<(u64, u64)>>)> {
+    let next_gid: i32 = 1
+    let (alts, _) = rx_parse_alts(pattern, 0, false, mut next_gid)
+    let pos = start
+    while pos <= text.len() {
+        for alt in alts {
+            let caps: Vec<Option<(u64, u64)>> = []
+            for _ in 0..next_gid.to_u64() { caps.push(.None) }
+            if rx_match_seq(alt, 0, text, pos, false, 0, mut caps) is .Some(end_p) {
+                caps[0] = .Some((pos, end_p))
+                return .Some((pos, end_p, move caps))
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+pub fn regex_find(pattern: str, text: str, start: u64) -> Option<(u64, u64)> {
+    if regex_find_caps(pattern, text, start) is .Some((ms, me, _)) { .Some((ms, me)) } else { .None }
+}
+
+pub fn regex_split(pattern: str, text: str, limit: i32) -> Vec<str> {
+    if text.is_empty() {
+        return [""]
+    }
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    let search: u64 = 0
+    let max_parts: i32 = if limit > 0 { limit } else { 0 }
+    while search <= text.len() {
+        if max_parts > 0 && out.len().to_i32() + 1 >= max_parts {
+            break
+        }
+        match regex_find(pattern, text, search) {
+            .Some((m_start, m_end)) => {
+                if m_start == m_end && m_start == pos {
+                    search += 1
+                    continue
+                }
+                out.push(text[pos..m_start].clone())
+                pos = m_end
+                search = if m_end > m_start { m_end } else { m_end + 1 }
+            }
+            .None => break
+        }
+    }
+    out.push(text[pos..text.len()].clone())
+    if limit == 0 {
+        while out.len() > 1 && out[out.len() - 1].is_empty() {
+            let _ = out.pop() ?? ""
+        }
+    }
+    out
+}
+
+pub fn regex_replace_all(pattern: str, text: str, replacement: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let search: u64 = 0
+    while search <= text.len() {
+        match regex_find(pattern, text, search) {
+            .Some((m_start, m_end)) => {
+                out.push_str(text[pos..m_start])
+                out.push_str(replacement)
+                if m_end == m_start {
+                    if m_end < text.len() { out.push_byte(text.byte(m_end)) }
+                    pos = m_end + 1
+                    search = m_end + 1
+                } else {
+                    pos = m_end
+                    search = m_end
+                }
+            }
+            .None => break
+        }
+    }
+    if pos < text.len() { out.push_str(text[pos..text.len()]) }
+    out.to_str() ?? text.clone()
+}
+
+pub fn regex_replace_first(pattern: str, text: str, replacement: str) -> str {
+    match regex_find(pattern, text, 0) {
+        .Some((m_start, m_end)) => {
+            "${text[0..m_start]}$replacement${text[m_end..text.len()]}"
+        }
+        .None => text.clone()
+    }
+}
+
+pub fn Vm.exec_native_regex(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    args: Vec<vm.runtime.JvmVal>,
+    _ret_tag: u8,
+) -> (bool, Option<vm.runtime.JvmVal>) {
+    if owner == "java/util/regex/Pattern" {
+        if name == "compile" && !args.is_empty() {
+            let pat = vm.val_to_str(args[0])
+            let pcid = vm.loader.by_name.lookup("java/util/regex/Pattern") ?? 0
+            let oid = vm.heap.alloc_object(pcid, [])
+            vm.heap.set_sb_buf(oid, move pat)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "matches" && args.len() >= 2 {
+            let pat = vm.val_to_str(args[0])
+            let txt = vm.val_to_str(args[1])
+            return (true, .Some(.Int { v: if regex_matches(pat, txt) { 1 } else { 0 } }))
+        }
+        if name == "quote" && !args.is_empty() {
+            let s = vm.val_to_str(args[0])
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, "\\Q$s\\E", false) }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: pid } {
+            let pat = if vm.heap.slots[pid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "").clone() } else { "" }
+            if name == "pattern" || name == "toString" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, pat, false) }))
+            }
+            if name == "matcher" && args.len() >= 2 {
+                let txt = vm.val_to_str(args[1])
+                let mcid = vm.loader.by_name.lookup("java/util/regex/Matcher") ?? 0
+                let oid = vm.heap.alloc_object(mcid, [.Int { v: 0 }, .Int { v: 0 }, .Int { v: 0 }])
+                vm.heap.set_sb_buf(oid, move pat)
+                vm.heap.set_file_path(oid, move txt)
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if name == "split" && args.len() >= 2 {
+                let txt = vm.val_to_str(args[1])
+                let lim = if args.len() >= 3 { args[2].as_int() } else { 0 }
+                let parts = regex_split(pat, txt, lim)
+                let aid = vm.heap.alloc_array("Ljava/lang/String;", parts.len())
+                for i in 0..parts.len() {
+                    let sid = vm.heap.alloc_string(vm.str_cls_id, parts[i], false)
+                    let _ = vm.heap.arr_store(aid, i, .Ref { id: sid })
+                }
+                return (true, .Some(.Ref { id: aid }))
+            }
+        }
+        let _ = desc
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/util/regex/Matcher" && !args.is_empty() && args[0] is .Ref { id: mid } {
+        let pat = if vm.heap.slots[mid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "").clone() } else { "" }
+        let txt = if vm.heap.slots[mid.to_u64()] is .Obj { obj } { (obj.file_path ?? "").clone() } else { "" }
+        let cur_start: u64 = if vm.heap.slots[mid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_int().to_u64() } else { 0 } } else { 0 }
+        let cur_end: u64 = if vm.heap.slots[mid.to_u64()] is .Obj { obj } { if obj.fields.len() >= 2 { obj.fields[1].as_int().to_u64() } else { 0 } } else { 0 }
+        let cur_pos: u64 = if vm.heap.slots[mid.to_u64()] is .Obj { obj } { if obj.fields.len() >= 3 { obj.fields[2].as_int().to_u64() } else { 0 } } else { 0 }
+        if name == "matches" {
+            match regex_matches_caps(pat, txt) {
+                .Some((caps, _)) => {
+                    vm.heap.set_obj_field(mid, 0, .Int { v: 0 })
+                    vm.heap.set_obj_field(mid, 1, .Int { v: txt.len().to_i32() })
+                    vm.heap.set_obj_field(mid, 2, .Int { v: txt.len().to_i32() })
+                    let items: Vec<vm.runtime.JvmVal> = []
+                    for sp in caps {
+                        match sp {
+                            .Some((s, e)) => {
+                                let g = if s <= e && e <= txt.len() { txt[s..e].clone() } else { "" }
+                                items.push(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, g, false) })
+                            }
+                            .None => items.push(.Null)
+                        }
+                    }
+                    vm.heap.set_list_items(mid, move items)
+                    return (true, .Some(.Int { v: 1 }))
+                }
+                .None => return (true, .Some(.Int { v: 0 }))
+            }
+        }
+        if name == "lookingAt" {
+            match regex_looking_at_caps(pat, txt) {
+                .Some((end_p, caps)) => {
+                    vm.heap.set_obj_field(mid, 0, .Int { v: 0 })
+                    vm.heap.set_obj_field(mid, 1, .Int { v: end_p.to_i32() })
+                    vm.heap.set_obj_field(mid, 2, .Int { v: end_p.to_i32() })
+                    let items: Vec<vm.runtime.JvmVal> = []
+                    for sp in caps {
+                        match sp {
+                            .Some((s, e)) => {
+                                let g = if s <= e && e <= txt.len() { txt[s..e].clone() } else { "" }
+                                items.push(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, g, false) })
+                            }
+                            .None => items.push(.Null)
+                        }
+                    }
+                    vm.heap.set_list_items(mid, move items)
+                    return (true, .Some(.Int { v: 1 }))
+                }
+                .None => return (true, .Some(.Int { v: 0 }))
+            }
+        }
+        if name == "find" {
+            let from = if args.len() >= 2 { args[1].as_int().to_u64() } else { cur_pos }
+            match regex_find_caps(pat, txt, from) {
+                .Some((ms, me, caps)) => {
+                    vm.heap.set_obj_field(mid, 0, .Int { v: ms.to_i32() })
+                    vm.heap.set_obj_field(mid, 1, .Int { v: me.to_i32() })
+                    vm.heap.set_obj_field(mid, 2, .Int { v: if me > ms { me.to_i32() } else { (me + 1).to_i32() } })
+                    let items: Vec<vm.runtime.JvmVal> = []
+                    for sp in caps {
+                        match sp {
+                            .Some((s, e)) => {
+                                let g = if s <= e && e <= txt.len() { txt[s..e].clone() } else { "" }
+                                items.push(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, g, false) })
+                            }
+                            .None => items.push(.Null)
+                        }
+                    }
+                    vm.heap.set_list_items(mid, move items)
+                    return (true, .Some(.Int { v: 1 }))
+                }
+                .None => return (true, .Some(.Int { v: 0 }))
+            }
+        }
+        if name == "group" {
+            let gi: u64 = if args.len() >= 2 && desc.starts_with("(I)") { args[1].as_int().to_u64() } else { 0 }
+            let stored: Option<vm.runtime.JvmVal> = if vm.heap.slots[mid.to_u64()] is .Obj { obj } {
+                let items = obj.list_items ?? []
+                if gi < items.len() { .Some(items[gi]) } else { .None }
+            } else { .None }
+            if stored is .Some(v) { return (true, .Some(v)) }
+            if gi == 0 {
+                let g = if cur_start <= cur_end && cur_end <= txt.len() { txt[cur_start..cur_end].clone() } else { "" }
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, g, false) }))
+            }
+            return (true, .Some(.Null))
+        }
+        if name == "groupCount" {
+            let next_gid: i32 = 1
+            let _ = rx_parse_alts(pat, 0, false, mut next_gid)
+            return (true, .Some(.Int { v: next_gid - 1 }))
+        }
+        if name == "start" { return (true, .Some(.Int { v: cur_start.to_i32() })) }
+        if name == "end" { return (true, .Some(.Int { v: cur_end.to_i32() })) }
+        if name == "replaceAll" && args.len() >= 2 {
+            let res = regex_replace_all(pat, txt, vm.val_to_str(args[1]))
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, res, false) }))
+        }
+        if name == "replaceFirst" && args.len() >= 2 {
+            let res = regex_replace_first(pat, txt, vm.val_to_str(args[1]))
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, res, false) }))
+        }
+        if name == "reset" {
+            if args.len() >= 2 { vm.heap.set_file_path(mid, vm.val_to_str(args[1])) }
+            vm.heap.set_obj_field(mid, 0, .Int { v: 0 })
+            vm.heap.set_obj_field(mid, 1, .Int { v: 0 })
+            vm.heap.set_obj_field(mid, 2, .Int { v: 0 })
+            return (true, .Some(args[0]))
+        }
+        return (true, .Some(.Null))
+    }
+
+    (false, .None)
+}

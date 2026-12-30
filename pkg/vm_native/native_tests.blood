@@ -1,0 +1,20 @@
+namespace vm.native
+
+test "loads kernel32.dll, resolves GetCurrentProcessId, and unloads cleanly" {
+    provide { Kernel32 } {
+        let reg = LibraryRegistry.new()
+        match reg.load("kernel32.dll") {
+            .Ok(h) => {
+                assert h != 0u64
+                let sym = reg.find_symbol(h, "GetCurrentProcessId")
+                match sym {
+                    .Some(addr) => assert addr != 0u64
+                    .None => assert false
+                }
+                reg.unload_all()
+                assert reg.handles.is_empty()
+            }
+            .Err(_) => assert false
+        }
+    }
+}

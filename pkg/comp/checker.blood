@@ -1383,7 +1383,8 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
             ctx.expected_type = move saved_et
             ctx.expected_gen_type = move saved_eg
             if !(op is .AddAssign && tt.is_string()) {
-                if !is_assignable(prog.symbols, tt, vt) { log.error(node.span, "incompatible types in assignment") }
+                let compound_num = !(op is .Assign) && (tt.is_numeric() || javac.code.unboxed_prim(tt.jvm_class_name()) is .Some(_)) && (vt.is_numeric() || javac.code.unboxed_prim(vt.jvm_class_name()) is .Some(_))
+                if !compound_num && !is_assignable(prog.symbols, tt, vt) { log.error(node.span, "incompatible types in assignment") }
             }
             tt
         }
@@ -1585,8 +1586,47 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
             if diamond_gen is .Some(dg) { obj_gen = move dg }
             prog.expr_gen_types.insert(eid.raw, move obj_gen)
 
+            let ctor_hint_params: Vec<javac.code.SemType> = []
+            let has_lam_arg = for a in args {
+                let ak = pool.exprs[a.raw.to_u64()].kind
+                if ak is .Lambda { .. } || ak is .MethodRef { .. } { break true }
+            } else { false }
+            if has_lam_arg {
+                if obj_ty is .Class { internal_name: oname } {
+                    ensure_class_loaded(oname, fm, mut prog.symbols, 0)
+                    if prog.symbols.find_class(oname) is .Some(oci) {
+                        let ctors_copy = prog.symbols.classes[oci.to_u64()].ctors.clone()
+                        for c in ctors_copy {
+                            if c.param_types.len() == args.len() {
+                                let ok_hint = true
+                                for pi in 0..args.len() {
+                                    let pk = pool.exprs[args[pi].raw.to_u64()].kind
+                                    if pk is .Lambda { .. } || pk is .MethodRef { .. } {
+                                        if c.param_types[pi] is .Class { internal_name: pcn } {
+                                            if find_functional_sam(pcn, .None, fm, mut prog.symbols) is .None { ok_hint = false }
+                                        } else { ok_hint = false }
+                                    }
+                                }
+                                if ok_hint { ctor_hint_params = c.param_types.clone(); break }
+                            }
+                        }
+                    }
+                }
+            }
+            let saved_new_et = ctx.expected_type.clone()
+            let saved_new_eg = ctx.expected_gen_type.clone()
             let arg_types: Vec<javac.code.SemType> = []
-            for a in args { arg_types.push(check_expr(a, pool, units, fm, opts, mut ctx, mut prog, mut log)) }
+            for ai in 0..args.len() {
+                if ai < ctor_hint_params.len() {
+                    ctx.expected_type = .Some(ctor_hint_params[ai].clone())
+                } else {
+                    ctx.expected_type = .None
+                }
+                ctx.expected_gen_type = .None
+                arg_types.push(check_expr(args[ai], pool, units, fm, opts, mut ctx, mut prog, mut log))
+            }
+            ctx.expected_type = move saved_new_et
+            ctx.expected_gen_type = move saved_new_eg
 
             if anon_body is .Some(anon_decl_idx) {
                 // Synthesize anonymous subclass `Outer$1`, `Outer$2`, ...
@@ -1687,11 +1727,17 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
             base.with_array_dims(if total_dims > 0 { total_dims } else { 1 })
         }
         .ArrayInit { elems } => {
-            let elem_ty = javac.code.SemType.object()
-            for i in 0..elems.len() {
-                let t = check_expr(elems[i], pool, units, fm, opts, mut ctx, mut prog, mut log)
-                if i == 0 { elem_ty = move t }
+            let elem_ty = match ctx.expected_type {
+                .Some(et) => et.array_element() ?? javac.code.SemType.object()
+                .None => javac.code.SemType.object()
             }
+            let saved_et = ctx.expected_type.clone()
+            for i in 0..elems.len() {
+                ctx.expected_type = .Some(elem_ty.clone())
+                let t = check_expr(elems[i], pool, units, fm, opts, mut ctx, mut prog, mut log)
+                if i == 0 && (saved_et is .None) { elem_ty = move t }
+            }
+            ctx.expected_type = move saved_et
             elem_ty.with_array_dims(1)
         }
         .SwitchExpr { selector, cases } => check_switch(selector, cases, true, node.span, pool, units, fm, opts, mut ctx, mut prog, mut log)

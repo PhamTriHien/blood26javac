@@ -1,0 +1,422 @@
+namespace vm.exec
+
+// Signed arbitrary-precision integer represented in little-endian base 10^9 limbs.
+// Invariant: if limbs is empty, sign == 0; otherwise sign is 1 or -1 and last limb != 0.
+struct BigInt {
+    sign: i32
+    limbs: Vec<u64>
+}
+
+priv fn bi_base() -> u64 { 1_000_000_000u64 }
+
+priv fn bi_normalize(sign: i32, limbs: [u64]) -> BigInt {
+    let ls: Vec<u64> = []
+    for x in limbs { ls.push(x) }
+    while !ls.is_empty() && ls[ls.len() - 1] == 0 {
+        let _ = ls.pop() ?? 0u64
+    }
+    if ls.is_empty() {
+        BigInt { sign: 0, limbs: [] }
+    } else {
+        BigInt { sign: if sign < 0 { -1 } else { 1 }, limbs: move ls }
+    }
+}
+
+priv fn bi_from_u64(val: u64, neg: bool) -> BigInt {
+    if val == 0 { return BigInt { sign: 0, limbs: [] } }
+    let limbs: Vec<u64> = []
+    let v = val
+    let base = bi_base()
+    while v > 0 {
+        limbs.push(v % base)
+        v = v / base
+    }
+    bi_normalize(if neg { -1 } else { 1 }, limbs)
+}
+
+priv fn bi_from_i64(val: i64) -> BigInt {
+    if val == 0i64 { return BigInt { sign: 0, limbs: [] } }
+    if val < 0i64 {
+        let mag: u64 = (0u64).wrapping_sub(val.to_u64())
+        bi_from_u64(mag, true)
+    } else {
+        bi_from_u64(val.to_u64(), false)
+    }
+}
+
+priv fn bi_parse_decimal(text: str) -> Option<BigInt> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let neg = false
+    let start: u64 = 0
+    let first = s.byte(0)
+    if first == '-' {
+        neg = true
+        start = 1
+    } else if first == '+' {
+        start = 1
+    }
+    if start >= s.len() { return .None }
+    let limbs: Vec<u64> = []
+    let end = s.len()
+    while end > start {
+        let chunk_start = if end - start >= 9 { end - 9 } else { start }
+        let acc: u64 = 0
+        for i in chunk_start..end {
+            let b = s.byte(i)
+            if b < '0' || b > '9' { return .None }
+            acc = acc * 10u64 + (b - '0').to_u64()
+        }
+        limbs.push(acc)
+        end = chunk_start
+    }
+    .Some(bi_normalize(if neg { -1 } else { 1 }, limbs))
+}
+
+priv fn bi_to_decimal(bi: BigInt) -> str {
+    if bi.sign == 0 || bi.limbs.is_empty() { return "0" }
+    let out = std.bytes.Bytes.new()
+    if bi.sign < 0 { out.push_byte('-') }
+    let i = bi.limbs.len()
+    while i > 0 {
+        i -= 1
+        let d = std.text.show(bi.limbs[i])
+        if i + 1 < bi.limbs.len() {
+            let pad = if d.len() < 9 { 9 - d.len() } else { 0 }
+            for _ in 0..pad { out.push_byte('0') }
+        }
+        out.push_str(d)
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn bi_cmp_mag(a: [u64], b: [u64]) -> i32 {
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}
+
+priv fn bi_cmp(a: BigInt, b: BigInt) -> i32 {
+    if a.sign < b.sign { return -1 }
+    if a.sign > b.sign { return 1 }
+    if a.sign == 0 { return 0 }
+    let mc = bi_cmp_mag(a.limbs, b.limbs)
+    if a.sign > 0 { mc } else { -mc }
+}
+
+priv fn bi_add_mag(a: [u64], b: [u64]) -> Vec<u64> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<u64> = []
+    let carry: u64 = 0
+    let base = bi_base()
+    for i in 0..n {
+        let av = if i < a.len() { a[i] } else { 0u64 }
+        let bv = if i < b.len() { b[i] } else { 0u64 }
+        let s = av + bv + carry
+        if s >= base {
+            out.push(s - base)
+            carry = 1u64
+        } else {
+            out.push(s)
+            carry = 0u64
+        }
+    }
+    if carry > 0 { out.push(carry) }
+    out
+}
+
+// Assumes |a| >= |b|.
+priv fn bi_sub_mag(a: [u64], b: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let borrow: u64 = 0
+    let base = bi_base()
+    for i in 0..a.len() {
+        let av = a[i]
+        let bv = (if i < b.len() { b[i] } else { 0u64 }) + borrow
+        if av >= bv {
+            out.push(av - bv)
+            borrow = 0u64
+        } else {
+            out.push(av + base - bv)
+            borrow = 1u64
+        }
+    }
+    out
+}
+
+priv fn bi_add(a: BigInt, b: BigInt) -> BigInt {
+    if a.sign == 0 { return BigInt { sign: b.sign, limbs: b.limbs.clone() } }
+    if b.sign == 0 { return BigInt { sign: a.sign, limbs: a.limbs.clone() } }
+    if a.sign == b.sign {
+        return bi_normalize(a.sign, bi_add_mag(a.limbs, b.limbs))
+    }
+    let mc = bi_cmp_mag(a.limbs, b.limbs)
+    if mc == 0 { return BigInt { sign: 0, limbs: [] } }
+    if mc > 0 {
+        bi_normalize(a.sign, bi_sub_mag(a.limbs, b.limbs))
+    } else {
+        bi_normalize(b.sign, bi_sub_mag(b.limbs, a.limbs))
+    }
+}
+
+priv fn bi_neg(a: BigInt) -> BigInt {
+    if a.sign == 0 { BigInt { sign: 0, limbs: [] } } else { BigInt { sign: -a.sign, limbs: a.limbs.clone() } }
+}
+
+priv fn bi_sub(a: BigInt, b: BigInt) -> BigInt {
+    bi_add(a, bi_neg(b))
+}
+
+priv fn bi_mul(a: BigInt, b: BigInt) -> BigInt {
+    if a.sign == 0 || b.sign == 0 { return BigInt { sign: 0, limbs: [] } }
+    let base = bi_base()
+    let out: Vec<u64> = []
+    for _ in 0..(a.limbs.len() + b.limbs.len()) {
+        out.push(0u64)
+    }
+    for i in 0..a.limbs.len() {
+        let carry: u64 = 0
+        for j in 0..b.limbs.len() {
+            // base = 10^9, max product + limb + carry < 10^18 + 2*10^9 < u64::MAX (~1.84e19)
+            let cur = out[i + j] + a.limbs[i] * b.limbs[j] + carry
+            out[i + j] = cur % base
+            carry = cur / base
+        }
+        let k = i + b.limbs.len()
+        while carry > 0 {
+            let cur = out[k] + carry
+            out[k] = cur % base
+            carry = cur / base
+            k += 1
+        }
+    }
+    bi_normalize(a.sign * b.sign, out)
+}
+
+priv fn bi_pow(base_val: BigInt, exp_in: i32) -> BigInt {
+    if exp_in <= 0 { return bi_from_u64(1u64, false) }
+    let b = BigInt { sign: base_val.sign, limbs: base_val.limbs.clone() }
+    let exp = exp_in
+    let res = bi_from_u64(1u64, false)
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            res = bi_mul(res, b)
+        }
+        exp = exp >> 1
+        if exp > 0 {
+            b = bi_mul(b, b)
+        }
+    }
+    res
+}
+
+// Convert non-negative magnitude to little-endian base 2^32 limbs.
+priv fn bi_mag_to_u32_le(limbs_in: [u64]) -> Vec<u32> {
+    let limbs: Vec<u64> = []
+    for x in limbs_in { limbs.push(x) }
+    let base = bi_base()
+    let shift: u64 = 1u64 << 32
+    let words: Vec<u32> = []
+    while !limbs.is_empty() {
+        let rem: u64 = 0
+        let i = limbs.len()
+        while i > 0 {
+            i -= 1
+            // rem < 2^32, base = 10^9, rem*base + limbs[i] < 4.3e18 < u64::MAX
+            let cur = rem * base + limbs[i]
+            limbs[i] = cur / shift
+            rem = cur % shift
+        }
+        words.push(rem.to_u32())
+        while !limbs.is_empty() && limbs[limbs.len() - 1] == 0 {
+            let _ = limbs.pop() ?? 0u64
+        }
+    }
+    words
+}
+
+priv fn bi_to_u64_wrap(bi: BigInt) -> u64 {
+    if bi.sign == 0 { return 0u64 }
+    let base = bi_base()
+    let acc: u64 = 0
+    let i = bi.limbs.len()
+    while i > 0 {
+        i -= 1
+        acc = acc.wrapping_mul(base).wrapping_add(bi.limbs[i])
+    }
+    if bi.sign < 0 { (0u64).wrapping_sub(acc) } else { acc }
+}
+
+priv fn bi_u32_bit_len(w: u32) -> i32 {
+    let n: i32 = 0
+    let v = w
+    while v > 0 {
+        n += 1
+        v = v >> 1
+    }
+    n
+}
+
+priv fn bi_bit_length(bi: BigInt) -> i32 {
+    if bi.sign == 0 { return 0 }
+    if bi.sign < 0 {
+        let one = bi_from_u64(1u64, false)
+        let mag_minus_one = bi_sub(BigInt { sign: 1, limbs: bi.limbs.clone() }, one)
+        return bi_bit_length(mag_minus_one)
+    }
+    let words = bi_mag_to_u32_le(bi.limbs)
+    if words.is_empty() { return 0 }
+    let top = words[words.len() - 1]
+    (words.len() - 1).to_i32() * 32 + bi_u32_bit_len(top)
+}
+
+priv fn bi_hash_code(bi: BigInt) -> i32 {
+    if bi.sign == 0 { return 0 }
+    let words = bi_mag_to_u32_le(bi.limbs)
+    let h: i32 = 0
+    let i = words.len()
+    while i > 0 {
+        i -= 1
+        h = jvm_iadd(jvm_imul(31, h), words[i].to_i32())
+    }
+    jvm_imul(h, bi.sign)
+}
+
+pub fn bigint_hash_from_str(dec: str) -> i32 {
+    if bi_parse_decimal(dec) is .Some(bi) { bi_hash_code(bi) } else { 0 }
+}
+
+pub fn Vm.read_bigint(vm: Vm, val: vm.runtime.JvmVal) -> Option<str> {
+    if val is .Ref { id } {
+        let idx = id.to_u64()
+        if idx < vm.heap.slots.len() {
+            if vm.heap.slots[idx] is .Obj { obj } {
+                if vm.loader.classes[obj.class_id.to_u64()].name == "java/math/BigInteger" {
+                    return .Some((obj.sb_buf ?? "0").clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Vm.alloc_bigint_str(mut vm: Vm, dec: str) -> u32 {
+    let cid = vm.loader.by_name.lookup("java/math/BigInteger") ?? 0
+    let oid = vm.heap.alloc_object(cid, [])
+    vm.heap.set_sb_buf(oid, dec.clone())
+    oid
+}
+
+priv fn read_bi(vm: Vm, val: vm.runtime.JvmVal) -> BigInt {
+    if vm.read_bigint(val) is .Some(s) {
+        return bi_parse_decimal(s) ?? BigInt { sign: 0, limbs: [] }
+    }
+    BigInt { sign: 0, limbs: [] }
+}
+
+pub fn Vm.exec_native_math(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    _desc: str,
+    args: Vec<vm.runtime.JvmVal>,
+    _ret_tag: u8,
+) -> (bool, Option<vm.runtime.JvmVal>) {
+    if owner != "java/math/BigInteger" { return (false, .None) }
+
+    if name == "valueOf" && !args.is_empty() {
+        let bi = bi_from_i64(args[0].as_long())
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(bi)) }))
+    }
+    if name == "<init>" && args.len() >= 2 {
+        if args[0] is .Ref { id: bid } {
+            let s = vm.val_to_str(args[1])
+            match bi_parse_decimal(s) {
+                .Some(bi) => { vm.heap.set_sb_buf(bid, bi_to_decimal(bi)); return (true, .None) }
+                .None => {
+                    vm.throw_named("java/lang/NumberFormatException", "For input string: \"${s}\"")
+                    return (true, .None)
+                }
+            }
+        }
+        return (true, .None)
+    }
+
+    if args.is_empty() { return (true, .Some(.Null)) }
+    let a = read_bi(vm, args[0])
+
+    if name == "add" && args.len() >= 2 {
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(bi_add(a, read_bi(vm, args[1])))) }))
+    }
+    if name == "subtract" && args.len() >= 2 {
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(bi_sub(a, read_bi(vm, args[1])))) }))
+    }
+    if name == "multiply" && args.len() >= 2 {
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(bi_mul(a, read_bi(vm, args[1])))) }))
+    }
+    if name == "negate" {
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(bi_neg(a))) }))
+    }
+    if name == "abs" {
+        let res = if a.sign < 0 { bi_neg(a) } else { a }
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(res)) }))
+    }
+    if name == "pow" && args.len() >= 2 {
+        let e = args[1].as_int()
+        if e < 0 {
+            vm.throw_named("java/lang/ArithmeticException", "Negative exponent")
+            return (true, .None)
+        }
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(bi_pow(a, e))) }))
+    }
+    if name == "min" && args.len() >= 2 {
+        let b = read_bi(vm, args[1])
+        let res = if bi_cmp(a, b) <= 0 { a } else { b }
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(res)) }))
+    }
+    if name == "max" && args.len() >= 2 {
+        let b = read_bi(vm, args[1])
+        let res = if bi_cmp(a, b) >= 0 { a } else { b }
+        return (true, .Some(.Ref { id: vm.alloc_bigint_str(bi_to_decimal(res)) }))
+    }
+    if name == "compareTo" && args.len() >= 2 {
+        return (true, .Some(.Int { v: bi_cmp(a, read_bi(vm, args[1])) }))
+    }
+    if name == "signum" {
+        return (true, .Some(.Int { v: a.sign }))
+    }
+    if name == "bitLength" {
+        return (true, .Some(.Int { v: bi_bit_length(a) }))
+    }
+    if name == "intValue" || name == "intValueExact" {
+        return (true, .Some(.Int { v: bi_to_u64_wrap(a).to_i32() }))
+    }
+    if name == "longValue" || name == "longValueExact" {
+        return (true, .Some(.Long { v: bi_to_u64_wrap(a).to_i64() }))
+    }
+    if name == "equals" && args.len() >= 2 {
+        let eq = match vm.read_bigint(args[1]) {
+            .Some(bs) => {
+                match bi_parse_decimal(bs) {
+                    .Some(b) => bi_cmp(a, b) == 0
+                    .None => false
+                }
+            }
+            .None => false
+        }
+        return (true, .Some(.Int { v: if eq { 1 } else { 0 } }))
+    }
+    if name == "hashCode" {
+        return (true, .Some(.Int { v: bi_hash_code(a) }))
+    }
+    if name == "toString" {
+        return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, bi_to_decimal(a), false) }))
+    }
+    (false, .None)
+}

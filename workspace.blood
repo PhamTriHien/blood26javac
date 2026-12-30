@@ -11,8 +11,12 @@ Workspace {
         "pkg/processing",
         "pkg/api",
         "pkg/main",
+        "pkg/vm_native",
         "pkg/vm_runtime",
         "pkg/vm_exec",
         "pkg/vm_main",
+        "pkg/vm_tools",
+        "pkg/bin_jar",
+        "pkg/bin_javap",
     ]
 }

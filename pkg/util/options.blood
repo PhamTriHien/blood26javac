@@ -10,6 +10,10 @@ pub struct Options {
     pub emit_ast: bool = false
     pub pretty_print: bool = false
     pub dump_bytecode: bool = false
+    pub vm_mode: str = "hotspot"
+    pub emit_parameters: bool = false
+    pub proc_mode: str = "full"
+    pub encoding: str = "UTF-8"
 }
 
 pub fn Options.default() -> Options {

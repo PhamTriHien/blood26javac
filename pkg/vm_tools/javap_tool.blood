@@ -1,0 +1,124 @@
+namespace vm.tools
+
+pub const JAVAP_VERSION_STRING: str = "blood26javap 26.3.0 (Pure-Blood Classfile Disassembler / Blood 0.0.26)"
+
+priv fn is_ascii_alpha_p(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn split_cp_p(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() { return out }
+    if raw.contains(";") {
+        for part in raw.split(";") {
+            let t = part.trim()
+            if !t.is_empty() { out.push(move t) }
+        }
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == ':' {
+            let is_drive = i == start + 1 && is_ascii_alpha_p(raw.byte(start)) && i + 1 < n && (raw.byte(i + 1) == '\\' || raw.byte(i + 1) == '/')
+            if !is_drive {
+                let seg = raw[start..i].trim()
+                if !seg.is_empty() { out.push(move seg) }
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    if start < n {
+        let tail = raw[start..n].trim()
+        if !tail.is_empty() { out.push(move tail) }
+    }
+    out
+}
+
+priv fn write_stdout_p(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_target_class_bytes(target: str, cp_entries: Vec<javac.file.ClasspathEntry>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if target.ends_with(".class") {
+        let b_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(target)?) } catch { std.sys.IoError { .. } => .None }
+        if b_opt is .Some(b) { return .Some(move b) }
+    }
+    let internal = target.replace(".", "/")
+    let rel = "$internal.class"
+    for ent in cp_entries {
+        match ent {
+            .Dir { path } => {
+                let full = std.path.join(path, rel)
+                let b_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { std.sys.IoError { .. } => .None }
+                if b_opt is .Some(b) { return .Some(move b) }
+            }
+            .Jar { archive, is_multi_release } => {
+                if javac.file.read_class_from_jar(archive, is_multi_release, internal, 26) is .Some(b) {
+                    return .Some(move b)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn run_javap_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cp_raw: Vec<str> = []
+    let targets: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--version" || a == "-version" { write_stdout_p("$JAVAP_VERSION_STRING\n"); return 0 }
+        else if a == "-h" || a == "--help" {
+            write_stdout_p("Usage: blood26javap [-v] [-c] [-p] [-cp <path>] <classfile-or-name...>\n")
+            return 0
+        } else if a == "-v" || a == "-verbose" || a == "-c" || a == "-p" || a == "-private" {
+            i += 1
+        } else if a == "-cp" || a == "-classpath" || a == "--class-path" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: $a requires path"); return 2 }
+            for e in split_cp_p(args[i + 1]) { cp_raw.push(e.clone()) }
+            i += 2
+        } else {
+            targets.push(a.clone())
+            i += 1
+        }
+    }
+    if targets.is_empty() {
+        std.sys.Stdio.eprintln("error: no classes specified")
+        return 2
+    }
+    if cp_raw.is_empty() { cp_raw.push(".") }
+    let entries = javac.file.open_classpath_entries(cp_raw)
+    let ok = true
+    for t in targets {
+        match read_target_class_bytes(t, entries) {
+            .Some(bytes) => {
+                let dump: Option<str> = try {
+                    let parsed = javac.jvm.read_binary_class(bytes)?
+                    .Some(javac.jvm.format_classfile_dump(parsed))
+                } catch {
+                    javac.jvm.ClassReadError { message } => {
+                        std.sys.Stdio.eprintln("error: failed to parse '$t': $message")
+                        .None
+                    }
+                }
+                match dump {
+                    .Some(txt) => write_stdout_p(txt)
+                    .None => { ok = false }
+                }
+            }
+            .None => {
+                std.sys.Stdio.eprintln("error: class not found: $t")
+                ok = false
+            }
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+pub fn javap_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run_javap_cli(std.os.args())
+}

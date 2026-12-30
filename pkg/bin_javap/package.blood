@@ -1,0 +1,6 @@
+Package {
+    name: "vm.javap"
+    version: "26.3.0"
+    entry: "vm.javap.main"
+    deps: [Dep { name: "vm.tools" }]
+}

@@ -1,0 +1,244 @@
+namespace vm.tools
+
+pub const JAR_VERSION_STRING: str = "blood26jar 26.3.0 (Pure-Blood JAR Tool / Blood 0.0.26)"
+
+priv struct JarInput {
+    entry_name: str
+    disk_path: str
+}
+
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0 { crc = (crc >> 1) ^ 0xEDB8_8320u32 }
+            else { crc = crc >> 1 }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn normalize_zip_path(p: str) -> str {
+    let s = p.replace("\\", "/")
+    while s.starts_with("./") { s = s[2..s.len()].clone() }
+    while s.starts_with("/") { s = s[1..s.len()].clone() }
+    s
+}
+
+priv fn collect_files_recursive(base_dir: str, rel_path: str, mut out: Vec<JarInput>) needs { std.sys.Fs } {
+    let full = if base_dir.is_empty() || base_dir == "." { rel_path.clone() } else if rel_path.is_empty() || rel_path == "." { base_dir.clone() } else { std.path.join(base_dir, rel_path) }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(full)?) } catch { std.sys.IoError { .. } => .None }
+    match entries_opt {
+        .Some(entries) => {
+            for ent in entries {
+                if ent.name == "." || ent.name == ".." { continue }
+                let child_rel = if rel_path.is_empty() || rel_path == "." { ent.name.clone() } else { "${rel_path}/${ent.name}" }
+                if ent.kind is .Dir {
+                    collect_files_recursive(base_dir, child_rel, mut out)
+                } else {
+                    let disk = if base_dir.is_empty() || base_dir == "." { child_rel.clone() } else { std.path.join(base_dir, child_rel) }
+                    out.push(JarInput { entry_name: normalize_zip_path(child_rel), disk_path: move disk })
+                }
+            }
+        }
+        .None => {
+            let ex = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+            if ex {
+                out.push(JarInput { entry_name: normalize_zip_path(rel_path), disk_path: move full })
+            }
+        }
+    }
+}
+
+priv struct CentralRec {
+    name: str
+    crc: u32
+    comp_size: u32
+    uncomp_size: u32
+    method: u16
+    local_offset: u32
+}
+
+priv fn write_zip_entry(name: str, data: [u8], mut out: std.bytes.Bytes, mut central: Vec<CentralRec>) {
+    let crc = crc32_ieee(data)
+    let uncomp_sz = data.len().to_u32()
+    let comp = std.compress.deflate.deflate(data)
+    let use_deflate = comp.len() < data.len()
+    let payload: [u8] = if use_deflate { comp } else { data }
+    let method: u16 = if use_deflate { 8 } else { 0 }
+    let comp_sz = payload.len().to_u32()
+    let local_off = out.len().to_u32()
+    let name_bytes = std.bytes.of_str(name)
+
+    // Local File Header
+    out.push_u32_le(0x0403_4B50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(method)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(crc)
+    out.push_u32_le(comp_sz)
+    out.push_u32_le(uncomp_sz)
+    out.push_u16_le(name_bytes.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_bytes(name_bytes)
+    out.push_bytes(payload)
+
+    central.push(CentralRec { name: name.clone(), crc, comp_size: comp_sz, uncomp_size: uncomp_sz, method, local_offset: local_off })
+}
+
+pub fn create_jar_from_inputs(jar_path: str, main_class: Option<str>, inputs: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let central: Vec<CentralRec> = []
+    let has_manifest = false
+    for pair in inputs {
+        if pair.0 == "META-INF/MANIFEST.MF" { has_manifest = true }
+    }
+    if !has_manifest {
+        let mf = std.bytes.Bytes.new()
+        mf.push_str("Manifest-Version: 1.0\r\nCreated-By: blood26jar 26.3.0\r\n")
+        if main_class is .Some(mc) {
+            mf.push_str("Main-Class: $mc\r\n")
+        }
+        mf.push_str("\r\n")
+        write_zip_entry("META-INF/MANIFEST.MF", mf.into_vec(), mut out, mut central)
+    }
+    for pair in inputs {
+        write_zip_entry(pair.0, pair.1, mut out, mut central)
+    }
+    let cd_start = out.len().to_u32()
+    for rec in central {
+        let nb = std.bytes.of_str(rec.name)
+        out.push_u32_le(0x0201_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(rec.method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(rec.crc)
+        out.push_u32_le(rec.comp_size)
+        out.push_u32_le(rec.uncomp_size)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(rec.local_offset)
+        out.push_bytes(nb)
+    }
+    let cd_size = out.len().to_u32() - cd_start
+    // End of Central Directory
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(central.len().to_u16())
+    out.push_u16_le(central.len().to_u16())
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_start)
+    out.push_u16_le(0u16)
+
+    let ok = try { std.sys.Fs.write(jar_path, out.into_vec())?; true } catch { std.sys.IoError { .. } => false }
+    if ok { .Ok(()) } else { .Err("cannot write JAR file '$jar_path'") }
+}
+
+priv fn write_stdout_jar(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn run_jar_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let mode: u8 = 0
+    let jar_file: Option<str> = .None
+    let main_class: Option<str> = .None
+    let items: Vec<JarInput> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--version" || a == "-version" { write_stdout_jar("$JAR_VERSION_STRING\n"); return 0 }
+        else if a == "--create" || a == "-c" || a == "cf" || a == "cfe" {
+            mode = 1
+            if a == "cf" && i + 1 < args.len() { jar_file = .Some(args[i + 1].clone()); i += 2 }
+            else if a == "cfe" && i + 2 < args.len() { jar_file = .Some(args[i + 1].clone()); main_class = .Some(args[i + 2].clone()); i += 3 }
+            else { i += 1 }
+        } else if a == "--list" || a == "-t" || a == "tf" {
+            mode = 2
+            if a == "tf" && i + 1 < args.len() { jar_file = .Some(args[i + 1].clone()); i += 2 }
+            else { i += 1 }
+        } else if a == "--extract" || a == "-x" || a == "xf" {
+            mode = 3
+            if a == "xf" && i + 1 < args.len() { jar_file = .Some(args[i + 1].clone()); i += 2 }
+            else { i += 1 }
+        } else if a == "--file" || a == "-f" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: $a requires path"); return 2 }
+            jar_file = .Some(args[i + 1].clone()); i += 2
+        } else if a == "--main-class" || a == "-e" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: $a requires class name"); return 2 }
+            main_class = .Some(args[i + 1].clone()); i += 2
+        } else if a == "-C" {
+            if i + 2 >= args.len() { std.sys.Stdio.eprintln("error: -C requires <dir> <path>"); return 2 }
+            collect_files_recursive(args[i + 1], args[i + 2], mut items)
+            i += 3
+        } else if a == "-h" || a == "--help" {
+            write_stdout_jar("Usage: blood26jar --create|--list|--extract --file <app.jar> [--main-class <Main>] [-C <dir> <path>...]\n")
+            return 0
+        } else {
+            collect_files_recursive("", a, mut items)
+            i += 1
+        }
+    }
+
+    let Some(jf) = jar_file else {
+        std.sys.Stdio.eprintln("error: missing --file <jar>")
+        return 2
+    }
+
+    if mode == 1 {
+        let pairs: Vec<(str, Vec<u8>)> = []
+        for it in items {
+            let b_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(it.disk_path)?) } catch { std.sys.IoError { .. } => .None }
+            if b_opt is .Some(bytes) {
+                pairs.push((it.entry_name.clone(), move bytes))
+            }
+        }
+        match create_jar_from_inputs(jf, main_class, pairs) {
+            .Ok(()) => 0
+            .Err(e) => { std.sys.Stdio.eprintln("error: $e"); 1 }
+        }
+    } else if mode == 2 {
+        let z = try { javac.file.ZipArchive.open_file_filtered(jf, "")? } catch {
+            javac.file.ZipError { message } => { std.sys.Stdio.eprintln("error: $message"); return 1 }
+        }
+        let out = std.bytes.Bytes.new()
+        for ename in z.entries.keys_view() { out.push_str(ename); out.push_byte('\n') }
+        write_stdout_jar(out.to_str() ?? "")
+        0
+    } else if mode == 3 {
+        let z = try { javac.file.ZipArchive.open_file_filtered(jf, "")? } catch {
+            javac.file.ZipError { message } => { std.sys.Stdio.eprintln("error: $message"); return 1 }
+        }
+        for ename in z.entries.keys_view() {
+            if ename.ends_with("/") {
+                let _ = try { std.sys.Fs.make_dir_all(ename)?; true } catch { std.sys.IoError { .. } => false }
+                continue
+            }
+            if z.read_entry_fs(ename) is .Some(bytes) {
+                let p_opt: Option<str> = try { .Some(std.path.parent(ename)?) } catch { std.NotFound { .. } => .None }
+                if p_opt is .Some(pd) {
+                    if !pd.is_empty() { let _ = try { std.sys.Fs.make_dir_all(pd)?; true } catch { std.sys.IoError { .. } => false } }
+                }
+                let _ = try { std.sys.Fs.write(ename, bytes)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        0
+    } else {
+        std.sys.Stdio.eprintln("error: specify --create, --list, or --extract")
+        2
+    }
+}
+
+pub fn jar_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run_jar_cli(std.os.args())
+}

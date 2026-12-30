@@ -1,55 +1,46 @@
 # blood26javac
 
-A native **Blood 0.0.26** port of the OpenJDK 26 Java compiler (`jdk.compiler` / `com.sun.tools.javac.*`) paired with a pure-Blood JVM runtime (`blood26java.exe`), structured as an acyclic **14-package Blood workspace** mirroring OpenJDK 26 (`openjdk/jdk26u`, pinned reference commit `baf63fbe`).
+A native **Blood 0.0.26** standalone JDK 26 toolchain mirroring OpenJDK 26 (`openjdk/jdk26u`, reference commit `baf63fbe`), structured as an acyclic **18-package Blood workspace** producing 4 native Windows x64 binaries with zero stock `java.exe` dependency:
 
-## Workspace Architecture (14 Packages — Phase 1 `v26.2.0`)
+- `blood26javac.exe` — Java 26 compiler (`javac.*`, `@argfile`, Gradle/Loom CLI flags, `--run --vm blood|hotspot`)
+- `blood26java.exe` — Pure-Blood JVM runtime (`vm.native`, `vm.runtime`, `vm.exec`, `vm.main`)
+- `blood26jar.exe` — Pure-Blood JAR archiver (`--create`, `--list`, `--extract`, `-e`, `-C`, DEFLATE + IEEE CRC-32)
+- `blood26javap.exe` — Pure-Blood classfile disassembler (`-v`, `-c`, `-p`, `-cp`)
 
-### Compiler (`javac.*`, 11 Packages)
+## Workspace Architecture (18 Packages — `v26.3.0`)
 
-| Package | Namespace | OpenJDK 26 Mirror | Implemented Capabilities |
-|---|---|---|---|
-| `pkg/util` | `javac.util` | `com.sun.tools.javac.util` | `Span` (`NO_FILE_ID`), `LineMap` (LF/CRLF/CR, UTF-8 scalar columns, BOM), `Names`, `Convert` (Modified UTF-8), `Options`, `Log` |
-| `pkg/code` | `javac.code` | `com.sun.tools.javac.code` | `Source` (34 features), `Target` (v45–v70), `Preview` (JEP 530), 64-bit `Flags`, `TypeTag`, `SemType`, JVMS §4.7.9.1 `Signature`, `SymbolTable` (`common_superclass`, binary metadata) |
-| `pkg/tree` | `javac.tree` | `com.sun.tools.javac.tree` | Flat arena `AstPool` (`JCTree`, `Synchronized`, `is_compact`, `empty_dims`, `package_annotations`), `dump_unit`, `Pretty` (`pretty_print_unit`) |
-| `pkg/parser` | `javac.parser` | `com.sun.tools.javac.parser` | `UnicodeReader` (JLS §3.3 `\uXXXX` + BOM), `Tokens`, `JavaTokenizer` (hex/trailing-dot floats, `0b`), `JavacParser` (`0xFF`, `gt_split` generics, `synchronized`, `yield (expr)`, `package-info`, JEP 456/511/512/513/530) |
-| `pkg/file` | `javac.file` | `com.sun.tools.javac.file` | Pure-Blood `ZipArchive` (ZIP64, EOCD validation, `open_jar_filtered`), JDK `lib/ct.sym` `.sig` indexer (`CtSymIndex`), `JavacFileManager` (ordered `-cp`, wildcards, Multi-Release JAR, JDK 8–26 `release` parsing) |
-| `pkg/jvm` | `javac.jvm` | `com.sun.tools.javac.jvm` | 203 `ByteCodes`, `ClassFile`, `ClassReader` (IEEE-754 `f32_from_bits`/`f64_from_bits`, CP 1–20, `ExceptionHandler`, `LineNumberTable`, `BootstrapMethods`, annotations), `PoolWriter`, `ClassWriter`, `Code` (`OP_WIDE`, hierarchy LUB `StackMapTable`), `Gen` (`FinalizerKind` unwinding, TWR `addSuppressed`, `Synchronized`, `multianewarray`, JEP 530 exactness checks) |
-| `pkg/comp` | `javac.comp` | `com.sun.tools.javac.comp` | Lazy `ClassReader` loader, `Infer` + `TransTypes` (overload-safe `ACC_BRIDGE`), `Flow` (branch `assigned_once` merge + `Synchronized`), `LambdaToMethod`, `Lower`, `Annotations` (external `@Retention(RUNTIME)`), JPMS `Module` compiler |
-| `pkg/model` | `javac.model` | `com.sun.tools.javac.model` | `ElementKind`, `TypeKind`, `TypeMirror`, `TypeElement`, `ExecutableElement`, `VariableElement`, `Elements`, `Types` (transitive interface BFS + array covariance) |
-| `pkg/processing` | `javac.processing` | `com.sun.tools.javac.processing` | JSR 269 `Filer`, `RoundEnvironment`, `AnnotationProcessor` multi-round compilation |
-| `pkg/api` | `javac.api` | `com.sun.tools.javac.{api,launcher}` | Programmatic `CompilationTask` (early exit on `--pretty`/`--emit-ast`) & JEP 330/458 `SourceLauncher` (unique temp dir + recursive cleanup) |
-| `pkg/main` | `javac.main` | `com.sun.tools.javac.main` | Native `blood26javac.exe` CLI (`-d`, `-cp`, `--system`, `--release`, `--enable-preview`, `--run`, `--pretty`, `--emit-ast`, `--dump-bytecode`) |
-
-### Pure-Blood JVM Runtime (`vm.*`, 3 Packages)
-
-| Package | Namespace | Implemented Capabilities |
+| Group | Packages | Highlights |
 |---|---|---|
-| `pkg/vm_runtime` | `vm.runtime` | `JvmVal`, `VmHeap` (objects, strings, `StringBuilder`, arrays, `multianewarray`, monitors, Mark-Sweep GC), `VmClassLoader` (`.class`/JAR loader, builtin `java.lang.*` incl. `Enum`/`Throwable` fields, assignability) |
-| `pkg/vm_exec` | `vm.exec` | Pure-Blood JVM bytecode interpreter (`invokedynamic` `StringConcatFactory` & `ObjectMethods`, exceptions/`addSuppressed`, `synchronized`, `wide`, `multianewarray`, enums, boxing, arrays, inherited builtin dispatch) |
-| `pkg/vm_main` | `vm.main` | Native `blood26java.exe` CLI (`-cp`, `-jar`, `--release`, `--gc-threshold`, `--gc-stats`, `--version`) |
+| Compiler (`javac.*`) | `util`, `code`, `tree`, `parser`, `file`, `jvm`, `comp`, `model`, `processing`, `api`, `main` | JLS §3.3, JEP 456/511/512/513/530, ZIP64 + `ct.sym` + MR-JAR, `ClassReader`/`ClassWriter`, `StackMapTable` LUB, `OP_WIDE`, TWR `addSuppressed`, `Synchronized`, `multianewarray`, multi-dim array initializers, compound assigns on narrow/boxed types, `@argfile`, in-process `--run --vm blood` |
+| Native Bridge | `vm.native` | Real Windows `kernel32.dll` `LoadLibraryA`/`GetProcAddress`/`FreeLibrary` FFI registry (`NativeLibraryRegistry`) |
+| JVM Runtime | `vm.runtime` | `JvmVal`, `VmHeap` (Mark-Sweep GC tracing objects/arrays/closures/maps/causes/atomics, re-entrant monitors + wait queues), `VmClassLoader` (`defineClass`, resource loading, 80+ `java.base` builtins), structural `verify_method_code`/`verify_class_bytes` bytecode verifier |
+| JVM Execution | `vm.exec` | Cooperative round-robin multi-threaded interpreter (`VmThread`, `wait`/`notify`/`notifyAll`, `sleep`/`join`/`yield`), full `invokedynamic` (`StringConcatFactory`, `ObjectMethods`, `LambdaMetafactory`), opcodes including `dup_x1/x2`, `dup2_x1/x2`, `frem`/`drem`, `jsr`/`ret`, real `StackTraceElement` traces with `Caused by:` chains, modularized `natives_lang.blood`, `natives_util.blood`, `natives_regex.blood`, and `natives_math.blood` (Reflection, `MethodHandles`, `Math`/`StrictMath`, arbitrary-precision `BigInteger`, `String`/`CharSequence`, regex with capture groups, Collections/`EnumSet`/`TreeMap`, `Stream`/`Collectors`, lazy `ServiceLoader`, `ResourceBundle`/`MessageFormat`, `Timer`/`UUID`/`Package`, `Optional`, `Random` LCG, `Base64`, `ByteBuffer`, `ZipFile`/ZipFS, `CRC32`, `MessageDigest` SHA-256/384/512, `Files`/`Paths`, `StringWriter`/`PrintWriter`, `Atomic*`, `ClassLoader`/`URLClassLoader`) |
+| CLI & Tools | `vm.main`, `vm.tools` | HotSpot drop-in flags (`-cp`, `-jar`, `-Dkey=val`, `-Xverify:all|none`, `-Xmx`/`-Xms`, `-ea`/`-da`, `--enable-preview`, `--gc-threshold`, `--gc-stats`), `blood26jar.exe`, `blood26javap.exe` |
+
+## Live Minecraft Fabric 26.4.1 Execution Milestone
+
+On pure-Blood `blood26java.exe` (zero `java.exe`), launching real `net.fabricmc.loader.impl.launch.server.FabricServerLauncher nogui` against Fabric Loader `0.20.1`, OW2 ASM `9.10.1`, SpongePowered Mixin `0.8.7`, and `minecraft-extracted_server.jar` (`26.4.1`) completes `LibClassifier`, `EntrypointPatch`/`BrandingPatch`, `ModDiscoverer`, Sat4j `ModSolver` (`BigInteger`), `ModResolver`, `ResultAnalyzer`, `FabricLoaderImpl.load()`, `FabricMixinBootstrap` (`Service=Knot/Fabric`), real ZipFS manifest loading, and enters **`net.minecraft.server.Main.main(Main.java:72)` → `net.minecraft.SharedConstants.<clinit>(SharedConstants.java:185)`**.
+With all 41 Minecraft server library JARs on `-cp` (49 JARs total), boot progresses into real Apache Log4j2 `Level.<clinit>` → `StatusLogger.<clinit>`. Full 3D Minecraft Client / production dedicated server tick loops still require the remaining OpenJDK `java.base` surface (`Properties`, `Unsafe`, `StackWalker`, Netty `Selector`/sockets) and LWJGL3/OpenGL/OpenAL JNI bindings.
 
 See [docs/PORT_MAP.md](docs/PORT_MAP.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details.
 
 ## Build, Test & Usage
 
 ```powershell
-# Typecheck, lint (0 findings), run all 36 workspace tests, and build both native binaries
 blood check --all-errors
 blood lint
 blood test
 blood build javac.main.main -o blood26javac.exe
 blood build vm.main.main -o blood26java.exe
+blood build vm.jar.main -o blood26jar.exe
+blood build vm.javap.main -o blood26javap.exe
 
-# Compile Java 26 source to JVM classfile v70.0 (default --release 26)
-.\blood26javac.exe -d out App.java
+# Compile with @argfile, package into a JAR, inspect, and execute purely on Blood
+.\blood26javac.exe @args.txt
+.\blood26jar.exe --create --file app.jar --main-class App -C out .
+.\blood26javap.exe -v -cp app.jar App
+.\blood26java.exe -Xverify:all -ea -Dapp.mode=prod --gc-stats -jar app.jar
 
-# Execute compiled bytecode directly on the pure-Blood JVM (zero java.exe dependency)
-.\blood26java.exe --gc-threshold 256 --gc-stats -cp out App
-
-# Compile and immediately execute on host HotSpot JVM (SourceLauncher, JEP 330/458)
-.\blood26javac.exe --run App.java -- arg1 arg2
-
-# Compile with JEP 530 preview features and inspect bytecode or pretty-printed AST
-.\blood26javac.exe --release 26 --enable-preview --dump-bytecode -d out Patterns.java
-.\blood26javac.exe --pretty App.java
+# Or compile and run in-process with zero external JDK process
+.\blood26javac.exe --run --vm blood App.java
 ```

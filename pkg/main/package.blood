@@ -1,6 +1,6 @@
 Package {
     name: "javac.main"
-    version: "26.2.0"
+    version: "26.3.0"
     entry: "javac.main.main"
     deps: [
         Dep { name: "javac.util" }
@@ -13,5 +13,8 @@ Package {
         Dep { name: "javac.model" }
         Dep { name: "javac.processing" }
         Dep { name: "javac.api" }
+        Dep { name: "vm.native", allow_ffi: true }
+        Dep { name: "vm.runtime" }
+        Dep { name: "vm.exec" }
     ]
 }

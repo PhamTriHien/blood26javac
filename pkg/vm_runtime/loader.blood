@@ -27,6 +27,7 @@ pub struct LoadedClass {
     pub interfaces: Vec<str>
     pub access_flags: u16
     pub source_file: Option<str>
+    pub origin_path: Option<str> = .None
     pub is_builtin: bool
     pub clinit_done: bool
     pub cp: Vec<javac.code.CpConst>
@@ -43,6 +44,8 @@ pub struct VmClassLoader {
     pub classes: Vec<LoadedClass>
     pub by_name: Map<str, u32>
     pub release: u16
+    pub verify_bytecode: bool = false
+    pub last_error: Option<str> = .None
 }
 
 priv fn make_builtin_class_fields(name: str, super_name: str, interfaces: Vec<str>, access_flags: u16, move instance_fields: Vec<LoadedField>) -> LoadedClass {
@@ -97,8 +100,8 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     register_builtin(mut loader, make_builtin_class("java/lang/Objects", "java/lang/Object", [], 0x0031))
     register_builtin(mut loader, make_builtin_class("java/util/Objects", "java/lang/Object", [], 0x0031))
     register_builtin(mut loader, make_builtin_class("java/util/Arrays", "java/lang/Object", [], 0x0021))
-    register_builtin(mut loader, make_builtin_class("java/util/ArrayList", "java/lang/Object", ["java/util/List", "java/lang/Iterable"], 0x0021))
-    register_builtin(mut loader, make_builtin_class("java/util/List", "java/lang/Object", ["java/lang/Iterable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/ArrayList", "java/lang/Object", ["java/util/List", "java/util/Collection", "java/lang/Iterable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/List", "java/lang/Object", ["java/util/Collection", "java/lang/Iterable"], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/lang/Iterable", "java/lang/Object", [], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/util/Iterator", "java/lang/Object", [], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/lang/AutoCloseable", "java/lang/Object", [], 0x0601))
@@ -107,12 +110,14 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     register_builtin(mut loader, make_builtin_class("java/lang/Comparable", "java/lang/Object", [], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/lang/CharSequence", "java/lang/Object", [], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/lang/Class", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Package", "java/lang/Object", [], 0x0021))
     register_builtin(mut loader, make_builtin_class_fields("java/lang/Enum", "java/lang/Object", ["java/lang/Comparable", "java/io/Serializable"], 0x0421, [
         LoadedField { name: "name", descriptor: "Ljava/lang/String;", access_flags: 0x0012, is_static: false, slot_idx: 0, constant_value: .None },
         LoadedField { name: "ordinal", descriptor: "I", access_flags: 0x0012, is_static: false, slot_idx: 1, constant_value: .None },
     ]))
     register_builtin(mut loader, make_builtin_class("java/lang/Record", "java/lang/Object", [], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/lang/Number", "java/lang/Object", ["java/io/Serializable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/math/BigInteger", "java/lang/Number", ["java/lang/Comparable"], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/Integer", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
     register_builtin(mut loader, make_builtin_class("java/lang/Long", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
     register_builtin(mut loader, make_builtin_class("java/lang/Float", "java/lang/Number", ["java/lang/Comparable"], 0x0031))
@@ -142,17 +147,178 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     register_builtin(mut loader, make_builtin_class("java/lang/NoSuchMethodError", "java/lang/Error", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/NoSuchFieldError", "java/lang/Error", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/MatchException", "java/lang/RuntimeException", [], 0x0031))
-    // Give Enum built-in instance fields: name (slot 0), ordinal (slot 1)
-    if loader.by_name.lookup("java/lang/Enum") is .Some(eid) {
-        let ei = eid.to_u64()
-        loader.classes[ei].instance_fields.push(LoadedField { name: "name", descriptor: "Ljava/lang/String;", access_flags: 0x0012, is_static: false, slot_idx: 0, constant_value: .None })
-        loader.classes[ei].instance_fields.push(LoadedField { name: "ordinal", descriptor: "I", access_flags: 0x0012, is_static: false, slot_idx: 1, constant_value: .None })
-    }
-    // Give Throwable built-in instance field: detailMessage (slot 0)
-    if loader.by_name.lookup("java/lang/Throwable") is .Some(tid) {
-        let ti = tid.to_u64()
-        loader.classes[ti].instance_fields.push(LoadedField { name: "detailMessage", descriptor: "Ljava/lang/String;", access_flags: 0x0002, is_static: false, slot_idx: 0, constant_value: .None })
-    }
+    register_builtin(mut loader, make_builtin_class("java/lang/IllegalStateException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/ClassNotFoundException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/NoSuchMethodException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/NoSuchFieldException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/InterruptedException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/IOException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/FileNotFoundException", "java/io/IOException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/VerifyError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/StringBuffer", "java/lang/Object", ["java/io/Serializable", "java/lang/CharSequence"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Runtime", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/StrictMath", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Thread", "java/lang/Object", ["java/lang/Runnable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/ThreadLocal", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/ClassLoader", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/security/SecureClassLoader", "java/lang/ClassLoader", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/net/URLClassLoader", "java/security/SecureClassLoader", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/StackTraceElement", "java/lang/Object", ["java/io/Serializable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/reflect/Field", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/reflect/Method", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/reflect/Constructor", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/Runnable", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/Callable", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/Comparator", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/Collection", "java/lang/Object", ["java/lang/Iterable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/Set", "java/lang/Object", ["java/util/Collection", "java/lang/Iterable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/Map", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/SortedMap", "java/lang/Object", ["java/util/Map"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/NavigableMap", "java/lang/Object", ["java/util/SortedMap", "java/util/Map"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/AbstractMap", "java/lang/Object", ["java/util/Map"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/TreeMap", "java/util/AbstractMap", ["java/util/NavigableMap", "java/util/SortedMap", "java/util/Map"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/IdentityHashMap", "java/util/AbstractMap", ["java/util/Map"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ConcurrentMap", "java/lang/Object", ["java/util/Map"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/Map$$Entry", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/AbstractMap$$SimpleEntry", "java/lang/Object", ["java/util/Map$$Entry"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/AbstractCollection", "java/lang/Object", ["java/util/Collection", "java/lang/Iterable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/AbstractList", "java/util/AbstractCollection", ["java/util/List", "java/util/Collection", "java/lang/Iterable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/AbstractSet", "java/util/AbstractCollection", ["java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/SortedSet", "java/lang/Object", ["java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/NavigableSet", "java/lang/Object", ["java/util/SortedSet", "java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/TreeSet", "java/util/AbstractSet", ["java/util/NavigableSet", "java/util/SortedSet", "java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/Queue", "java/lang/Object", ["java/util/Collection", "java/lang/Iterable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/Deque", "java/lang/Object", ["java/util/Queue", "java/util/Collection", "java/lang/Iterable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/OptionalInt", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/OptionalLong", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/OptionalDouble", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/zip/ZipInputStream", "java/io/InputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/zip/ZipOutputStream", "java/io/OutputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/jar/JarInputStream", "java/util/zip/ZipInputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/LinkedList", "java/lang/Object", ["java/util/List", "java/util/Collection", "java/lang/Iterable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/HashMap", "java/lang/Object", ["java/util/Map"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/LinkedHashMap", "java/util/HashMap", ["java/util/Map"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/EnumMap", "java/lang/Object", ["java/util/Map"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ConcurrentHashMap", "java/lang/Object", ["java/util/Map"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/HashSet", "java/lang/Object", ["java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/LinkedHashSet", "java/util/HashSet", ["java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/EnumSet", "java/lang/Object", ["java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/ArrayDeque", "java/lang/Object", ["java/util/Collection", "java/lang/Iterable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/Collections", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/Optional", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/Random", "java/lang/Object", ["java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/UUID", "java/lang/Object", ["java/io/Serializable", "java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/Properties", "java/util/HashMap", ["java/util/Map"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/Base64", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/Base64$$Encoder", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/Base64$$Decoder", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/StringJoiner", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/Timer", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/TimerTask", "java/lang/Object", ["java/lang/Runnable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/atomic/AtomicInteger", "java/lang/Number", ["java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/atomic/AtomicLong", "java/lang/Number", ["java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/atomic/AtomicBoolean", "java/lang/Object", ["java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/atomic/AtomicReference", "java/lang/Object", ["java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/Future", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ForkJoinTask", "java/lang/Object", ["java/util/concurrent/Future", "java/io/Serializable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/RecursiveTask", "java/util/concurrent/ForkJoinTask", ["java/util/concurrent/Future"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/RecursiveAction", "java/util/concurrent/ForkJoinTask", ["java/util/concurrent/Future"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ForkJoinPool", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/TimeUnit", "java/lang/Enum", [], 0x4031))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/TimeoutException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ExecutionException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/DirectoryStream", "java/lang/Object", ["java/lang/Iterable", "java/lang/AutoCloseable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/FileVisitOption", "java/lang/Enum", [], 0x4031))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/FileVisitResult", "java/lang/Enum", [], 0x4031))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/FileVisitor", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/SimpleFileVisitor", "java/lang/Object", ["java/nio/file/FileVisitor"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/attribute/BasicFileAttributes", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/attribute/FileAttribute", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/function/Function", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/function/Predicate", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/function/Consumer", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/function/Supplier", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/function/BiFunction", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/function/BiConsumer", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/io/File", "java/lang/Object", ["java/io/Serializable", "java/lang/Comparable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/InputStream", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/io/OutputStream", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/io/FileInputStream", "java/io/InputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/FileOutputStream", "java/io/OutputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/ByteArrayInputStream", "java/io/InputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/ByteArrayOutputStream", "java/io/OutputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/InputStreamReader", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/BufferedReader", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/DataInputStream", "java/io/InputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/DataOutputStream", "java/io/OutputStream", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/nio/ByteBuffer", "java/lang/Object", ["java/lang/Comparable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/ByteOrder", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/nio/charset/Charset", "java/lang/Object", ["java/lang/Comparable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/charset/StandardCharsets", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/Path", "java/lang/Object", ["java/lang/Comparable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/Paths", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/Files", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/zip/ZipFile", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/zip/ZipEntry", "java/lang/Object", ["java/lang/Cloneable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/zip/CRC32", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/zip/Deflater", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/zip/Inflater", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/security/MessageDigest", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/security/ProtectionDomain", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/security/CodeSource", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/time/Instant", "java/lang/Object", ["java/io/Serializable", "java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/time/Duration", "java/lang/Object", ["java/io/Serializable", "java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/time/LocalDate", "java/lang/Object", ["java/io/Serializable", "java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/net/URI", "java/lang/Object", ["java/io/Serializable", "java/lang/Comparable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/net/URL", "java/lang/Object", ["java/io/Serializable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/net/URLConnection", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/net/JarURLConnection", "java/net/URLConnection", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/net/MalformedURLException", "java/io/IOException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/net/URISyntaxException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/regex/Pattern", "java/lang/Object", ["java/io/Serializable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/regex/Matcher", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/invoke/MethodHandles", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/invoke/MethodHandles$$Lookup", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/invoke/MethodType", "java/lang/Object", ["java/io/Serializable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/invoke/MethodHandle", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/Locale", "java/lang/Object", ["java/lang/Cloneable", "java/io/Serializable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/StringTokenizer", "java/lang/Object", ["java/util/Enumeration"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/Enumeration", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/ServiceLoader", "java/lang/Object", ["java/lang/Iterable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/ServiceConfigurationError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/ResourceBundle", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/MissingResourceException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/text/MessageFormat", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/stream/Stream", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/stream/Collector", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/stream/Collectors", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/jar/JarFile", "java/util/zip/ZipFile", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/jar/JarEntry", "java/util/zip/ZipEntry", ["java/lang/Cloneable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/jar/Manifest", "java/lang/Object", ["java/lang/Cloneable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/jar/Attributes", "java/util/HashMap", ["java/util/Map", "java/lang/Cloneable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/jar/Attributes$$Name", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/LinkOption", "java/lang/Enum", ["java/nio/file/OpenOption"], 0x4031))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/OpenOption", "java/lang/Object", [], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/StandardOpenOption", "java/lang/Enum", ["java/nio/file/OpenOption"], 0x4031))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/FileSystem", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/FileSystems", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/FileSystemNotFoundException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/FileSystemAlreadyExistsException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/nio/file/NoSuchFileException", "java/io/IOException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/zip/ZipError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/Reader", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/io/Writer", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/io/BufferedWriter", "java/io/Writer", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/StringWriter", "java/io/Writer", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/PrintWriter", "java/io/Writer", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/io/StringReader", "java/io/Reader", ["java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/InstantiationException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/IllegalAccessException", "java/lang/Exception", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/NumberFormatException", "java/lang/IllegalArgumentException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/SecurityException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/LinkageError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/UnsatisfiedLinkError", "java/lang/LinkageError", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/ClassLoader$$ParallelCapable", "java/lang/Object", [], 0x0601))
     // Give boxed wrapper classes a single `value` instance field at slot 0
     let boxes: Vec<(str, str)> = [
         ("java/lang/Integer", "I"),
@@ -172,7 +338,7 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     loader
 }
 
-priv fn read_raw_class(loader: VmClassLoader, internal_name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+priv fn read_raw_class(loader: VmClassLoader, internal_name: str) -> Option<(Vec<u8>, str)> needs { std.sys.Fs } {
     let rel = "$internal_name.class"
     for ent in loader.classpath {
         match ent {
@@ -184,11 +350,12 @@ priv fn read_raw_class(loader: VmClassLoader, internal_name: str) -> Option<Vec<
                 } catch {
                     std.sys.IoError { .. } => .None
                 }
-                if got is .Some(bytes) { return .Some(move bytes) }
+                if got is .Some(bytes) { return .Some((move bytes, path.clone())) }
             }
             .Jar { archive, is_multi_release } => {
                 if javac.file.read_class_from_jar(archive, is_multi_release, internal_name, loader.release) is .Some(bytes) {
-                    return .Some(move bytes)
+                    let jp = (archive.file_path ?? "").clone()
+                    return .Some((move bytes, jp))
                 }
             }
         }
@@ -215,6 +382,11 @@ pub fn VmClassLoader.load_class_bytes(mut loader: VmClassLoader, bytes: [u8]) ->
             for sf in sup_fields {
                 inst_fields.push(sf.clone())
             }
+        }
+    }
+    for ifc in bc.interfaces {
+        if !ifc.is_empty() && loader.by_name.lookup(ifc) is .None {
+            let _ = loader.load_class(ifc)
         }
     }
 
@@ -271,9 +443,7 @@ pub fn VmClassLoader.load_class_bytes(mut loader: VmClassLoader, bytes: [u8]) ->
         })
     }
 
-    let id = loader.classes.len().to_u32()
-    loader.by_name.insert(bc.this_class.clone(), id)
-    loader.classes.push(LoadedClass {
+    let lc = LoadedClass {
         name: bc.this_class.clone(),
         super_name: bc.super_class.clone(),
         interfaces: bc.interfaces.clone(),
@@ -288,21 +458,140 @@ pub fn VmClassLoader.load_class_bytes(mut loader: VmClassLoader, bytes: [u8]) ->
         static_vals: move stat_vals,
         methods: move methods,
         runtime_annotations: bc.runtime_annotations.clone(),
-    })
+    }
+    if loader.verify_bytecode {
+        match verify_loaded_class(lc) {
+            .Ok(()) => ()
+            .Err(err) => {
+                loader.last_error = .Some(move err)
+                return .None
+            }
+        }
+    }
+    let id = loader.classes.len().to_u32()
+    loader.by_name.insert(bc.this_class.clone(), id)
+    loader.classes.push(move lc)
     .Some(id)
+}
+
+pub fn VmClassLoader.define_class_bytes(mut loader: VmClassLoader, expected_name: Option<str>, bytes: [u8]) -> Result<u32, str> needs { std.sys.Fs } {
+    if loader.verify_bytecode {
+        match verify_class_bytes(bytes) {
+            .Ok(()) => ()
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    match loader.load_class_bytes(bytes) {
+        .Some(cid) => {
+            if expected_name is .Some(want) {
+                let norm = want.replace(".", "/")
+                let got = loader.classes[cid.to_u64()].name
+                if !norm.is_empty() && got != norm {
+                    loader.by_name.insert(norm, cid)
+                }
+            }
+            .Ok(cid)
+        }
+        .None => .Err((loader.last_error ?? "ClassFormatError: failed to define class").clone())
+    }
+}
+
+pub fn VmClassLoader.find_resource_bytes(loader: VmClassLoader, resource_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let rel = if resource_path.starts_with("/") { resource_path[1..resource_path.len()].clone() } else { resource_path.clone() }
+    for ent in loader.classpath {
+        match ent {
+            .Dir { path } => {
+                let full = std.path.join(path, rel)
+                let got: Option<Vec<u8>> = try {
+                    let b = std.sys.Fs.read(full)?
+                    .Some(move b)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if got is .Some(bytes) { return .Some(move bytes) }
+            }
+            .Jar { archive, .. } => {
+                if archive.read_entry_fs(rel) is .Some(bytes) {
+                    return .Some(move bytes)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn VmClassLoader.find_all_resources(loader: VmClassLoader, resource_path: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let rel = if resource_path.starts_with("/") { resource_path[1..resource_path.len()].clone() } else { resource_path.clone() }
+    let out: Vec<(str, Vec<u8>)> = []
+    for ent in loader.classpath {
+        match ent {
+            .Dir { path } => {
+                let full = std.path.join(path, rel)
+                let got: Option<Vec<u8>> = try {
+                    let b = std.sys.Fs.read(full)?
+                    .Some(move b)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if got is .Some(bytes) {
+                    out.push(("file:///$full", move bytes))
+                }
+            }
+            .Jar { archive, .. } => {
+                if archive.read_entry_fs(rel) is .Some(bytes) {
+                    let jp = (archive.file_path ?? "").clone()
+                    out.push(("jar:file:///$jp!/$rel", move bytes))
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn VmClassLoader.load_class(mut loader: VmClassLoader, internal_name: str) -> Option<u32> needs { std.sys.Fs } {
     if loader.by_name.lookup(internal_name) is .Some(existing) {
         return .Some(existing)
     }
-    if read_raw_class(loader, internal_name) is .Some(bytes) {
-        return loader.load_class_bytes(bytes)
+    if read_raw_class(loader, internal_name) is .Some((bytes, origin)) {
+        if loader.load_class_bytes(bytes) is .Some(cid) {
+            if !origin.is_empty() {
+                loader.classes[cid.to_u64()].origin_path = .Some(move origin)
+            }
+            return .Some(cid)
+        }
     }
     .None
 }
 
+pub fn VmClassLoader.add_classpath_path(mut loader: VmClassLoader, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let norm = if path.starts_with("file:///") { path[8..path.len()].clone().replace("/", "\\") }
+        else if path.starts_with("file:/") { path[6..path.len()].clone().replace("/", "\\") }
+        else { path.clone() }
+    for ent in loader.classpath {
+        match ent {
+            .Dir { path: dp } => if dp == norm { return }
+            .Jar { archive, .. } => if (archive.file_path ?? "") == norm { return }
+        }
+    }
+    let lower = norm.lower()
+    if lower.ends_with(".jar") || lower.ends_with(".zip") {
+        let z_opt: Option<javac.file.ZipArchive> = try {
+            .Some(javac.file.ZipArchive.open_file_filtered(norm, "")?)
+        } catch {
+            javac.file.ZipError { .. } => .None
+        }
+        if z_opt is .Some(z) {
+            let is_mr = javac.file.is_multi_release_jar(z)
+            loader.classpath.push(.Jar { archive: move z, is_multi_release: is_mr })
+        }
+    } else {
+        loader.classpath.push(.Dir { path: norm })
+    }
+}
+
 pub fn VmClassLoader.find_method(loader: VmClassLoader, class_id: u32, name: str, desc: str) -> Option<(u32, u64)> {
+    let ifc_queue: Vec<str> = []
     let cur = class_id
     let d: u32 = 0
     while d < 64 {
@@ -312,11 +601,34 @@ pub fn VmClassLoader.find_method(loader: VmClassLoader, class_id: u32, name: str
                 return .Some((cur, i))
             }
         }
+        for ifc in cls.interfaces {
+            ifc_queue.push(ifc.clone())
+        }
         if cls.super_name.is_empty() { break }
         let Some(next) = loader.by_name.lookup(cls.super_name) else { break }
         if next == cur { break }
         cur = next
         d += 1
+    }
+    // Fallback: BFS over implemented interfaces & super-interfaces for concrete default/static methods.
+    let visited: Set<str> = Set.new()
+    let qi: u64 = 0
+    while qi < ifc_queue.len() && qi < 128 {
+        let iname = ifc_queue[qi].clone()
+        qi += 1
+        if visited.contains(iname) { continue }
+        let _ = visited.insert(iname.clone())
+        let Some(icid) = loader.by_name.lookup(iname) else { continue }
+        let icls = loader.classes[icid.to_u64()]
+        for i in 0..icls.methods.len() {
+            let m = icls.methods[i]
+            if m.name == name && m.descriptor == desc && (m.access_flags & 0x0400u16) == 0 && !m.code.is_empty() {
+                return .Some((icid, i))
+            }
+        }
+        for super_ifc in icls.interfaces {
+            if !visited.contains(super_ifc) { ifc_queue.push(super_ifc.clone()) }
+        }
     }
     .None
 }
@@ -355,7 +667,19 @@ pub fn VmClassLoader.is_assignable_to(loader: VmClassLoader, sub_name: str, targ
     if target_name == "java/lang/Object" || sub_name == target_name { return true }
     if sub_name.starts_with("[") {
         if target_name == "java/lang/Cloneable" || target_name == "java/io/Serializable" { return true }
-        return sub_name == target_name
+        if sub_name == target_name { return true }
+        // Handle covariant reference array casts like [LMyEnum; -> [Ljava/lang/Enum;
+        if target_name.starts_with("[L") && target_name.ends_with(";") && sub_name.starts_with("[L") && sub_name.ends_with(";") {
+            let sub_e = sub_name[2 .. sub_name.len() - 1].clone()
+            let tgt_e = target_name[2 .. target_name.len() - 1].clone()
+            return loader.is_assignable_to(sub_e, tgt_e)
+        }
+        if target_name.starts_with("[") && sub_name.starts_with("[[") {
+            let sub_e = sub_name[1 .. sub_name.len()].clone()
+            let tgt_e = target_name[1 .. target_name.len()].clone()
+            return loader.is_assignable_to(sub_e, tgt_e)
+        }
+        return false
     }
     let work: Vec<str> = [sub_name.clone()]
     let visited: Set<str> = Set.new()

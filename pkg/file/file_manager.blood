@@ -185,9 +185,13 @@ priv fn find_ct_sym_path(system_jdk: Option<str>, target_release: u16) -> Option
     if ok { .Some(move ct) } else { .None }
 }
 
-priv fn push_jar_entry(mut entries: Vec<ClasspathEntry>, path: str) needs { std.sys.Fs } {
+priv fn push_jar_entry_mode(mut entries: Vec<ClasspathEntry>, path: str, classes_only: bool) needs { std.sys.Fs } {
     let parsed: Option<ZipArchive> = try {
-        let z = ZipArchive.open_jar_filtered(path, ".class")?
+        let z = if classes_only {
+            ZipArchive.open_jar_filtered(path, ".class")?
+        } else {
+            ZipArchive.open_file_filtered(path, "")?
+        }
         .Some(move z)
     } catch {
         ZipError { .. } => .None
@@ -198,8 +202,7 @@ priv fn push_jar_entry(mut entries: Vec<ClasspathEntry>, path: str) needs { std.
     }
 }
 
-/// Expand a classpath list (supporting `dir/*` wildcards and preserving left-to-right order).
-pub fn open_classpath_entries(cp: Vec<str>) -> Vec<ClasspathEntry> needs { std.sys.Fs } {
+priv fn open_classpath_entries_mode(cp: Vec<str>, classes_only: bool) -> Vec<ClasspathEntry> needs { std.sys.Fs } {
     let entries: Vec<ClasspathEntry> = []
     for entry in cp {
         if entry == "*" || entry.ends_with("/*") || entry.ends_with("\\*") {
@@ -217,17 +220,27 @@ pub fn open_classpath_entries(cp: Vec<str>) -> Vec<ClasspathEntry> needs { std.s
             if items_opt is .Some(items) {
                 for it in items {
                     if is_archive_path(it.name) {
-                        push_jar_entry(mut entries, std.path.join(dir, it.name))
+                        push_jar_entry_mode(mut entries, std.path.join(dir, it.name), classes_only)
                     }
                 }
             }
         } else if is_archive_path(entry) {
-            push_jar_entry(mut entries, entry)
+            push_jar_entry_mode(mut entries, entry, classes_only)
         } else if !entry.is_empty() {
             entries.push(.Dir { path: entry.clone() })
         }
     }
     entries
+}
+
+/// Expand a classpath list (supporting `dir/*` wildcards and preserving left-to-right order).
+pub fn open_classpath_entries(cp: Vec<str>) -> Vec<ClasspathEntry> needs { std.sys.Fs } {
+    open_classpath_entries_mode(cp, true)
+}
+
+/// Expand a runtime classpath list keeping all JAR resources (`META-INF/services/*`, manifests, JSON, assets).
+pub fn open_runtime_classpath_entries(cp: Vec<str>) -> Vec<ClasspathEntry> needs { std.sys.Fs } {
+    open_classpath_entries_mode(cp, false)
 }
 
 /// Initialize a `JavacFileManager` from `Options`, automatically indexing JDK `lib/ct.sym`

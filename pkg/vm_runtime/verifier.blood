@@ -1,0 +1,222 @@
+namespace vm.runtime
+
+priv fn v_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+priv fn v_i16_be(bytes: [u8], at: u64) -> i32 {
+    v_u16_be(bytes, at).to_i16().to_i32()
+}
+
+priv fn v_i32_be(bytes: [u8], at: u64) -> i32 {
+    let u = (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+    u.to_i32()
+}
+
+priv fn check_target(pc: u64, rel: i64, code_len: u64, mname: str) -> Result<(), str> {
+    let target = pc.to_i64() + rel
+    if target < 0 || target.to_u64() >= code_len {
+        return .Err("VerifyError in $mname: branch target $target out of bounds [0, $code_len)")
+    }
+    .Ok(())
+}
+
+/// Real JVMS structural bytecode verifier for loaded class methods.
+pub fn verify_method_code(cls_name: str, m: LoadedMethod) -> Result<(), str> {
+    let code = m.code
+    let clen = code.len()
+    let mname = "$cls_name.${m.name}${m.descriptor}"
+    if clen == 0 {
+        if !m.handlers.is_empty() {
+            return .Err("VerifyError in $mname: empty code with exception handlers")
+        }
+        return .Ok(())
+    }
+    if clen > 65535 {
+        return .Err("VerifyError in $mname: code length $clen exceeds JVMS limit 65535")
+    }
+    for h in m.handlers {
+        let sp = h.start_pc.to_u64()
+        let ep = h.end_pc.to_u64()
+        let hp = h.handler_pc.to_u64()
+        if sp >= ep || ep > clen || hp >= clen {
+            return .Err("VerifyError in $mname: invalid exception handler [$sp, $ep) -> $hp (code_len=$clen)")
+        }
+    }
+
+    let pc: u64 = 0
+    while pc < clen {
+        let op = code[pc]
+        if op == 16 || op == 18 || op == 188 || (op >= 21 && op <= 25) || (op >= 54 && op <= 58) || op == 169 {
+            if pc + 2 > clen { return .Err("VerifyError in $mname: truncated opcode $op at pc=$pc") }
+            if (op >= 21 && op <= 25) || (op >= 54 && op <= 58) || op == 169 {
+                let slot = code[pc + 1].to_u16()
+                let need = if op == 22 || op == 24 || op == 55 || op == 57 { slot + 2 } else { slot + 1 }
+                if need > m.max_locals {
+                    return .Err("VerifyError in $mname: local slot $slot exceeds max_locals=${m.max_locals} at pc=$pc")
+                }
+            }
+            pc += 2
+        } else if op == 17 || op == 19 || op == 20 || op == 132 || (op >= 178 && op <= 184) || op == 187 || op == 189 || op == 192 || op == 193 {
+            if pc + 3 > clen { return .Err("VerifyError in $mname: truncated opcode $op at pc=$pc") }
+            if op == 132 {
+                let slot = code[pc + 1].to_u16()
+                if slot + 1 > m.max_locals {
+                    return .Err("VerifyError in $mname: iinc slot $slot exceeds max_locals=${m.max_locals} at pc=$pc")
+                }
+            }
+            pc += 3
+        } else if (op >= 153 && op <= 168) || op == 198 || op == 199 {
+            if pc + 3 > clen { return .Err("VerifyError in $mname: truncated branch opcode $op at pc=$pc") }
+            let rel = v_i16_be(code, pc + 1).to_i64()
+            match check_target(pc, rel, clen, mname) {
+                .Ok(()) => ()
+                .Err(e) => { return .Err(e) }
+            }
+            pc += 3
+        } else if op == 200 || op == 201 {
+            if pc + 5 > clen { return .Err("VerifyError in $mname: truncated wide branch $op at pc=$pc") }
+            let rel = v_i32_be(code, pc + 1).to_i64()
+            match check_target(pc, rel, clen, mname) {
+                .Ok(()) => ()
+                .Err(e) => { return .Err(e) }
+            }
+            pc += 5
+        } else if op == 185 || op == 186 {
+            if pc + 5 > clen { return .Err("VerifyError in $mname: truncated invoke opcode $op at pc=$pc") }
+            pc += 5
+        } else if op == 197 {
+            if pc + 4 > clen { return .Err("VerifyError in $mname: truncated multianewarray at pc=$pc") }
+            pc += 4
+        } else if op == 196 {
+            if pc + 2 > clen { return .Err("VerifyError in $mname: truncated wide at pc=$pc") }
+            let sub = code[pc + 1]
+            if sub == 132 {
+                if pc + 6 > clen { return .Err("VerifyError in $mname: truncated wide iinc at pc=$pc") }
+                let slot = v_u16_be(code, pc + 2)
+                if slot + 1 > m.max_locals {
+                    return .Err("VerifyError in $mname: wide iinc slot $slot exceeds max_locals=${m.max_locals}")
+                }
+                pc += 6
+            } else {
+                if pc + 4 > clen { return .Err("VerifyError in $mname: truncated wide op $sub at pc=$pc") }
+                let slot = v_u16_be(code, pc + 2)
+                let need = if sub == 22 || sub == 24 || sub == 55 || sub == 57 { slot + 2 } else { slot + 1 }
+                if need > m.max_locals {
+                    return .Err("VerifyError in $mname: wide slot $slot exceeds max_locals=${m.max_locals}")
+                }
+                pc += 4
+            }
+        } else if op == 170 {
+            let pad = (4 - ((pc + 1) % 4)) % 4
+            let base = pc + 1 + pad
+            if base + 12 > clen { return .Err("VerifyError in $mname: truncated tableswitch at pc=$pc") }
+            let def_rel = v_i32_be(code, base).to_i64()
+            let lo = v_i32_be(code, base + 4).to_i64()
+            let hi = v_i32_be(code, base + 8).to_i64()
+            if hi < lo { return .Err("VerifyError in $mname: tableswitch high < low at pc=$pc") }
+            let count = (hi - lo + 1).to_u64()
+            if base + 12 + count * 4 > clen { return .Err("VerifyError in $mname: truncated tableswitch table at pc=$pc") }
+            match check_target(pc, def_rel, clen, mname) {
+                .Ok(()) => ()
+                .Err(e) => { return .Err(e) }
+            }
+            for ti in 0..count {
+                let rel = v_i32_be(code, base + 12 + ti * 4).to_i64()
+                match check_target(pc, rel, clen, mname) {
+                    .Ok(()) => ()
+                    .Err(e) => { return .Err(e) }
+                }
+            }
+            pc = base + 12 + count * 4
+        } else if op == 171 {
+            let pad = (4 - ((pc + 1) % 4)) % 4
+            let base = pc + 1 + pad
+            if base + 8 > clen { return .Err("VerifyError in $mname: truncated lookupswitch at pc=$pc") }
+            let def_rel = v_i32_be(code, base).to_i64()
+            let npairs_i = v_i32_be(code, base + 4)
+            if npairs_i < 0 { return .Err("VerifyError in $mname: negative lookupswitch npairs at pc=$pc") }
+            let npairs = npairs_i.to_u64()
+            if base + 8 + npairs * 8 > clen { return .Err("VerifyError in $mname: truncated lookupswitch table at pc=$pc") }
+            match check_target(pc, def_rel, clen, mname) {
+                .Ok(()) => ()
+                .Err(e) => { return .Err(e) }
+            }
+            for pi in 0..npairs {
+                let rel = v_i32_be(code, base + 12 + pi * 8).to_i64()
+                match check_target(pc, rel, clen, mname) {
+                    .Ok(()) => ()
+                    .Err(e) => { return .Err(e) }
+                }
+            }
+            pc = base + 8 + npairs * 8
+        } else {
+            pc += 1
+        }
+    }
+    .Ok(())
+}
+
+pub fn verify_loaded_class(cls: LoadedClass) -> Result<(), str> {
+    if cls.name.is_empty() {
+        return .Err("VerifyError: class has empty name")
+    }
+    for m in cls.methods {
+        if !m.is_native && (m.access_flags & 0x0400u16) == 0 && !m.code.is_empty() {
+            match verify_method_code(cls.name, m) {
+                .Ok(()) => ()
+                .Err(e) => { return .Err(e) }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn verify_class_bytes(bytes: [u8]) -> Result<(), str> {
+    if bytes.len() < 10 {
+        return .Err("ClassFormatError: classfile shorter than 10 bytes")
+    }
+    let bc_res: Result<javac.code.BinaryClass, str> = try {
+        let bc = javac.jvm.read_binary_class(bytes)?
+        .Ok(move bc)
+    } catch {
+        javac.jvm.ClassReadError { message } => .Err("ClassFormatError: $message")
+    }
+    let bc = match bc_res {
+        .Ok(c) => c
+        .Err(e) => { return .Err(e) }
+    }
+    if bc.magic != javac.jvm.JAVA_MAGIC {
+        return .Err("ClassFormatError: bad magic header")
+    }
+    if bc.major_version < 45 || bc.major_version > 70 {
+        return .Err("UnsupportedClassVersionError: major=${bc.major_version}")
+    }
+    if bc.this_class.is_empty() {
+        return .Err("ClassFormatError: empty this_class")
+    }
+    for bm in bc.methods {
+        let handlers: Vec<javac.code.BinaryExceptionHandler> = bm.exception_handlers.clone()
+        let lm = LoadedMethod {
+            name: bm.name.clone(),
+            descriptor: bm.descriptor.clone(),
+            access_flags: bm.access_flags,
+            max_stack: bm.max_stack,
+            max_locals: bm.max_locals,
+            code: bm.code_bytes.clone(),
+            handlers: move handlers,
+            line_numbers: bm.line_numbers.clone(),
+            is_native: (bm.access_flags & 0x0100u16) != 0,
+        }
+        if !lm.is_native && (lm.access_flags & 0x0400u16) == 0 && !lm.code.is_empty() {
+            match verify_method_code(bc.this_class, lm) {
+                .Ok(()) => ()
+                .Err(e) => { return .Err(e) }
+            }
+        }
+    }
+    .Ok(())
+}

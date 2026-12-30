@@ -1,6 +1,6 @@
 namespace vm.main
 
-pub const VM_VERSION_STRING: str = "blood26java 26.2.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
+pub const VM_VERSION_STRING: str = "blood26java 26.3.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
 
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
@@ -37,6 +37,17 @@ priv fn split_cp(raw: str) -> Vec<str> {
     out
 }
 
+priv fn parse_mem_mb(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    let last = s.byte(s.len() - 1)
+    let mult: u64 = if last == 'g' || last == 'G' { 1024 }
+        else if last == 'm' || last == 'M' { 1 }
+        else { 1 }
+    let num_s = if last == 'g' || last == 'G' || last == 'm' || last == 'M' || last == 'k' || last == 'K' { s[0..(s.len() - 1)].clone() } else { s.clone() }
+    let v = std.num.parse_u64(num_s) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if last == 'k' || last == 'K' { (v + 1023) / 1024 } else { v * mult }
+}
+
 priv fn read_manifest_main_class(jar_path: str) -> Option<str> needs { std.sys.Fs } {
     let z = try {
         javac.file.ZipArchive.open_jar_filtered(jar_path, ".class")?
@@ -66,20 +77,33 @@ priv fn usage_text() -> str {
     Options:
       -cp, -classpath <path>   Classpath entries (.jar archives, dir/*, or directories)
       -jar <file.jar>          Execute Main-Class declared in META-INF/MANIFEST.MF
+      -D<key>=<value>          Set a JVM system property
+      -Xverify:all | --verify  Enable structural bytecode verifier on class load
+      -Xverify:none            Disable bytecode verifier
+      -Xmx<size>, -Xms<size>   Tune heap GC threshold (e.g. -Xmx512m, -Xmx2g)
+      -ea, -enableassertions   Enable Java assertions
+      -da, -disableassertions  Disable Java assertions
+      --enable-preview         Allow Java 26 preview classfiles (minor 65535)
+      --gc-threshold <N>       Override Mark-Sweep GC object threshold (min 256)
       --gc-stats               Print heap allocation, GC cycle, and instruction counts
       -version, --version      Print runtime version information
       -h, --help               Print this help message
     """
 }
 
-pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
     let cp_raw: Vec<str> = []
     let jar_file: Option<str> = .None
     let main_class: Option<str> = .None
     let prog_args: Vec<str> = []
+    let props: Map<str, str> = Map.new()
     let show_help = false
     let show_version = false
     let gc_stats = false
+    let verify_bc = false
+    let enable_assert = false
+    let gc_threshold: u64 = 4096
+    let step_limit: u64 = 50_000_000u64
 
     let i: u64 = 0
     while i < args.len() {
@@ -93,6 +117,44 @@ pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.s
             show_version = true; i += 1
         } else if a == "--gc-stats" {
             gc_stats = true; i += 1
+        } else if a == "--gc-threshold" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --gc-threshold requires an integer")
+                return 2
+            }
+            let tv = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if tv >= 256 { gc_threshold = tv }
+            i += 2
+        } else if a == "-Xverify:all" || a == "--verify" {
+            verify_bc = true; i += 1
+        } else if a == "-Xverify:none" {
+            verify_bc = false; i += 1
+        } else if a == "-ea" || a == "-enableassertions" {
+            enable_assert = true; i += 1
+        } else if a == "-da" || a == "-disableassertions" {
+            enable_assert = false; i += 1
+        } else if a == "--enable-preview" {
+            i += 1
+        } else if a.starts_with("-D") && a.len() > 2 {
+            let body = a[2..a.len()].clone()
+            let eq_opt: Option<u64> = try { .Some(body.find("=")?) } catch { std.NotFound { .. } => .None }
+            match eq_opt {
+                .Some(eq) => props.insert(body[0..eq].clone(), body[(eq + 1)..body.len()].clone())
+                .None => props.insert(move body, "")
+            }
+            i += 1
+        } else if a.starts_with("-Xmx") && a.len() > 4 {
+            let mb = parse_mem_mb(a[4..a.len()].clone())
+            if mb > 0 {
+                let scaled = mb * 64
+                if scaled > gc_threshold { gc_threshold = scaled }
+                step_limit = 500_000_000u64
+            }
+            i += 1
+        } else if a.starts_with("-Xms") && a.len() > 4 {
+            i += 1
+        } else if a.starts_with("-XX:") || a == "-server" {
+            i += 1
         } else if a == "-cp" || a == "-classpath" || a == "--class-path" {
             if i + 1 >= args.len() {
                 std.sys.Stdio.eprintln("error: $a requires a classpath argument")
@@ -135,10 +197,18 @@ pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.s
         .None => main_class ?? ""
     }
 
-    let entries = javac.file.open_classpath_entries(cp_raw)
-    let vm = vm.exec.Vm.new(move entries, 26, true, 4096)
+    let entries = javac.file.open_runtime_classpath_entries(cp_raw)
+    let vm = vm.exec.Vm.new(move entries, 26, true, gc_threshold)
+    vm.loader.verify_bytecode = verify_bc
+    vm.assertions_enabled = enable_assert
+    vm.step_limit = step_limit
+    props.for_each(|k, v| {
+        vm.sys_props.insert(k.clone(), v.clone())
+    })
     let res = vm.run_main(target_main.replace(".", "/"), prog_args)
-    if !res.stderr.is_empty() { std.sys.Stdio.eprintln(res.stderr) }
+    if res.uncaught_exception is .Some(exc) {
+        std.sys.Stdio.eprintln("Exception in thread \"main\" $exc")
+    }
     if gc_stats {
         std.sys.Stdio.eprintln("[blood26java] insns=${res.instructions_executed} allocs=${res.total_allocs} gc_runs=${res.gc_runs}")
     }
@@ -147,6 +217,8 @@ pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.s
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        run_vm_cli(std.os.args())
+        provide { vm.native.Kernel32 } {
+            run_vm_cli(std.os.args())
+        }
     }
 }

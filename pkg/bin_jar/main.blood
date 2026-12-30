@@ -1,0 +1,7 @@
+namespace vm.jar
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        vm.tools.run_jar_cli(std.os.args())
+    }
+}

@@ -1,0 +1,79 @@
+namespace vm.native
+
+pub extern service Kernel32 {
+    fn load_library_a(name: std.ffi.CStr) -> u64 = "LoadLibraryA"
+    fn get_proc_address(module_handle: u64, proc_name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn free_library(module_handle: u64) -> i32 = "FreeLibrary"
+}
+
+/// Real dynamic native library registry backed directly by Windows `kernel32.dll`.
+pub struct LibraryRegistry {
+    pub handles: Vec<u64>
+    pub by_path: Map<str, u64>
+}
+
+pub fn LibraryRegistry.new() -> LibraryRegistry {
+    LibraryRegistry {
+        handles: [],
+        by_path: Map.new(),
+    }
+}
+
+pub fn LibraryRegistry.load(mut reg: LibraryRegistry, path: str) -> Result<u64, str> needs { Kernel32 } {
+    if reg.by_path.lookup(path) is .Some(existing) {
+        return .Ok(existing)
+    }
+    let handle: Option<u64> = provide { std.mem.Arena } {
+        let c_opt: Option<std.ffi.CStr> = try {
+            let cs = std.ffi.CStr.from_str(path)?
+            .Some(cs)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        match c_opt {
+            .Some(cs) => {
+                let h = Kernel32.load_library_a(cs)
+                if h == 0u64 { .None } else { .Some(h) }
+            }
+            .None => .None
+        }
+    }
+    match handle {
+        .Some(h) => {
+            reg.handles.push(h)
+            reg.by_path.insert(path.clone(), h)
+            .Ok(h)
+        }
+        .None => .Err("failed to load native library '$path'")
+    }
+}
+
+pub fn LibraryRegistry.find_symbol(reg: LibraryRegistry, handle: u64, symbol: str) -> Option<u64> needs { Kernel32 } {
+    let _ = reg
+    if handle == 0u64 { return .None }
+    provide { std.mem.Arena } {
+        let c_opt: Option<std.ffi.CStr> = try {
+            let cs = std.ffi.CStr.from_str(symbol)?
+            .Some(cs)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        match c_opt {
+            .Some(cs) => {
+                let addr = Kernel32.get_proc_address(handle, cs)
+                if addr == 0u64 { .None } else { .Some(addr) }
+            }
+            .None => .None
+        }
+    }
+}
+
+pub fn LibraryRegistry.unload_all(mut reg: LibraryRegistry) needs { Kernel32 } {
+    for h in reg.handles {
+        if h != 0u64 {
+            let _ = Kernel32.free_library(h)
+        }
+    }
+    reg.handles.clear()
+    reg.by_path = Map.new()
+}

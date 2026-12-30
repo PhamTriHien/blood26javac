@@ -1,0 +1,7 @@
+namespace vm.javap
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        vm.tools.run_javap_cli(std.os.args())
+    }
+}

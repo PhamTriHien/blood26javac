@@ -1,0 +1,22 @@
+namespace vm.tools
+
+test "blood26jar round-trips JAR creation, listing, CRC-32, and reading via ZipArchive" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("b26jar")?
+        defer tmp.close_quiet()
+        let jar_path = std.path.join(tmp.path(), "demo.jar")
+        let payload = std.bytes.of_str("hello pure-blood jar payload!")
+        match create_jar_from_inputs(jar_path, .Some("demo.Main"), [("demo/hello.txt", payload.clone())]) {
+            .Ok(()) => ()
+            .Err(_) => assert false
+        }
+        let z = javac.file.ZipArchive.open_file_filtered(jar_path, "")?
+        assert z.entries.len() == 2
+        let mf = z.read_entry_fs("META-INF/MANIFEST.MF") ?? []
+        let mf_txt = std.text.from_utf8_lossy(mf)
+        assert mf_txt.contains("Main-Class: demo.Main")
+        let got = z.read_entry_fs("demo/hello.txt") ?? []
+        assert got.len() == payload.len()
+        assert std.text.from_utf8_lossy(got) == "hello pure-blood jar payload!"
+    }
+}

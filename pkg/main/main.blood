@@ -1,6 +1,6 @@
 namespace javac.main
 
-pub const VERSION_STRING: str = "blood26javac 26.2.0 (OpenJDK 26 port / Blood 0.0.26)"
+pub const VERSION_STRING: str = "blood26javac 26.3.0 (OpenJDK 26 port / Blood 0.0.26)"
 
 pub struct CliArgs {
     pub options: javac.util.Options
@@ -16,18 +16,67 @@ priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+priv fn split_argfile_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') { i += 1 }
+        if i >= n || line.byte(i) == '#' { break }
+        let buf = std.bytes.Bytes.new()
+        let quote: u8 = 0
+        while i < n {
+            let b = line.byte(i)
+            if quote != 0 {
+                if b == quote { quote = 0; i += 1 }
+                else if b == '\\' && i + 1 < n { i += 1; buf.push_byte(line.byte(i)); i += 1 }
+                else { buf.push_byte(b); i += 1 }
+            } else {
+                if b == ' ' || b == '\t' || b == '\r' { break }
+                else if b == '"' || b == '\'' { quote = b; i += 1 }
+                else { buf.push_byte(b); i += 1 }
+            }
+        }
+        let tok = buf.to_str() ?? ""
+        if !tok.is_empty() { out.push(move tok) }
+    }
+    out
+}
+
+pub fn expand_argfiles(args: Vec<str>, depth: u32) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if depth > 8 { return .Err("@argfile nesting exceeded limit (8)") }
+    let out: Vec<str> = []
+    for a in args {
+        if a.starts_with("@") && a.len() > 1 {
+            let path = a[1..a.len()].clone()
+            let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            let Some(txt) = txt_opt else { return .Err("cannot read @argfile '$path'") }
+            let nested: Vec<str> = []
+            for ln in txt.lines() {
+                for tok in split_argfile_line(ln) { nested.push(tok.clone()) }
+            }
+            match expand_argfiles(nested, depth + 1) {
+                .Ok(expanded) => { for e in expanded { out.push(e.clone()) } }
+                .Err(e) => { return .Err(e) }
+            }
+        } else {
+            out.push(a.clone())
+        }
+    }
+    .Ok(move out)
+}
+
 /// Split `-classpath` entries safely on both Windows (`;` and drive letters `C:\...`) and POSIX (`:`).
 pub fn split_classpath(raw: str) -> Vec<str> {
     let out: Vec<str> = []
-    if raw.is_empty() {
-        return out
-    }
+    if raw.is_empty() { return out }
     if raw.contains(";") {
         for part in raw.split(";") {
             let trimmed = part.trim()
-            if !trimmed.is_empty() {
-                out.push(move trimmed)
-            }
+            if !trimmed.is_empty() { out.push(move trimmed) }
         }
         return out
     }
@@ -42,9 +91,7 @@ pub fn split_classpath(raw: str) -> Vec<str> {
                 && (raw.byte(i + 1) == '\\' || raw.byte(i + 1) == '/')
             if !is_win_drive {
                 let seg = raw[start..i].trim()
-                if !seg.is_empty() {
-                    out.push(move seg)
-                }
+                if !seg.is_empty() { out.push(move seg) }
                 start = i + 1
             }
         }
@@ -52,11 +99,21 @@ pub fn split_classpath(raw: str) -> Vec<str> {
     }
     if start < n {
         let tail = raw[start..n].trim()
-        if !tail.is_empty() {
-            out.push(move tail)
-        }
+        if !tail.is_empty() { out.push(move tail) }
     }
     out
+}
+
+priv fn parse_rel_num(rel_str: str) -> Option<u16> {
+    let clean = if rel_str.starts_with("1.") && rel_str.len() > 2 { rel_str[2..rel_str.len()].clone() } else { rel_str.clone() }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(clean)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    match parsed {
+        .Some(v) => if v >= 8 && v <= 26 { .Some(v.to_u16()) } else { .None }
+        .None => .None
+    }
 }
 
 pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
@@ -71,113 +128,99 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
         let a = args[i]
         if a == "--" && run_mode {
             i += 1
-            while i < args.len() {
-                run_args.push(args[i].clone())
-                i += 1
-            }
+            while i < args.len() { run_args.push(args[i].clone()); i += 1 }
             break
         } else if a == "-h" || a == "-help" || a == "--help" {
-            show_help = true
-            i += 1
+            show_help = true; i += 1
         } else if a == "-version" || a == "--version" || a == "-V" {
-            show_version = true
-            i += 1
+            show_version = true; i += 1
         } else if a == "--enable-preview" {
-            opts.enable_preview = true
-            i += 1
+            opts.enable_preview = true; i += 1
         } else if a == "--emit-ast" {
-            opts.emit_ast = true
-            i += 1
+            opts.emit_ast = true; i += 1
         } else if a == "--pretty" {
-            opts.pretty_print = true
-            i += 1
+            opts.pretty_print = true; i += 1
         } else if a == "--dump-bytecode" {
-            opts.dump_bytecode = true
-            i += 1
+            opts.dump_bytecode = true; i += 1
         } else if a == "--run" {
-            run_mode = true
+            run_mode = true; i += 1
+        } else if a == "--vm" {
+            if i + 1 >= args.len() {
+                return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("--vm requires 'blood' or 'hotspot'") }
+            }
+            opts.vm_mode = args[i + 1].clone(); i += 2
+        } else if a == "-parameters" {
+            opts.emit_parameters = true; i += 1
+        } else if a == "-proc:none" || a == "-proc:only" || a == "-proc:full" {
+            opts.proc_mode = a[6..a.len()].clone(); i += 1
+        } else if a == "-nowarn" || a == "-verbose" || a == "-g" || a.starts_with("-g:") || a.starts_with("-Xlint") || a.starts_with("-Xmaxerrs") || a.starts_with("-Xmaxwarns") || a == "-implicit:none" || a == "-implicit:class" {
             i += 1
+        } else if a == "-encoding" {
+            if i + 1 >= args.len() {
+                return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("-encoding requires a charset name") }
+            }
+            opts.encoding = args[i + 1].clone(); i += 2
+        } else if a == "-sourcepath" || a == "--source-path" || a == "-s" || a == "-processorpath" || a == "--processor-path" {
+            if i + 1 >= args.len() {
+                return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("$a requires a path argument") }
+            }
+            i += 2
         } else if a == "-d" {
             if i + 1 >= args.len() {
                 return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("-d requires an output directory argument") }
             }
-            opts.output_dir = args[i + 1].clone()
-            i += 2
+            opts.output_dir = args[i + 1].clone(); i += 2
         } else if a == "-cp" || a == "-classpath" || a == "--class-path" {
             if i + 1 >= args.len() {
                 return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("$a requires a classpath argument") }
             }
-            for entry in split_classpath(args[i + 1]) {
-                opts.classpath.push(entry.clone())
-            }
+            for entry in split_classpath(args[i + 1]) { opts.classpath.push(entry.clone()) }
             i += 2
         } else if a == "--system" {
             if i + 1 >= args.len() {
                 return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("--system requires a JDK home directory") }
             }
-            opts.system_jdk = .Some(args[i + 1].clone())
-            i += 2
-        } else if a == "--release" {
+            opts.system_jdk = .Some(args[i + 1].clone()); i += 2
+        } else if a == "--release" || a == "-source" || a == "-target" {
             if i + 1 >= args.len() {
-                return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("--release requires a Java version (8..26)") }
+                return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("$a requires a Java version (8..26)") }
             }
-            let rel_str = args[i + 1]
-            let parsed_rel: Option<u64> = try {
-                let v = std.num.parse_u64(rel_str)?
-                .Some(v)
-            } catch {
-                std.Malformed { .. } => .None
-                std.Overflow { .. } => .None
-            }
-            match parsed_rel {
-                .Some(v) => {
-                    if v < 8 || v > 26 {
-                        return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("invalid --release '$rel_str' (supported: 8..26)") }
-                    }
-                    opts.release = v.to_u16()
-                }
+            match parse_rel_num(args[i + 1]) {
+                .Some(v) => { opts.release = v }
                 .None => {
-                    return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("invalid --release '$rel_str' (expected integer 8..26)") }
+                    return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("invalid $a '${args[i + 1]}' (supported: 8..26)") }
                 }
             }
             i += 2
         } else if a.starts_with("-") {
             return CliArgs { options: move opts, files: move files, show_help: false, show_version: false, error: .Some("unknown option '$a'") }
         } else {
-            files.push(a.clone())
-            i += 1
+            files.push(a.clone()); i += 1
         }
     }
-    CliArgs {
-        options: move opts,
-        files: move files,
-        run_mode,
-        run_args: move run_args,
-        show_help,
-        show_version,
-        error: .None,
-    }
+    CliArgs { options: move opts, files: move files, run_mode, run_args: move run_args, show_help, show_version, error: .None }
 }
 
 priv fn write_stdout(text: str) needs { std.sys.Stdio } {
-    let _ = try {
-        std.sys.Stdio.write_out(std.bytes.of_str(text))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn usage_text() -> str {
     """
-    Usage: blood26javac [options] <source files> [-- <program args>]
+    Usage: blood26javac [options] [@argfile] <source files> [-- <program args>]
     Options:
       -d <dir>                 Output directory for generated .class files
-      -cp, -classpath <path>   Classpath entries (.jar archives or class directories)
+      -cp, -classpath <path>   Classpath entries (.jar archives, dir/*, or directories)
+      -sourcepath <path>       Source path (accepted for Gradle/Loom compatibility)
+      -encoding <charset>      Source encoding (default: UTF-8)
+      -proc:{none,only,full}   Annotation processing mode
+      -parameters              Record formal parameter names
+      -source, -target <8..26> Alias for --release <8..26>
       --system <jdk_home>      Override JDK home used to locate lib/ct.sym and java
       --release <8..26>        Target Java release (default: 26, classfile v70.0)
       --enable-preview         Enable Java 26 preview features (JEP 530, minor 65535)
-      --run                    Compile and immediately launch on host JVM (SourceLauncher)
+      --run                    Compile and immediately launch
+      --vm <blood|hotspot>     Select runtime for --run (in-process pure-Blood JVM or host HotSpot)
       --emit-ast               Print parsed JCCompilationUnit tree
       --pretty                 Pretty-print reconstructed Java 26 source from AST
       --dump-bytecode          Disassemble emitted JVM classfiles via ClassReader
@@ -186,23 +229,64 @@ priv fn usage_text() -> str {
     """
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let parsed = parse_cli_args(args)
+priv fn run_in_process_blood(files: Vec<str>, run_args: Vec<str>, options: javac.util.Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+    let inputs: Vec<javac.api.SourceInput> = []
+    for p in files {
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let Some(src) = txt_opt else {
+            std.sys.Stdio.eprintln("error: cannot read source file '$p'")
+            return 1
+        }
+        inputs.push(javac.api.SourceInput { file_name: p.clone(), source: move src })
+    }
+    let task = javac.api.CompilationTask.new(inputs, options)
+    let res = task.call()
+    if !res.ok() || res.classes.is_empty() {
+        let diags = res.diagnostics_text()
+        if !diags.is_empty() { std.sys.Stdio.eprintln(diags) }
+        return 1
+    }
+    let cp_entries = javac.file.open_classpath_entries(options.classpath)
+    let vm = vm.exec.Vm.new(move cp_entries, options.release, true, 4096)
+    let first_base = javac.util.base_file_name(files[0])
+    let expected = if first_base.ends_with(".java") && first_base.len() > 5 { first_base[0..(first_base.len() - 5)].clone() } else { first_base }
+    let entry_cls = res.classes[0].internal_name.clone()
+    for c in res.classes {
+        if c.internal_name == expected || c.internal_name.ends_with("/$expected") { entry_cls = c.internal_name.clone() }
+        let _ = vm.loader.load_class_bytes(c.bytes)
+    }
+    let run_res = vm.run_main(entry_cls, run_args)
+    if !run_res.stderr.is_empty() { std.sys.Stdio.eprintln(run_res.stderr) }
+    run_res.exit_code
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, vm.native.Kernel32 } {
+    let expanded = match expand_argfiles(args, 0) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 2
+        }
+    }
+    let parsed = parse_cli_args(expanded)
     if parsed.error is .Some(msg) {
         std.sys.Stdio.eprintln("error: $msg")
         std.sys.Stdio.eprintln("use --help for usage")
         return 2
     }
-    if parsed.show_version {
-        write_stdout("$VERSION_STRING\n")
-        return 0
-    }
+    if parsed.show_version { write_stdout("$VERSION_STRING\n"); return 0 }
     if parsed.show_help || parsed.files.is_empty() {
         write_stdout(usage_text())
         return if parsed.show_help { 0 } else { 2 }
     }
 
     if parsed.run_mode {
+        if parsed.options.vm_mode == "blood" {
+            return run_in_process_blood(parsed.files, parsed.run_args, parsed.options)
+        }
         let lr = javac.api.launch_source_files(parsed.files, parsed.run_args, parsed.options)
         if !lr.diagnostics.is_empty() { std.sys.Stdio.eprintln(lr.diagnostics) }
         if !lr.stdout.is_empty() { write_stdout(lr.stdout) }
@@ -211,24 +295,18 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
 
     let res = compile_files_to_disk(parsed.files, parsed.options)
-    if !res.ast_dump.is_empty() {
-        write_stdout(res.ast_dump)
-    }
-    if !res.pretty_source.is_empty() {
-        write_stdout(res.pretty_source)
-    }
-    if !res.bytecode_dump.is_empty() {
-        write_stdout(res.bytecode_dump)
-    }
+    if !res.ast_dump.is_empty() { write_stdout(res.ast_dump) }
+    if !res.pretty_source.is_empty() { write_stdout(res.pretty_source) }
+    if !res.bytecode_dump.is_empty() { write_stdout(res.bytecode_dump) }
     let diags = res.diagnostics_text()
-    if !diags.is_empty() {
-        std.sys.Stdio.eprintln(diags)
-    }
+    if !diags.is_empty() { std.sys.Stdio.eprintln(diags) }
     if res.ok() { 0 } else { 1 }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        run_cli(std.os.args())
+        provide { vm.native.Kernel32 } {
+            run_cli(std.os.args())
+        }
     }
 }
