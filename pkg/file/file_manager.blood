@@ -1,0 +1,211 @@
+namespace javac.file
+
+/// Port of `com.sun.tools.javac.file.JavacFileManager` backing on-demand binary class loading
+/// from JDK `lib/ct.sym`, `-classpath` `.jar`/`.zip` archives, and class directories.
+pub struct JavacFileManager {
+    pub ctsym: Option<CtSymIndex>
+    pub jar_archives: Vec<ZipArchive>
+    pub class_dirs: Vec<str>
+}
+
+pub fn JavacFileManager.empty() -> JavacFileManager {
+    JavacFileManager {
+        ctsym: .None,
+        jar_archives: [],
+        class_dirs: [],
+    }
+}
+
+priv fn parse_jdk_major_from_release(jdk_home: str) -> u16 needs { std.sys.Fs } {
+    let rel_path = std.path.join(jdk_home, "release")
+    let text_opt: Option<str> = try {
+        let txt = std.sys.Fs.read_text(rel_path)?
+        .Some(move txt)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let Some(text) = text_opt else { return 0 }
+    for line in text.lines() {
+        if line.starts_with("JAVA_VERSION=\"") {
+            let start: u64 = 14
+            let end = start
+            while end < line.len() {
+                let b = line.byte(end)
+                if b >= '0' && b <= '9' {
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            if end > start {
+                let major: u64 = std.num.parse_u64(line[start..end]) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                return major.to_u16()
+            }
+        }
+    }
+    0
+}
+
+priv fn collect_jdk_homes(mut homes: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
+        if !jh.is_empty() {
+            homes.push(jh.clone())
+        }
+    }
+    let roots: Vec<str> = [
+        "C:\\Program Files\\Java",
+        "C:\\Program Files\\Eclipse Adoptium",
+        "C:\\Program Files\\Microsoft",
+        "/usr/lib/jvm",
+    ]
+    for root in roots {
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            let items = std.sys.Fs.list(root)?
+            .Some(move items)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if entries_opt is .Some(entries) {
+            for ent in entries {
+                if !ent.name.is_empty() {
+                    homes.push(std.path.join(root, ent.name))
+                }
+            }
+        }
+    }
+}
+
+priv fn find_ct_sym_path(system_jdk: Option<str>, target_release: u16) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if system_jdk is .Some(home) {
+        let explicit = std.path.join(home, "lib/ct.sym")
+        let ok = std.sys.Fs.exists(explicit) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Some(move explicit)
+        }
+        return .None
+    }
+
+    let homes: Vec<str> = []
+    collect_jdk_homes(mut homes)
+
+    let best_path: Option<str> = .None
+    let best_major: u16 = 0
+    for home in homes {
+        let ct = std.path.join(home, "lib/ct.sym")
+        let exists = std.sys.Fs.exists(ct) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            continue
+        }
+        let major = parse_jdk_major_from_release(home)
+        let better = if best_path is .None {
+            true
+        } else if best_major < target_release {
+            major > best_major
+        } else {
+            major >= target_release && major < best_major
+        }
+        if better {
+            best_major = major
+            best_path = .Some(move ct)
+        }
+    }
+    best_path
+}
+
+/// Initialize a `JavacFileManager` from `Options`, automatically indexing JDK `lib/ct.sym`
+/// and every `-classpath` `.jar` archive / directory.
+pub fn JavacFileManager.open(options: javac.util.Options) -> JavacFileManager needs { std.sys.Env, std.sys.Fs } {
+    let ctsym: Option<CtSymIndex> = .None
+    if find_ct_sym_path(options.system_jdk, options.release) is .Some(ct_path) {
+        ctsym = try {
+            let raw = std.sys.Fs.read(ct_path)?
+            let idx = CtSymIndex.from_bytes(move raw, options.release)?
+            .Some(move idx)
+        } catch {
+            std.sys.IoError { .. } => .None
+            ZipError { .. } => .None
+        }
+    }
+
+    let jars: Vec<ZipArchive> = []
+    let dirs: Vec<str> = []
+    for entry in options.classpath {
+        if entry.ends_with(".jar") || entry.ends_with(".zip") {
+            let parsed: Option<ZipArchive> = try {
+                let raw = std.sys.Fs.read(entry)?
+                let z = ZipArchive.parse(move raw)?
+                .Some(move z)
+            } catch {
+                std.sys.IoError { .. } => .None
+                ZipError { .. } => .None
+            }
+            if parsed is .Some(z) {
+                jars.push(move z)
+            }
+        } else if !entry.is_empty() {
+            dirs.push(entry.clone())
+        }
+    }
+
+    JavacFileManager {
+        ctsym: move ctsym,
+        jar_archives: move jars,
+        class_dirs: move dirs,
+    }
+}
+
+/// Load raw `.class` / `.sig` bytes for an internal class name (e.g. `java/math/BigInteger` or `com/app/Util`).
+pub fn JavacFileManager.read_class_bytes(fm: JavacFileManager, internal_name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let rel_class = "$internal_name.class"
+    // 1. User classpath directories first
+    for dir in fm.class_dirs {
+        let full = std.path.join(dir, rel_class)
+        let got: Option<Vec<u8>> = try {
+            let bytes = std.sys.Fs.read(full)?
+            .Some(move bytes)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if got is .Some(b) {
+            return .Some(move b)
+        }
+    }
+    // 2. User classpath JAR archives
+    for jar in fm.jar_archives {
+        if jar.read_entry(rel_class) is .Some(b) {
+            return .Some(move b)
+        }
+    }
+    // 3. JDK `lib/ct.sym` platform symbols
+    if fm.ctsym is .Some(ct) {
+        return ct.read_class_bytes(internal_name)
+    }
+    .None
+}
+
+pub fn JavacFileManager.has_binary_class(fm: JavacFileManager, internal_name: str) -> bool needs { std.sys.Fs } {
+    let rel_class = "$internal_name.class"
+    for dir in fm.class_dirs {
+        let full = std.path.join(dir, rel_class)
+        let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+        if exists { return true }
+    }
+    for jar in fm.jar_archives {
+        if jar.entries.contains(rel_class) { return true }
+    }
+    if fm.ctsym is .Some(ct) {
+        if ct.has_class(internal_name) { return true }
+    }
+    false
+}
+
+pub fn JavacFileManager.resolve_in_module(fm: JavacFileManager, module_name: str, simple_name: str) -> Option<str> {
+    if fm.ctsym is .Some(ct) {
+        return ct.resolve_in_module(module_name, simple_name)
+    }
+    .None
+}

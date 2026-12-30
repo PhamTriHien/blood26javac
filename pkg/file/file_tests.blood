@@ -1,0 +1,31 @@
+namespace javac.file
+
+test "JavacFileManager indexes real JDK lib/ct.sym and inflates .sig classfiles" {
+    provide { std.sys.Host } {
+        let fm = JavacFileManager.open(javac.util.Options.default())
+        if fm.ctsym is .None {
+            // Host without an installed JDK ct.sym still passes cleanly.
+            return
+        }
+        assert fm.has_binary_class("java/lang/String")
+        assert fm.has_binary_class("java/lang/IO")
+        assert fm.has_binary_class("java/math/BigInteger")
+        assert fm.has_binary_class("java/time/LocalDate")
+        assert fm.resolve_in_module("java.base", "BigInteger") == .Some("java/math/BigInteger")
+        assert fm.resolve_in_module("java.base", "IO") == .Some("java/lang/IO")
+
+        let Some(big_bytes) = fm.read_class_bytes("java/math/BigInteger") else {
+            assert false
+            return
+        }
+        assert big_bytes.len() > 64
+        assert big_bytes[0] == 0xCA && big_bytes[1] == 0xFE && big_bytes[2] == 0xBA && big_bytes[3] == 0xBE
+
+        let Some(io_bytes) = fm.read_class_bytes("java/lang/IO") else {
+            assert false
+            return
+        }
+        assert io_bytes.len() > 32
+        assert io_bytes[0] == 0xCA && io_bytes[1] == 0xFE && io_bytes[2] == 0xBA && io_bytes[3] == 0xBE
+    }
+}

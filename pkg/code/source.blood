@@ -1,0 +1,197 @@
+namespace javac.code
+
+/// Port of `com.sun.tools.javac.code.Source` from OpenJDK 26 (`openjdk/jdk26u`).
+@derive(Copy, Eq, Ord, Show)
+pub enum Source {
+    Jdk1_2
+    Jdk1_3
+    Jdk1_4
+    Jdk5
+    Jdk6
+    Jdk7
+    Jdk8
+    Jdk9
+    Jdk10
+    Jdk11
+    Jdk12
+    Jdk13
+    Jdk14
+    Jdk15
+    Jdk16
+    Jdk17
+    Jdk18
+    Jdk19
+    Jdk20
+    Jdk21
+    Jdk22
+    Jdk23
+    Jdk24
+    Jdk25
+    Jdk26
+}
+
+pub const SOURCE_MIN: Source = .Jdk8
+pub const SOURCE_DEFAULT: Source = .Jdk26
+
+pub fn Source.from_release(release: u16) -> Option<Source> {
+    match release {
+        8 => .Some(.Jdk8)
+        9 => .Some(.Jdk9)
+        10 => .Some(.Jdk10)
+        11 => .Some(.Jdk11)
+        12 => .Some(.Jdk12)
+        13 => .Some(.Jdk13)
+        14 => .Some(.Jdk14)
+        15 => .Some(.Jdk15)
+        16 => .Some(.Jdk16)
+        17 => .Some(.Jdk17)
+        18 => .Some(.Jdk18)
+        19 => .Some(.Jdk19)
+        20 => .Some(.Jdk20)
+        21 => .Some(.Jdk21)
+        22 => .Some(.Jdk22)
+        23 => .Some(.Jdk23)
+        24 => .Some(.Jdk24)
+        25 => .Some(.Jdk25)
+        26 => .Some(.Jdk26)
+        _ => .None
+    }
+}
+
+pub fn Source.lookup(name: str) -> Option<Source> {
+    match name {
+        "1.2" => .Some(.Jdk1_2)
+        "1.3" => .Some(.Jdk1_3)
+        "1.4" => .Some(.Jdk1_4)
+        "5" | "1.5" => .Some(.Jdk5)
+        "6" | "1.6" => .Some(.Jdk6)
+        "7" | "1.7" => .Some(.Jdk7)
+        "8" | "1.8" => .Some(.Jdk8)
+        "9" | "1.9" => .Some(.Jdk9)
+        "10" | "1.10" => .Some(.Jdk10)
+        "11" => .Some(.Jdk11)
+        "12" => .Some(.Jdk12)
+        "13" => .Some(.Jdk13)
+        "14" => .Some(.Jdk14)
+        "15" => .Some(.Jdk15)
+        "16" => .Some(.Jdk16)
+        "17" => .Some(.Jdk17)
+        "18" => .Some(.Jdk18)
+        "19" => .Some(.Jdk19)
+        "20" => .Some(.Jdk20)
+        "21" => .Some(.Jdk21)
+        "22" => .Some(.Jdk22)
+        "23" => .Some(.Jdk23)
+        "24" => .Some(.Jdk24)
+        "25" => .Some(.Jdk25)
+        "26" => .Some(.Jdk26)
+        _ => .None
+    }
+}
+
+pub fn Source.release_number(s: Source) -> u16 {
+    match s {
+        .Jdk1_2 => 2
+        .Jdk1_3 => 3
+        .Jdk1_4 => 4
+        .Jdk5 => 5
+        .Jdk6 => 6
+        .Jdk7 => 7
+        .Jdk8 => 8
+        .Jdk9 => 9
+        .Jdk10 => 10
+        .Jdk11 => 11
+        .Jdk12 => 12
+        .Jdk13 => 13
+        .Jdk14 => 14
+        .Jdk15 => 15
+        .Jdk16 => 16
+        .Jdk17 => 17
+        .Jdk18 => 18
+        .Jdk19 => 19
+        .Jdk20 => 20
+        .Jdk21 => 21
+        .Jdk22 => 22
+        .Jdk23 => 23
+        .Jdk24 => 24
+        .Jdk25 => 25
+        .Jdk26 => 26
+    }
+}
+
+pub fn Source.is_supported(s: Source) -> bool {
+    s >= SOURCE_MIN
+}
+
+/// Exact 34 language features from OpenJDK 26 `Source.Feature`.
+@derive(Copy, Eq, Show)
+pub enum Feature {
+    Modules
+    EffectivelyFinalVariablesInTryWithResources
+    DeprecationOnImport
+    PrivateSafeVarargs
+    DiamondWithAnonymousClassCreation
+    UnderscoreIdentifier
+    PrivateInterfaceMethods
+    LocalVariableTypeInference
+    VarSyntaxImplicitLambdas
+    ImportOnDemandObservablePackages
+    SwitchMultipleCaseLabels
+    SwitchRule
+    SwitchExpression
+    NoTargetAnnotationApplicability
+    TextBlocks
+    PatternMatchingInInstanceof
+    ReifiableTypesInstanceof
+    Records
+    SealedClasses
+    CaseNull
+    PatternSwitch
+    RedundantStrictfp
+    UnconditionalPatternInInstanceof
+    RecordPatterns
+    ImplicitClasses
+    WarnOnIllegalUtf8
+    UnnamedVariables
+    PrimitivePatterns
+    FlexibleConstructors
+    ModuleImports
+    JavaBaseTransitive
+    PrivateMembersInPermitsClause
+    ErasePolySigReturnType
+    CaptureMrefReturnType
+}
+
+pub fn Feature.min_level(f: Feature) -> Source {
+    match f {
+        .Modules | .EffectivelyFinalVariablesInTryWithResources | .PrivateSafeVarargs |
+        .DiamondWithAnonymousClassCreation | .PrivateInterfaceMethods => .Jdk9
+        .DeprecationOnImport | .UnderscoreIdentifier | .WarnOnIllegalUtf8 => SOURCE_MIN
+        .LocalVariableTypeInference => .Jdk10
+        .VarSyntaxImplicitLambdas => .Jdk11
+        .ImportOnDemandObservablePackages => .Jdk1_2
+        .SwitchMultipleCaseLabels | .SwitchRule | .SwitchExpression | .NoTargetAnnotationApplicability => .Jdk14
+        .TextBlocks => .Jdk15
+        .PatternMatchingInInstanceof | .ReifiableTypesInstanceof | .Records => .Jdk16
+        .SealedClasses | .RedundantStrictfp => .Jdk17
+        .PrivateMembersInPermitsClause => .Jdk19
+        .CaseNull | .PatternSwitch | .UnconditionalPatternInInstanceof | .RecordPatterns => .Jdk21
+        .UnnamedVariables => .Jdk22
+        .PrimitivePatterns => .Jdk23
+        .ErasePolySigReturnType => .Jdk24
+        .ImplicitClasses | .FlexibleConstructors | .ModuleImports | .JavaBaseTransitive => .Jdk25
+        .CaptureMrefReturnType => .Jdk26
+    }
+}
+
+pub fn Feature.max_level(f: Feature) -> Source {
+    match f {
+        .DeprecationOnImport | .UnderscoreIdentifier | .ImportOnDemandObservablePackages => .Jdk8
+        .WarnOnIllegalUtf8 => .Jdk21
+        _ => SOURCE_DEFAULT
+    }
+}
+
+pub fn Feature.allowed_in_source(f: Feature, s: Source) -> bool {
+    s >= f.min_level() && s <= f.max_level()
+}

@@ -1,0 +1,242 @@
+namespace javac.jvm
+
+/// Exact port of `com.sun.tools.javac.jvm.ByteCodes` from OpenJDK 26 (`openjdk/jdk26u`).
+pub const OP_NOP: u8 = 0
+pub const OP_ACONST_NULL: u8 = 1
+pub const OP_ICONST_M1: u8 = 2
+pub const OP_ICONST_0: u8 = 3
+pub const OP_ICONST_1: u8 = 4
+pub const OP_ICONST_2: u8 = 5
+pub const OP_ICONST_3: u8 = 6
+pub const OP_ICONST_4: u8 = 7
+pub const OP_ICONST_5: u8 = 8
+pub const OP_LCONST_0: u8 = 9
+pub const OP_LCONST_1: u8 = 10
+pub const OP_FCONST_0: u8 = 11
+pub const OP_FCONST_1: u8 = 12
+pub const OP_FCONST_2: u8 = 13
+pub const OP_DCONST_0: u8 = 14
+pub const OP_DCONST_1: u8 = 15
+pub const OP_BIPUSH: u8 = 16
+pub const OP_SIPUSH: u8 = 17
+pub const OP_LDC: u8 = 18
+pub const OP_LDC_W: u8 = 19
+pub const OP_LDC2_W: u8 = 20
+
+pub const OP_ILOAD: u8 = 21
+pub const OP_LLOAD: u8 = 22
+pub const OP_FLOAD: u8 = 23
+pub const OP_DLOAD: u8 = 24
+pub const OP_ALOAD: u8 = 25
+pub const OP_ILOAD_0: u8 = 26
+pub const OP_LLOAD_0: u8 = 30
+pub const OP_FLOAD_0: u8 = 34
+pub const OP_DLOAD_0: u8 = 38
+pub const OP_ALOAD_0: u8 = 42
+
+pub const OP_IALOAD: u8 = 46
+pub const OP_LALOAD: u8 = 47
+pub const OP_FALOAD: u8 = 48
+pub const OP_DALOAD: u8 = 49
+pub const OP_AALOAD: u8 = 50
+pub const OP_BALOAD: u8 = 51
+pub const OP_CALOAD: u8 = 52
+pub const OP_SALOAD: u8 = 53
+
+pub const OP_ISTORE: u8 = 54
+pub const OP_LSTORE: u8 = 55
+pub const OP_FSTORE: u8 = 56
+pub const OP_DSTORE: u8 = 57
+pub const OP_ASTORE: u8 = 58
+pub const OP_ISTORE_0: u8 = 59
+pub const OP_LSTORE_0: u8 = 63
+pub const OP_FSTORE_0: u8 = 67
+pub const OP_DSTORE_0: u8 = 71
+pub const OP_ASTORE_0: u8 = 75
+
+pub const OP_IASTORE: u8 = 79
+pub const OP_LASTORE: u8 = 80
+pub const OP_FASTORE: u8 = 81
+pub const OP_DASTORE: u8 = 82
+pub const OP_AASTORE: u8 = 83
+pub const OP_BASTORE: u8 = 84
+pub const OP_CASTORE: u8 = 85
+pub const OP_SASTORE: u8 = 86
+
+pub const OP_POP: u8 = 87
+pub const OP_POP2: u8 = 88
+pub const OP_DUP: u8 = 89
+pub const OP_DUP_X1: u8 = 90
+pub const OP_DUP_X2: u8 = 91
+pub const OP_DUP2: u8 = 92
+pub const OP_DUP2_X1: u8 = 93
+pub const OP_DUP2_X2: u8 = 94
+pub const OP_SWAP: u8 = 95
+
+pub const OP_IADD: u8 = 96
+pub const OP_LADD: u8 = 97
+pub const OP_FADD: u8 = 98
+pub const OP_DADD: u8 = 99
+pub const OP_ISUB: u8 = 100
+pub const OP_LSUB: u8 = 101
+pub const OP_FSUB: u8 = 102
+pub const OP_DSUB: u8 = 103
+pub const OP_IMUL: u8 = 104
+pub const OP_LMUL: u8 = 105
+pub const OP_FMUL: u8 = 106
+pub const OP_DMUL: u8 = 107
+pub const OP_IDIV: u8 = 108
+pub const OP_LDIV: u8 = 109
+pub const OP_FDIV: u8 = 110
+pub const OP_DDIV: u8 = 111
+pub const OP_IREM: u8 = 112
+pub const OP_LREM: u8 = 113
+pub const OP_FREM: u8 = 114
+pub const OP_DREM: u8 = 115
+pub const OP_INEG: u8 = 116
+pub const OP_LNEG: u8 = 117
+pub const OP_FNEG: u8 = 118
+pub const OP_DNEG: u8 = 119
+pub const OP_ISHL: u8 = 120
+pub const OP_LSHL: u8 = 121
+pub const OP_ISHR: u8 = 122
+pub const OP_LSHR: u8 = 123
+pub const OP_IUSHR: u8 = 124
+pub const OP_LUSHR: u8 = 125
+pub const OP_IAND: u8 = 126
+pub const OP_LAND: u8 = 127
+pub const OP_IOR: u8 = 128
+pub const OP_LOR: u8 = 129
+pub const OP_IXOR: u8 = 130
+pub const OP_LXOR: u8 = 131
+pub const OP_IINC: u8 = 132
+
+pub const OP_I2L: u8 = 133
+pub const OP_I2F: u8 = 134
+pub const OP_I2D: u8 = 135
+pub const OP_L2I: u8 = 136
+pub const OP_L2F: u8 = 137
+pub const OP_L2D: u8 = 138
+pub const OP_F2I: u8 = 139
+pub const OP_F2L: u8 = 140
+pub const OP_F2D: u8 = 141
+pub const OP_D2I: u8 = 142
+pub const OP_D2L: u8 = 143
+pub const OP_D2F: u8 = 144
+pub const OP_I2B: u8 = 145
+pub const OP_I2C: u8 = 146
+pub const OP_I2S: u8 = 147
+
+pub const OP_LCMP: u8 = 148
+pub const OP_FCMPL: u8 = 149
+pub const OP_FCMPG: u8 = 150
+pub const OP_DCMPL: u8 = 151
+pub const OP_DCMPG: u8 = 152
+
+pub const OP_IFEQ: u8 = 153
+pub const OP_IFNE: u8 = 154
+pub const OP_IFLT: u8 = 155
+pub const OP_IFGE: u8 = 156
+pub const OP_IFGT: u8 = 157
+pub const OP_IFLE: u8 = 158
+pub const OP_IF_ICMPEQ: u8 = 159
+pub const OP_IF_ICMPNE: u8 = 160
+pub const OP_IF_ICMPLT: u8 = 161
+pub const OP_IF_ICMPGE: u8 = 162
+pub const OP_IF_ICMPGT: u8 = 163
+pub const OP_IF_ICMPLE: u8 = 164
+pub const OP_IF_ACMPEQ: u8 = 165
+pub const OP_IF_ACMPNE: u8 = 166
+pub const OP_GOTO: u8 = 167
+pub const OP_JSR: u8 = 168
+pub const OP_RET: u8 = 169
+pub const OP_TABLESWITCH: u8 = 170
+pub const OP_LOOKUPSWITCH: u8 = 171
+
+pub const OP_IRETURN: u8 = 172
+pub const OP_LRETURN: u8 = 173
+pub const OP_FRETURN: u8 = 174
+pub const OP_DRETURN: u8 = 175
+pub const OP_ARETURN: u8 = 176
+pub const OP_RETURN: u8 = 177
+
+pub const OP_GETSTATIC: u8 = 178
+pub const OP_PUTSTATIC: u8 = 179
+pub const OP_GETFIELD: u8 = 180
+pub const OP_PUTFIELD: u8 = 181
+pub const OP_INVOKEVIRTUAL: u8 = 182
+pub const OP_INVOKESPECIAL: u8 = 183
+pub const OP_INVOKESTATIC: u8 = 184
+pub const OP_INVOKEINTERFACE: u8 = 185
+pub const OP_INVOKEDYNAMIC: u8 = 186
+pub const OP_NEW: u8 = 187
+pub const OP_NEWARRAY: u8 = 188
+pub const OP_ANEWARRAY: u8 = 189
+pub const OP_ARRAYLENGTH: u8 = 190
+pub const OP_ATHROW: u8 = 191
+pub const OP_CHECKCAST: u8 = 192
+pub const OP_INSTANCEOF: u8 = 193
+pub const OP_MONITORENTER: u8 = 194
+pub const OP_MONITOREXIT: u8 = 195
+pub const OP_WIDE: u8 = 196
+pub const OP_MULTIANEWARRAY: u8 = 197
+pub const OP_IFNULL: u8 = 198
+pub const OP_IFNONNULL: u8 = 199
+pub const OP_GOTO_W: u8 = 200
+pub const OP_JSR_W: u8 = 201
+pub const OP_BREAKPOINT: u8 = 202
+
+pub const BYTECODE_COUNT: u32 = 203
+
+pub fn opcode_name(op: u8) -> str {
+    match op {
+        0 => "nop", 1 => "aconst_null", 2 => "iconst_m1", 3 => "iconst_0", 4 => "iconst_1",
+        5 => "iconst_2", 6 => "iconst_3", 7 => "iconst_4", 8 => "iconst_5",
+        9 => "lconst_0", 10 => "lconst_1", 11 => "fconst_0", 12 => "fconst_1", 13 => "fconst_2",
+        14 => "dconst_0", 15 => "dconst_1", 16 => "bipush", 17 => "sipush",
+        18 => "ldc", 19 => "ldc_w", 20 => "ldc2_w",
+        21 => "iload", 22 => "lload", 23 => "fload", 24 => "dload", 25 => "aload",
+        26 => "iload_0", 27 => "iload_1", 28 => "iload_2", 29 => "iload_3",
+        30 => "lload_0", 31 => "lload_1", 32 => "lload_2", 33 => "lload_3",
+        34 => "fload_0", 35 => "fload_1", 36 => "fload_2", 37 => "fload_3",
+        38 => "dload_0", 39 => "dload_1", 40 => "dload_2", 41 => "dload_3",
+        42 => "aload_0", 43 => "aload_1", 44 => "aload_2", 45 => "aload_3",
+        46 => "iaload", 47 => "laload", 48 => "faload", 49 => "daload",
+        50 => "aaload", 51 => "baload", 52 => "caload", 53 => "saload",
+        54 => "istore", 55 => "lstore", 56 => "fstore", 57 => "dstore", 58 => "astore",
+        59 => "istore_0", 60 => "istore_1", 61 => "istore_2", 62 => "istore_3",
+        63 => "lstore_0", 64 => "lstore_1", 65 => "lstore_2", 66 => "lstore_3",
+        67 => "fstore_0", 68 => "fstore_1", 69 => "fstore_2", 70 => "fstore_3",
+        71 => "dstore_0", 72 => "dstore_1", 73 => "dstore_2", 74 => "dstore_3",
+        75 => "astore_0", 76 => "astore_1", 77 => "astore_2", 78 => "astore_3",
+        79 => "iastore", 80 => "lastore", 81 => "fastore", 82 => "dastore",
+        83 => "aastore", 84 => "bastore", 85 => "castore", 86 => "sastore",
+        87 => "pop", 88 => "pop2", 89 => "dup", 90 => "dup_x1", 91 => "dup_x2",
+        92 => "dup2", 95 => "swap",
+        96 => "iadd", 97 => "ladd", 98 => "fadd", 99 => "dadd",
+        100 => "isub", 101 => "lsub", 102 => "fsub", 103 => "dsub",
+        104 => "imul", 105 => "lmul", 106 => "fmul", 107 => "dmul",
+        108 => "idiv", 109 => "ldiv", 110 => "fdiv", 111 => "ddiv",
+        112 => "irem", 113 => "lrem", 114 => "frem", 115 => "drem",
+        116 => "ineg", 117 => "lneg", 118 => "fneg", 119 => "dneg",
+        120 => "ishl", 121 => "lshl", 122 => "ishr", 123 => "lshr",
+        124 => "iushr", 125 => "lushr", 126 => "iand", 127 => "land",
+        128 => "ior", 129 => "lor", 130 => "ixor", 131 => "lxor", 132 => "iinc",
+        133 => "i2l", 134 => "i2f", 135 => "i2d", 136 => "l2i", 137 => "l2f", 138 => "l2d",
+        139 => "f2i", 140 => "f2l", 141 => "f2d", 142 => "d2i", 143 => "d2l", 144 => "d2f",
+        145 => "i2b", 146 => "i2c", 147 => "i2s",
+        148 => "lcmp", 149 => "fcmpl", 150 => "fcmpg", 151 => "dcmpl", 152 => "dcmpg",
+        153 => "ifeq", 154 => "ifne", 155 => "iflt", 156 => "ifge", 157 => "ifgt", 158 => "ifle",
+        159 => "if_icmpeq", 160 => "if_icmpne", 161 => "if_icmplt", 162 => "if_icmpge",
+        163 => "if_icmpgt", 164 => "if_icmple", 165 => "if_acmpeq", 166 => "if_acmpne",
+        167 => "goto", 172 => "ireturn", 173 => "lreturn", 174 => "freturn",
+        175 => "dreturn", 176 => "areturn", 177 => "return",
+        178 => "getstatic", 179 => "putstatic", 180 => "getfield", 181 => "putfield",
+        182 => "invokevirtual", 183 => "invokespecial", 184 => "invokestatic",
+        185 => "invokeinterface", 186 => "invokedynamic", 187 => "new",
+        188 => "newarray", 189 => "anewarray", 190 => "arraylength", 191 => "athrow",
+        192 => "checkcast", 193 => "instanceof", 198 => "ifnull", 199 => "ifnonnull",
+        200 => "goto_w",
+        _ => "op_unknown"
+    }
+}

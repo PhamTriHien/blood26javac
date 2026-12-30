@@ -1,0 +1,282 @@
+namespace javac.jvm
+
+pub struct ClassReadError {
+    pub message: str
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { ClassReadError } {
+    r.u8() ?? { fail ClassReadError { message: "unexpected EOF reading u8" } }
+}
+
+priv fn read_u16(mut r: std.bytes.Reader) -> u16 fails { ClassReadError } {
+    r.u16_be() ?? { fail ClassReadError { message: "unexpected EOF reading u16" } }
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { ClassReadError } {
+    r.u32_be() ?? { fail ClassReadError { message: "unexpected EOF reading u32" } }
+}
+
+priv fn cp_utf8_at(utf8s: Map<u16, str>, idx: u16) -> str {
+    utf8s.lookup(idx) ?? "#$idx"
+}
+
+priv fn cp_class_at(classes: Map<u16, u16>, utf8s: Map<u16, str>, idx: u16) -> str {
+    if idx == 0 { return "" }
+    if classes.lookup(idx) is .Some(nidx) { cp_utf8_at(utf8s, nidx) } else { "#$idx" }
+}
+
+/// Port of `com.sun.tools.javac.jvm.ClassReader`: parses ANY real JVM `.class` or JDK `ct.sym` `.sig`
+/// binary into `javac.code.BinaryClass` (including CP tags 1..20, Record, PermittedSubclasses, Code, StackMapTable).
+pub fn read_binary_class(bytes: [u8]) -> javac.code.BinaryClass fails { ClassReadError } {
+    let r = std.bytes.Reader.new(bytes)
+    let magic = read_u32(mut r)?
+    if magic != JAVA_MAGIC {
+        fail ClassReadError { message: "invalid classfile magic" }
+    }
+    let minor = read_u16(mut r)?
+    let major = read_u16(mut r)?
+    let cp_count = read_u16(mut r)?
+
+    let utf8s: Map<u16, str> = Map.new()
+    let classes: Map<u16, u16> = Map.new()
+    let idx: u16 = 1
+    while idx < cp_count {
+        let tag = read_u8(mut r)?
+        if tag == CP_UTF8 {
+            let len = read_u16(mut r)?
+            let Some(raw) = r.take(len.to_u64()) else {
+                fail ClassReadError { message: "truncated UTF8 entry" }
+            }
+            utf8s.insert(idx, javac.util.decode_mutf8(raw))
+            idx += 1
+        } else if tag == CP_INTEGER || tag == CP_FLOAT {
+            let _ = read_u32(mut r)?
+            idx += 1
+        } else if tag == CP_LONG || tag == CP_DOUBLE {
+            let _ = read_u32(mut r)?
+            let _ = read_u32(mut r)?
+            idx += 2
+        } else if tag == CP_CLASS {
+            let name_idx = read_u16(mut r)?
+            classes.insert(idx, name_idx)
+            idx += 1
+        } else if tag == CP_STRING || tag == CP_METHOD_TYPE || tag == CP_MODULE || tag == CP_PACKAGE {
+            let _ = read_u16(mut r)?
+            idx += 1
+        } else if tag == CP_FIELDREF || tag == CP_METHODREF || tag == CP_INTERFACE_METHODREF || tag == CP_NAME_AND_TYPE || tag == CP_DYNAMIC || tag == CP_INVOKE_DYNAMIC {
+            let _ = read_u16(mut r)?
+            let _ = read_u16(mut r)?
+            idx += 1
+        } else if tag == CP_METHOD_HANDLE {
+            let _ = read_u8(mut r)?
+            let _ = read_u16(mut r)?
+            idx += 1
+        } else {
+            fail ClassReadError { message: "unknown constant pool tag $tag at #$idx" }
+        }
+    }
+
+    let access_flags = read_u16(mut r)?
+    let this_class = cp_class_at(classes, utf8s, read_u16(mut r)?)
+    let super_class = cp_class_at(classes, utf8s, read_u16(mut r)?)
+
+    let iface_count = read_u16(mut r)?
+    let interfaces: Vec<str> = []
+    for _ in 0..iface_count.to_u64() {
+        interfaces.push(cp_class_at(classes, utf8s, read_u16(mut r)?))
+    }
+
+    let field_count = read_u16(mut r)?
+    let fields: Vec<javac.code.BinaryField> = []
+    for _ in 0..field_count.to_u64() {
+        let fa = read_u16(mut r)?
+        let fn_idx = read_u16(mut r)?
+        let fd_idx = read_u16(mut r)?
+        let ac = read_u16(mut r)?
+        for _ in 0..ac.to_u64() {
+            let _ = read_u16(mut r)?
+            let alen = read_u32(mut r)?
+            if r.skip(alen.to_u64()) is .None { fail ClassReadError { message: "truncated field attribute" } }
+        }
+        fields.push(javac.code.BinaryField {
+            access_flags: fa,
+            name: cp_utf8_at(utf8s, fn_idx),
+            descriptor: cp_utf8_at(utf8s, fd_idx),
+        })
+    }
+
+    let method_count = read_u16(mut r)?
+    let methods: Vec<javac.code.BinaryMethod> = []
+    for _ in 0..method_count.to_u64() {
+        let ma = read_u16(mut r)?
+        let mn_idx = read_u16(mut r)?
+        let md_idx = read_u16(mut r)?
+        let ac = read_u16(mut r)?
+        let max_stack: u16 = 0
+        let max_locals: u16 = 0
+        let code_bytes: Vec<u8> = []
+        let has_stack_map = false
+        for _ in 0..ac.to_u64() {
+            let an_idx = read_u16(mut r)?
+            let alen = read_u32(mut r)?
+            let aname = cp_utf8_at(utf8s, an_idx)
+            if aname == "Code" {
+                let Some(attr_slice) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated Code attr" } }
+                let cr = std.bytes.Reader.new(attr_slice)
+                max_stack = read_u16(mut cr)?
+                max_locals = read_u16(mut cr)?
+                let clen = read_u32(mut cr)?
+                let Some(cb) = cr.take(clen.to_u64()) else { fail ClassReadError { message: "truncated bytecode" } }
+                code_bytes = cb.to_vec()
+                let ex_len = read_u16(mut cr)?
+                if cr.skip(ex_len.to_u64() * 8) is .None { fail ClassReadError { message: "truncated exception table" } }
+                let sub_ac = read_u16(mut cr)?
+                for _ in 0..sub_ac.to_u64() {
+                    let san_idx = read_u16(mut cr)?
+                    let salen = read_u32(mut cr)?
+                    if cp_utf8_at(utf8s, san_idx) == "StackMapTable" { has_stack_map = true }
+                    if cr.skip(salen.to_u64()) is .None { fail ClassReadError { message: "truncated code sub-attr" } }
+                }
+            } else if r.skip(alen.to_u64()) is .None {
+                fail ClassReadError { message: "truncated method attribute" }
+            }
+        }
+        methods.push(javac.code.BinaryMethod {
+            access_flags: ma,
+            name: cp_utf8_at(utf8s, mn_idx),
+            descriptor: cp_utf8_at(utf8s, md_idx),
+            max_stack,
+            max_locals,
+            code_bytes: move code_bytes,
+            has_stack_map,
+        })
+    }
+
+    let cattr_count = read_u16(mut r)?
+    let class_attributes: Vec<str> = []
+    let permitted_subclasses: Vec<str> = []
+    let record_components: Vec<javac.code.BinaryField> = []
+    for _ in 0..cattr_count.to_u64() {
+        let an_idx = read_u16(mut r)?
+        let alen = read_u32(mut r)?
+        let aname = cp_utf8_at(utf8s, an_idx)
+        class_attributes.push(aname.clone())
+        if aname == "PermittedSubclasses" {
+            let Some(ps) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated PermittedSubclasses" } }
+            let pr = std.bytes.Reader.new(ps)
+            let cnt = read_u16(mut pr)?
+            for _ in 0..cnt.to_u64() {
+                permitted_subclasses.push(cp_class_at(classes, utf8s, read_u16(mut pr)?))
+            }
+        } else if aname == "Record" {
+            let Some(rs) = r.take(alen.to_u64()) else { fail ClassReadError { message: "truncated Record" } }
+            let rr = std.bytes.Reader.new(rs)
+            let cnt = read_u16(mut rr)?
+            for _ in 0..cnt.to_u64() {
+                let cn = cp_utf8_at(utf8s, read_u16(mut rr)?)
+                let cd = cp_utf8_at(utf8s, read_u16(mut rr)?)
+                let cac = read_u16(mut rr)?
+                for _ in 0..cac.to_u64() {
+                    let _ = read_u16(mut rr)?
+                    let calen = read_u32(mut rr)?
+                    if rr.skip(calen.to_u64()) is .None { fail ClassReadError { message: "truncated record component attr" } }
+                }
+                record_components.push(javac.code.BinaryField { access_flags: ACC_PRIVATE | ACC_FINAL, name: move cn, descriptor: move cd })
+            }
+        } else if r.skip(alen.to_u64()) is .None {
+            fail ClassReadError { message: "truncated class attribute" }
+        }
+    }
+
+    javac.code.BinaryClass {
+        magic,
+        minor_version: minor,
+        major_version: major,
+        cp_count,
+        access_flags,
+        this_class: move this_class,
+        super_class: move super_class,
+        interfaces: move interfaces,
+        fields: move fields,
+        methods: move methods,
+        class_attributes: move class_attributes,
+        permitted_subclasses: move permitted_subclasses,
+        record_components: move record_components,
+    }
+}
+
+priv fn opcode_operand_len(op: u8) -> u64 {
+    match op {
+        16 | 18 | 21 | 22 | 23 | 24 | 25 | 54 | 55 | 56 | 57 | 58 | 188 => 1
+        17 | 19 | 20 | 132 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 |
+        162 | 163 | 164 | 165 | 166 | 167 | 178 | 179 | 180 | 181 | 182 | 183 | 184 |
+        187 | 189 | 192 | 193 | 198 | 199 => 2
+        185 | 186 | 200 => 4
+        _ => 0
+    }
+}
+
+pub fn format_classfile_dump(parsed: javac.code.BinaryClass) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("class ")
+    out.push_str(parsed.this_class)
+    if !parsed.super_class.is_empty() {
+        out.push_str(" extends ")
+        out.push_str(parsed.super_class)
+    }
+    out.push_byte('\n')
+    out.push_str("  version: ")
+    out.push_u64(parsed.major_version.to_u64())
+    out.push_byte('.')
+    out.push_u64(parsed.minor_version.to_u64())
+    out.push_str("  constant_pool: ")
+    out.push_u64(parsed.cp_count.to_u64())
+    out.push_byte('\n')
+    if !parsed.class_attributes.is_empty() {
+        out.push_str("  attributes: ")
+        for i in 0..parsed.class_attributes.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(parsed.class_attributes[i])
+        }
+        out.push_byte('\n')
+    }
+    for f in parsed.fields {
+        out.push_str("  field ")
+        out.push_str(f.name)
+        out.push_str(" : ")
+        out.push_str(f.descriptor)
+        out.push_byte('\n')
+    }
+    for m in parsed.methods {
+        out.push_str("  method ")
+        out.push_str(m.name)
+        out.push_str(m.descriptor)
+        out.push_str(" [stack=")
+        out.push_u64(m.max_stack.to_u64())
+        out.push_str(", locals=")
+        out.push_u64(m.max_locals.to_u64())
+        out.push_str(", code=")
+        out.push_u64(m.code_bytes.len())
+        if m.has_stack_map { out.push_str("B, StackMapTable]\n") } else { out.push_str("B]\n") }
+        let pc: u64 = 0
+        while pc < m.code_bytes.len() {
+            let op = m.code_bytes[pc]
+            out.push_str("    ")
+            out.push_u64(pc)
+            out.push_str(": ")
+            out.push_str(opcode_name(op))
+            let olen = opcode_operand_len(op)
+            if olen == 1 && pc + 1 < m.code_bytes.len() {
+                out.push_byte(' ')
+                out.push_u64(m.code_bytes[pc + 1].to_u64())
+            } else if olen >= 2 && pc + 2 < m.code_bytes.len() {
+                let v: u16 = (m.code_bytes[pc + 1].to_u16() << 8) | m.code_bytes[pc + 2].to_u16()
+                out.push_str(" #")
+                out.push_u64(v.to_u64())
+            }
+            out.push_byte('\n')
+            pc += 1 + olen
+        }
+    }
+    out.to_str() ?? ""
+}

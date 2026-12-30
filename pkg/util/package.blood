@@ -1,0 +1,4 @@
+Package {
+    name: "javac.util"
+    version: "26.0.0"
+}

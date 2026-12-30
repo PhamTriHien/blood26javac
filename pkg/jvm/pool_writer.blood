@@ -1,0 +1,145 @@
+namespace javac.jvm
+
+pub enum CpEntry {
+    Utf8 { text: str }
+    Integer { value: u32 }
+    Float { bits: u32 }
+    Long { value: u64 }
+    Double { bits: u64 }
+    Class { name_idx: u16 }
+    String { utf8_idx: u16 }
+    Fieldref { class_idx: u16, nat_idx: u16 }
+    Methodref { class_idx: u16, nat_idx: u16 }
+    InterfaceMethodref { class_idx: u16, nat_idx: u16 }
+    NameAndType { name_idx: u16, desc_idx: u16 }
+    SlotPad
+}
+
+/// Port of `com.sun.tools.javac.jvm.PoolWriter` (deduplicating 1-based JVM Constant Pool).
+pub struct PoolWriter {
+    pub entries: Vec<CpEntry>
+    pub next_index: u16
+    priv dedup: Map<str, u16>
+}
+
+pub fn PoolWriter.new() -> PoolWriter {
+    PoolWriter { entries: [], next_index: 1, dedup: Map.new() }
+}
+
+priv fn PoolWriter.push_single(mut cp: PoolWriter, move key: str, move entry: CpEntry) -> u16 {
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let idx = cp.next_index
+    cp.next_index += 1
+    cp.entries.push(move entry)
+    cp.dedup.insert(move key, idx)
+    idx
+}
+
+pub fn PoolWriter.add_utf8(mut cp: PoolWriter, text: str) -> u16 {
+    cp.push_single("U:$text", .Utf8 { text: text.clone() })
+}
+
+pub fn PoolWriter.add_integer(mut cp: PoolWriter, value: i32) -> u16 {
+    let bits = value.to_u32()
+    cp.push_single("I:$bits", .Integer { value: bits })
+}
+
+pub fn PoolWriter.add_float(mut cp: PoolWriter, value: f32) -> u16 {
+    let bits = std.f32.to_bits(value)
+    cp.push_single("F:$bits", .Float { bits })
+}
+
+pub fn PoolWriter.add_long(mut cp: PoolWriter, value: i64) -> u16 {
+    let bits = value.to_u64()
+    let key = "J:$bits"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let idx = cp.next_index
+    cp.next_index += 2
+    cp.entries.push(.Long { value: bits })
+    cp.entries.push(.SlotPad)
+    cp.dedup.insert(move key, idx)
+    idx
+}
+
+pub fn PoolWriter.add_double(mut cp: PoolWriter, value: f64) -> u16 {
+    let bits = std.f64.to_bits(value)
+    let key = "D:$bits"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let idx = cp.next_index
+    cp.next_index += 2
+    cp.entries.push(.Double { bits })
+    cp.entries.push(.SlotPad)
+    cp.dedup.insert(move key, idx)
+    idx
+}
+
+pub fn PoolWriter.add_class(mut cp: PoolWriter, internal_name: str) -> u16 {
+    let key = "C:$internal_name"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let name_idx = cp.add_utf8(internal_name)
+    cp.push_single(move key, .Class { name_idx })
+}
+
+pub fn PoolWriter.add_string(mut cp: PoolWriter, text: str) -> u16 {
+    let key = "S:$text"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let utf8_idx = cp.add_utf8(text)
+    cp.push_single(move key, .String { utf8_idx })
+}
+
+pub fn PoolWriter.add_name_and_type(mut cp: PoolWriter, name: str, desc: str) -> u16 {
+    let key = "NT:$name:$desc"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let name_idx = cp.add_utf8(name)
+    let desc_idx = cp.add_utf8(desc)
+    cp.push_single(move key, .NameAndType { name_idx, desc_idx })
+}
+
+pub fn PoolWriter.add_fieldref(mut cp: PoolWriter, owner: str, name: str, desc: str) -> u16 {
+    let key = "FR:$owner:$name:$desc"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let class_idx = cp.add_class(owner)
+    let nat_idx = cp.add_name_and_type(name, desc)
+    cp.push_single(move key, .Fieldref { class_idx, nat_idx })
+}
+
+pub fn PoolWriter.add_methodref(mut cp: PoolWriter, owner: str, name: str, desc: str) -> u16 {
+    let key = "MR:$owner:$name:$desc"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let class_idx = cp.add_class(owner)
+    let nat_idx = cp.add_name_and_type(name, desc)
+    cp.push_single(move key, .Methodref { class_idx, nat_idx })
+}
+
+pub fn PoolWriter.add_interface_methodref(mut cp: PoolWriter, owner: str, name: str, desc: str) -> u16 {
+    let key = "IMR:$owner:$name:$desc"
+    if cp.dedup.lookup(key) is .Some(idx) { return idx }
+    let class_idx = cp.add_class(owner)
+    let nat_idx = cp.add_name_and_type(name, desc)
+    cp.push_single(move key, .InterfaceMethodref { class_idx, nat_idx })
+}
+
+pub fn PoolWriter.write_to(cp: PoolWriter, mut out: std.bytes.Bytes) {
+    out.push_u16_be(cp.next_index)
+    for entry in cp.entries {
+        match entry {
+            .Utf8 { text } => {
+                let encoded = javac.util.encode_mutf8(text)
+                out.push_byte(CP_UTF8)
+                out.push_u16_be(encoded.len().to_u16())
+                out.push_bytes(encoded)
+            }
+            .Integer { value } => { out.push_byte(CP_INTEGER); out.push_u32_be(value) }
+            .Float { bits } => { out.push_byte(CP_FLOAT); out.push_u32_be(bits) }
+            .Long { value } => { out.push_byte(CP_LONG); out.push_u64_be(value) }
+            .Double { bits } => { out.push_byte(CP_DOUBLE); out.push_u64_be(bits) }
+            .Class { name_idx } => { out.push_byte(CP_CLASS); out.push_u16_be(name_idx) }
+            .String { utf8_idx } => { out.push_byte(CP_STRING); out.push_u16_be(utf8_idx) }
+            .Fieldref { class_idx, nat_idx } => { out.push_byte(CP_FIELDREF); out.push_u16_be(class_idx); out.push_u16_be(nat_idx) }
+            .Methodref { class_idx, nat_idx } => { out.push_byte(CP_METHODREF); out.push_u16_be(class_idx); out.push_u16_be(nat_idx) }
+            .InterfaceMethodref { class_idx, nat_idx } => { out.push_byte(CP_INTERFACE_METHODREF); out.push_u16_be(class_idx); out.push_u16_be(nat_idx) }
+            .NameAndType { name_idx, desc_idx } => { out.push_byte(CP_NAME_AND_TYPE); out.push_u16_be(name_idx); out.push_u16_be(desc_idx) }
+            .SlotPad => ()
+        }
+    }
+}

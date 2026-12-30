@@ -1,0 +1,31 @@
+namespace javac.parser
+
+test "UnicodeReader handles JLS 3.3 escapes, multiple u, and even/odd backslashes" {
+    let log = javac.util.Log.new()
+    // `\u0069\uuuu006e\u0074` decodes to `int`, while `\\u0041` inside string stays literal `\u0041`.
+    let src = "\\u0069\\uuuu006e\\u0074 x = 1; String s = \"\\\\u0041\";"
+    let toks = tokenize(0, src, mut log)
+    assert !log.has_errors()
+    assert toks[0].kind is .KwInt
+    assert toks[1].kind is .Ident && toks[1].text == "x"
+    assert toks[8].kind is .StringLit && toks[8].text == "\\u0041"
+}
+
+test "parses JLS 26 compact file, module import, sealed records, and primitive patterns" {
+    let log = javac.util.Log.new()
+    let src = """
+        import module java.base;
+        void main() {
+            var x = 42.0;
+            if (x instanceof int n) {
+                IO.println(n);
+            }
+        }
+        """
+    let toks = tokenize(0, src, mut log)
+    let pool = javac.tree.AstPool.new()
+    let unit = parse_unit(0, "C:\\work\\Compact.java", move toks, mut pool, mut log)
+    assert !log.has_errors()
+    assert unit.is_compact_source
+    assert pool.type_decls[unit.type_indices[0].to_u64()].name == "Compact"
+}

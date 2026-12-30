@@ -1,0 +1,256 @@
+namespace javac.code
+
+@derive(Copy, Eq, Show)
+pub enum TypeDeclKind {
+    Class
+    Interface
+    Record
+    Enum
+    Annotation
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvokeKind {
+    Static
+    Virtual
+    Special
+    Interface
+}
+
+@derive(Eq, Show)
+pub struct ResolvedCall {
+    pub owner: str
+    pub name: str
+    pub descriptor: str
+    pub invoke_kind: InvokeKind
+    pub param_types: Vec<SemType>
+    pub return_type: SemType
+    pub is_varargs: bool
+}
+
+@derive(Eq, Show)
+pub struct ResolvedField {
+    pub owner: str
+    pub name: str
+    pub descriptor: str
+    pub field_type: SemType
+    pub is_static: bool
+    pub is_final: bool
+    pub is_array_length: bool
+}
+
+/// Decoded binary field from a JVM `.class` or JDK `ct.sym` `.sig` file.
+pub struct BinaryField {
+    pub access_flags: u16
+    pub name: str
+    pub descriptor: str
+}
+
+/// Decoded binary method from a JVM `.class` or JDK `ct.sym` `.sig` file.
+pub struct BinaryMethod {
+    pub access_flags: u16
+    pub name: str
+    pub descriptor: str
+    pub max_stack: u16
+    pub max_locals: u16
+    pub code_bytes: Vec<u8>
+    pub has_stack_map: bool
+}
+
+/// Decoded binary JVM class produced by `javac.jvm.ClassReader`.
+pub struct BinaryClass {
+    pub magic: u32
+    pub minor_version: u16
+    pub major_version: u16
+    pub cp_count: u16
+    pub access_flags: u16
+    pub this_class: str
+    pub super_class: str
+    pub interfaces: Vec<str>
+    pub fields: Vec<BinaryField>
+    pub methods: Vec<BinaryMethod>
+    pub class_attributes: Vec<str>
+    pub permitted_subclasses: Vec<str>
+    pub record_components: Vec<BinaryField>
+}
+
+pub struct FieldSymbol {
+    pub name: str
+    pub ty: SemType
+    pub flags: u64
+}
+
+pub struct MethodSymbol {
+    pub name: str
+    pub param_types: Vec<SemType>
+    pub return_type: SemType
+    pub flags: u64
+    pub is_varargs: bool
+}
+
+pub struct CtorSymbol {
+    pub param_types: Vec<SemType>
+    pub flags: u64
+    pub is_varargs: bool
+}
+
+pub struct ClassSymbol {
+    pub internal_name: str
+    pub simple_name: str
+    pub package_name: str
+    pub kind: TypeDeclKind
+    pub flags: u64
+    pub is_compact: bool
+    pub from_binary: bool
+    pub super_name: str
+    pub interfaces: Vec<str>
+    pub permitted_subclasses: Vec<str>
+    pub record_components: Vec<FieldSymbol>
+    pub enum_constants: Vec<str>
+    pub fields: Vec<FieldSymbol>
+    pub methods: Vec<MethodSymbol>
+    pub ctors: Vec<CtorSymbol>
+    pub type_decl_idx: u32
+    pub unit_idx: u32
+}
+
+/// Compiler symbol table (`com.sun.tools.javac.code.Symtab`) storing both
+/// source-compiled classes and lazily loaded binary classes from `ct.sym`/JARs.
+pub struct SymbolTable {
+    pub classes: Vec<ClassSymbol>
+    pub by_internal: Map<str, u32>
+    pub by_simple: Map<str, u32>
+}
+
+pub fn SymbolTable.new() -> SymbolTable {
+    SymbolTable {
+        classes: [],
+        by_internal: Map.new(),
+        by_simple: Map.new(),
+    }
+}
+
+pub fn SymbolTable.find_class(st: SymbolTable, internal_name: str) -> Option<u32> {
+    st.by_internal.lookup(internal_name)
+}
+
+priv fn simple_from_internal(internal_name: str) -> (str, str) {
+    let last_slash: Option<u64> = .None
+    for i in 0..internal_name.len() {
+        if internal_name.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(pos) => {
+            let raw_pkg = internal_name[0..pos].clone()
+            (raw_pkg.replace("/", "."), internal_name[(pos + 1)..internal_name.len()].clone())
+        }
+        .None => ("", internal_name.clone())
+    }
+}
+
+/// Import a decoded `BinaryClass` (from `.class` / `.jar` / `ct.sym` `.sig`) into `SymbolTable`.
+pub fn SymbolTable.register_binary_class(mut st: SymbolTable, bc: BinaryClass) -> u32 {
+    if st.by_internal.lookup(bc.this_class) is .Some(existing) {
+        return existing
+    }
+    let (pkg, simple) = simple_from_internal(bc.this_class)
+    let flags = bc.access_flags.to_u64() | FLAG_CLASS_SEEN
+    let kind: TypeDeclKind = if (bc.access_flags & 0x2000) != 0 {
+        .Annotation
+    } else if (bc.access_flags & 0x0200) != 0 {
+        .Interface
+    } else if (bc.access_flags & 0x4000) != 0 {
+        .Enum
+    } else if bc.super_class == "java/lang/Record" {
+        .Record
+    } else {
+        .Class
+    }
+
+    let fields: Vec<FieldSymbol> = []
+    let enum_consts: Vec<str> = []
+    for bf in bc.fields {
+        if parse_field_desc(bf.descriptor) is .Some(fty) {
+            if (bf.access_flags & 0x4000) != 0 {
+                enum_consts.push(bf.name.clone())
+            }
+            fields.push(FieldSymbol {
+                name: bf.name.clone(),
+                ty: move fty,
+                flags: bf.access_flags.to_u64(),
+            })
+        }
+    }
+
+    let rec_comps: Vec<FieldSymbol> = []
+    for rc in bc.record_components {
+        if parse_field_desc(rc.descriptor) is .Some(cty) {
+            rec_comps.push(FieldSymbol {
+                name: rc.name.clone(),
+                ty: move cty,
+                flags: FLAG_PRIVATE | FLAG_FINAL,
+            })
+        }
+    }
+
+    let methods: Vec<MethodSymbol> = []
+    let ctors: Vec<CtorSymbol> = []
+    for bm in bc.methods {
+        // Ignore bridge & synthetic members during overload resolution unless needed.
+        let is_va = (bm.access_flags & 0x0080) != 0
+        if parse_method_desc(bm.descriptor) is .Some(sig) {
+            if bm.name == "<init>" {
+                ctors.push(CtorSymbol {
+                    param_types: sig.0,
+                    flags: bm.access_flags.to_u64(),
+                    is_varargs: is_va,
+                })
+            } else if bm.name != "<clinit>" {
+                methods.push(MethodSymbol {
+                    name: bm.name.clone(),
+                    param_types: sig.0,
+                    return_type: sig.1,
+                    flags: bm.access_flags.to_u64(),
+                    is_varargs: is_va,
+                })
+            }
+        }
+    }
+
+    let cidx = st.classes.len().to_u32()
+    st.by_internal.insert(bc.this_class.clone(), cidx)
+    st.classes.push(ClassSymbol {
+        internal_name: bc.this_class.clone(),
+        simple_name: move simple,
+        package_name: move pkg,
+        kind,
+        flags,
+        is_compact: false,
+        from_binary: true,
+        super_name: if bc.super_class.is_empty() { "java/lang/Object" } else { bc.super_class.clone() },
+        interfaces: bc.interfaces.clone(),
+        permitted_subclasses: bc.permitted_subclasses.clone(),
+        record_components: move rec_comps,
+        enum_constants: move enum_consts,
+        fields: move fields,
+        methods: move methods,
+        ctors: move ctors,
+        type_decl_idx: 0,
+        unit_idx: 0,
+    })
+    cidx
+}
+
+/// Complete typed compilation output shared between `javac.comp` and `javac.jvm.Gen`.
+pub struct TypedProgram {
+    pub symbols: SymbolTable
+    pub expr_types: Vec<SemType>
+    pub call_targets: Map<u32, ResolvedCall>
+    pub field_targets: Map<u32, ResolvedField>
+    pub ctor_targets: Map<u32, ResolvedCall>
+    pub explicit_ctor_targets: Map<u32, ResolvedCall>
+    pub local_var_types: Map<u32, SemType>
+    pub resolved_types: Map<u32, SemType>
+}

@@ -1,0 +1,96 @@
+namespace javac.util
+
+/// Byte-offset span inside a single `.java` compilation unit (`Position.java`).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub file_id: u32
+    pub start: u32
+    pub end: u32
+}
+
+pub fn Span.empty() -> Span {
+    Span { file_id: 0, start: 0, end: 0 }
+}
+
+pub fn Span.new(file_id: u32, start: u32, end: u32) -> Span {
+    Span { file_id, start, end }
+}
+
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let lo = if a.start < b.start { a.start } else { b.start }
+    let hi = if a.end > b.end { a.end } else { b.end }
+    Span { file_id: a.file_id, start: lo, end: hi }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineCol {
+    pub line: u32
+    pub col: u32
+}
+
+/// Binary-search byte-offset -> 1-based (line, col) map (`Position.LineMapImpl`).
+pub struct LineMap {
+    pub file_name: str
+    pub source: str
+    pub line_starts: Vec<u32>
+}
+
+pub fn LineMap.new(file_name: str, source: str) -> LineMap {
+    let starts: Vec<u32> = [0]
+    let i: u64 = 0
+    while i < source.len() {
+        if source.byte(i) == '\n' {
+            starts.push((i + 1).to_u32())
+        }
+        i += 1
+    }
+    LineMap {
+        file_name: file_name.clone(),
+        source: source.clone(),
+        line_starts: move starts,
+    }
+}
+
+pub fn LineMap.locate(m: LineMap, offset: u32) -> LineCol {
+    let lo: u64 = 0
+    let hi: u64 = m.line_starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let line_start = m.line_starts[lo]
+    let col = if offset >= line_start { offset - line_start + 1 } else { 1 }
+    LineCol { line: (lo + 1).to_u32(), col }
+}
+
+pub fn LineMap.line_text(m: LineMap, line_1based: u32) -> str {
+    if line_1based == 0 || line_1based.to_u64() > m.line_starts.len() {
+        return ""
+    }
+    let idx = (line_1based - 1).to_u64()
+    let start = m.line_starts[idx].to_u64()
+    let end = if idx + 1 < m.line_starts.len() {
+        m.line_starts[idx + 1].to_u64()
+    } else {
+        m.source.len()
+    }
+    let trimmed = end
+    while trimmed > start {
+        let b = m.source.byte(trimmed - 1)
+        if b == '\n' || b == '\r' {
+            trimmed -= 1
+        } else {
+            break
+        }
+    }
+    if start >= trimmed || trimmed > m.source.len() {
+        return ""
+    }
+    let lo = m.source.floor_char_boundary(start)
+    let hi = m.source.floor_char_boundary(trimmed)
+    m.source[lo..hi].clone()
+}

@@ -1,0 +1,408 @@
+namespace javac.tree
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprId { pub raw: u32 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct StmtId { pub raw: u32 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TypeId { pub raw: u32 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PatternId { pub raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Pos
+    Neg
+    BitNot
+    LogNot
+    PreInc
+    PreDec
+    PostInc
+    PostDec
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Shl
+    Shr
+    UShr
+    BitAnd
+    BitOr
+    BitXor
+    LogAnd
+    LogOr
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    BitAndAssign
+    BitOrAssign
+    BitXorAssign
+    ShlAssign
+    ShrAssign
+    UShrAssign
+}
+
+pub enum TypeNodeKind {
+    Primitive { prim: javac.code.PrimType }
+    Var
+    Named { name: str, type_args: Vec<TypeId> }
+    Array { elem: TypeId, dims: u32 }
+    Wildcard
+}
+
+pub struct TypeNode {
+    pub kind: TypeNodeKind
+    pub span: javac.util.Span
+}
+
+pub enum PatternKind {
+    TypePattern { ty: TypeId, binding: Option<str>, is_unnamed: bool }
+    RecordPattern { ty: TypeId, subpatterns: Vec<PatternId> }
+}
+
+pub struct PatternNode {
+    pub kind: PatternKind
+    pub span: javac.util.Span
+}
+
+pub struct LambdaParam {
+    pub ty: Option<TypeId>
+    pub name: str
+    pub span: javac.util.Span
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaseLabel {
+    Expr { expr: ExprId }
+    Pattern { pat: PatternId }
+    Null
+    Default
+}
+
+pub struct SwitchCase {
+    pub labels: Vec<CaseLabel>
+    pub guard: Option<ExprId>
+    pub is_arrow: bool
+    pub body_stmts: Vec<StmtId>
+    pub body_expr: Option<ExprId>
+    pub span: javac.util.Span
+}
+
+pub enum ExprKind {
+    IntLit { value: i64 }
+    LongLit { value: i64 }
+    FloatLit { value: f32 }
+    DoubleLit { value: f64 }
+    CharLit { value: u32 }
+    BoolLit { value: bool }
+    StringLit { value: str }
+    NullLit
+    Ident { name: str }
+    This
+    Super
+    Unary { op: UnaryOp, expr: ExprId }
+    Binary { op: BinaryOp, left: ExprId, right: ExprId }
+    Assign { op: AssignOp, target: ExprId, value: ExprId }
+    Ternary { cond: ExprId, then_expr: ExprId, else_expr: ExprId }
+    Cast { ty: TypeId, expr: ExprId }
+    InstanceOf { expr: ExprId, ty: TypeId, binding: Option<str>, is_unnamed: bool }
+    FieldAccess { target: ExprId, name: str }
+    ArrayAccess { target: ExprId, index: ExprId }
+    Call { callee: Option<ExprId>, name: str, args: Vec<ExprId> }
+    NewObject { ty: TypeId, args: Vec<ExprId> }
+    NewArray { elem_ty: TypeId, dims: Vec<ExprId>, init: Vec<ExprId> }
+    ArrayInit { elems: Vec<ExprId> }
+    SwitchExpr { selector: ExprId, cases: Vec<SwitchCase> }
+    Lambda { params: Vec<LambdaParam>, body_expr: Option<ExprId>, body_stmt: Option<StmtId> }
+    MethodRef { target: ExprId, name: str }
+    Paren { inner: ExprId }
+}
+
+pub struct ExprNode {
+    pub kind: ExprKind
+    pub span: javac.util.Span
+}
+
+pub struct VarDeclarator {
+    pub name: str
+    pub is_unnamed: bool
+    pub extra_dims: u32
+    pub init: Option<ExprId>
+    pub span: javac.util.Span
+}
+
+pub struct CatchClause {
+    pub types: Vec<TypeId>
+    pub name: str
+    pub is_unnamed: bool
+    pub body: StmtId
+    pub span: javac.util.Span
+}
+
+pub enum StmtKind {
+    Block { stmts: Vec<StmtId> }
+    Empty
+    LocalVar { flags: u64, ty: TypeId, decls: Vec<VarDeclarator> }
+    Expr { expr: ExprId }
+    If { cond: ExprId, then_branch: StmtId, else_branch: Option<StmtId> }
+    While { cond: ExprId, body: StmtId }
+    DoWhile { body: StmtId, cond: ExprId }
+    For { init_var: Option<StmtId>, init_exprs: Vec<ExprId>, cond: Option<ExprId>, update: Vec<ExprId>, body: StmtId }
+    ForEach { flags: u64, ty: TypeId, name: str, is_unnamed: bool, iterable: ExprId, body: StmtId }
+    Switch { selector: ExprId, cases: Vec<SwitchCase> }
+    Return { value: Option<ExprId> }
+    Yield { value: ExprId }
+    Break { label: Option<str> }
+    Continue { label: Option<str> }
+    Throw { expr: ExprId }
+    Try { resources: Vec<StmtId>, body: StmtId, catches: Vec<CatchClause>, finally_block: Option<StmtId> }
+    Assert { cond: ExprId, message: Option<ExprId> }
+    Labeled { label: str, body: StmtId }
+    ExplicitCtorCall { is_this: bool, args: Vec<ExprId> }
+}
+
+pub struct StmtNode {
+    pub kind: StmtKind
+    pub span: javac.util.Span
+}
+
+pub struct Annotation {
+    pub name: str
+    pub span: javac.util.Span
+}
+
+pub struct Param {
+    pub flags: u64
+    pub ty: TypeId
+    pub name: str
+    pub is_unnamed: bool
+    pub is_varargs: bool
+    pub span: javac.util.Span
+}
+
+pub struct FieldDecl {
+    pub flags: u64
+    pub annotations: Vec<Annotation>
+    pub ty: TypeId
+    pub decls: Vec<VarDeclarator>
+    pub span: javac.util.Span
+}
+
+pub struct MethodDecl {
+    pub flags: u64
+    pub annotations: Vec<Annotation>
+    pub type_params: Vec<str>
+    pub return_ty: TypeId
+    pub name: str
+    pub params: Vec<Param>
+    pub throws_types: Vec<TypeId>
+    pub body: Option<StmtId>
+    pub span: javac.util.Span
+}
+
+pub struct ConstructorDecl {
+    pub flags: u64
+    pub annotations: Vec<Annotation>
+    pub name: str
+    pub params: Vec<Param>
+    pub throws_types: Vec<TypeId>
+    pub body: StmtId
+    pub span: javac.util.Span
+}
+
+@derive(Copy, Eq, Show)
+pub struct InitBlock {
+    pub is_static: bool
+    pub body: StmtId
+    pub span: javac.util.Span
+}
+
+pub struct EnumConst {
+    pub name: str
+    pub args: Vec<ExprId>
+    pub span: javac.util.Span
+}
+
+pub enum Member {
+    Field { decl: FieldDecl }
+    Method { decl: MethodDecl }
+    Constructor { decl: ConstructorDecl }
+    InitBlock { decl: InitBlock }
+}
+
+pub struct TypeDecl {
+    pub kind: javac.code.TypeDeclKind
+    pub flags: u64
+    pub annotations: Vec<Annotation>
+    pub name: str
+    pub is_compact: bool
+    pub type_params: Vec<str>
+    pub record_components: Vec<Param>
+    pub extends_types: Vec<TypeId>
+    pub implements_types: Vec<TypeId>
+    pub permits_types: Vec<TypeId>
+    pub enum_constants: Vec<EnumConst>
+    pub members: Vec<Member>
+    pub nested_types: Vec<u32>
+    pub span: javac.util.Span
+}
+
+pub struct ImportDecl {
+    pub is_static: bool
+    pub is_module: bool
+    pub is_wildcard: bool
+    pub path: str
+    pub span: javac.util.Span
+}
+
+pub struct CompilationUnit {
+    pub file_id: u32
+    pub file_name: str
+    pub package_name: Option<str>
+    pub imports: Vec<ImportDecl>
+    pub type_indices: Vec<u32>
+    pub is_compact_source: bool
+}
+
+/// Arena owning all `JCTree` nodes across compilation units (`com.sun.tools.javac.tree.JCTree`).
+pub struct AstPool {
+    pub exprs: Vec<ExprNode>
+    pub stmts: Vec<StmtNode>
+    pub types: Vec<TypeNode>
+    pub patterns: Vec<PatternNode>
+    pub type_decls: Vec<TypeDecl>
+}
+
+pub fn AstPool.new() -> AstPool {
+    AstPool { exprs: [], stmts: [], types: [], patterns: [], type_decls: [] }
+}
+
+pub fn AstPool.add_expr(mut pool: AstPool, move node: ExprNode) -> ExprId {
+    let id = ExprId { raw: pool.exprs.len().to_u32() }
+    pool.exprs.push(move node)
+    id
+}
+
+pub fn AstPool.add_stmt(mut pool: AstPool, move node: StmtNode) -> StmtId {
+    let id = StmtId { raw: pool.stmts.len().to_u32() }
+    pool.stmts.push(move node)
+    id
+}
+
+pub fn AstPool.add_type(mut pool: AstPool, move node: TypeNode) -> TypeId {
+    let id = TypeId { raw: pool.types.len().to_u32() }
+    pool.types.push(move node)
+    id
+}
+
+pub fn AstPool.add_pattern(mut pool: AstPool, move node: PatternNode) -> PatternId {
+    let id = PatternId { raw: pool.patterns.len().to_u32() }
+    pool.patterns.push(move node)
+    id
+}
+
+pub fn AstPool.add_type_decl(mut pool: AstPool, move decl: TypeDecl) -> u32 {
+    let id = pool.type_decls.len().to_u32()
+    pool.type_decls.push(move decl)
+    id
+}
+
+pub fn format_type_node(pool: AstPool, tid: TypeId) -> str {
+    let node = pool.types[tid.raw.to_u64()]
+    match node.kind {
+        .Primitive { prim } => match prim {
+            .Boolean => "boolean"
+            .Byte => "byte"
+            .Short => "short"
+            .Char => "char"
+            .Int => "int"
+            .Long => "long"
+            .Float => "float"
+            .Double => "double"
+            .Void => "void"
+        }
+        .Var => "var"
+        .Named { name, type_args } => {
+            if type_args.is_empty() {
+                name.clone()
+            } else {
+                let out = std.bytes.Bytes.new()
+                out.push_str(name)
+                out.push_byte('<')
+                for i in 0..type_args.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_str(format_type_node(pool, type_args[i]))
+                }
+                out.push_byte('>')
+                out.to_str() ?? name.clone()
+            }
+        }
+        .Array { elem, dims } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(format_type_node(pool, elem))
+            for _ in 0..dims.to_u64() { out.push_str("[]") }
+            out.to_str() ?? ""
+        }
+        .Wildcard => "?"
+    }
+}
+
+pub fn dump_unit(pool: AstPool, unit: CompilationUnit) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("JCCompilationUnit(")
+    out.push_str(unit.file_name)
+    if unit.is_compact_source { out.push_str(", compact-source-file") }
+    out.push_str(")\n")
+    if unit.package_name is .Some(pkg) {
+        out.push_str("  package ")
+        out.push_str(pkg)
+        out.push_byte('\n')
+    }
+    for imp in unit.imports {
+        out.push_str("  import ")
+        if imp.is_module { out.push_str("module ") }
+        if imp.is_static { out.push_str("static ") }
+        out.push_str(imp.path)
+        if imp.is_wildcard { out.push_str(".*") }
+        out.push_byte('\n')
+    }
+    for tidx in unit.type_indices {
+        let td = pool.type_decls[tidx.to_u64()]
+        let ks = match td.kind {
+            .Class => "class"
+            .Interface => "interface"
+            .Record => "record"
+            .Enum => "enum"
+            .Annotation => "@interface"
+        }
+        out.push_str("  ")
+        if javac.code.has_flag(td.flags, javac.code.FLAG_SEALED) { out.push_str("sealed ") }
+        if javac.code.has_flag(td.flags, javac.code.FLAG_NON_SEALED) { out.push_str("non-sealed ") }
+        out.push_str(ks)
+        out.push_byte(' ')
+        out.push_str(td.name)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}

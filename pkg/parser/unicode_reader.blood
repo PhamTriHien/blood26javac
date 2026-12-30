@@ -1,0 +1,104 @@
+namespace javac.parser
+
+/// Decoded source stream produced by JLS §3.3 Unicode escape preprocessing
+/// (`com.sun.tools.javac.parser.UnicodeReader` from OpenJDK 26).
+pub struct DecodedSource {
+    pub text: str
+    /// Maps each byte offset in `text` back to its byte offset in the raw input file.
+    pub orig_offsets: Vec<u32>
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_digit(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a' + 10).to_u32()
+    } else {
+        (b - 'A' + 10).to_u32()
+    }
+}
+
+/// Preprocess a raw `.java` source file per JLS §3.3 (`UnicodeReader.java`):
+/// - Strips optional UTF-8 BOM (`0xEF 0xBB 0xBF`).
+/// - Translates `\uXXXX` (and `\uuuuXXXX`) unicode escapes strictly when preceded by an
+///   odd number of eligible backslashes (`was_backslash` / `was_unicode_escape` state machine).
+/// - Preserves exact byte-offset mapping back to raw input for diagnostics and `LineNumberTable`.
+pub fn preprocess_unicode(file_id: u32, raw: str, mut log: javac.util.Log) -> DecodedSource {
+    let start: u64 = if raw.len() >= 3 && raw.byte(0) == 0xEF && raw.byte(1) == 0xBB && raw.byte(2) == 0xBF {
+        3
+    } else {
+        0
+    }
+    let out = std.bytes.Bytes.new()
+    let orig: Vec<u32> = []
+    orig.reserve(raw.len() - start + 1)
+
+    let pos = start
+    let was_backslash = false
+    let was_unicode_escape = false
+
+    while pos < raw.len() {
+        let b = raw.byte(pos)
+        if b == '\\' && (!was_backslash || was_unicode_escape) && pos + 1 < raw.len() && raw.byte(pos + 1) == 'u' {
+            let esc_start = pos
+            let scan = pos + 1
+            while scan < raw.len() && raw.byte(scan) == 'u' {
+                scan += 1
+            }
+            if scan + 4 <= raw.len() && is_hex(raw.byte(scan)) && is_hex(raw.byte(scan + 1)) && is_hex(raw.byte(scan + 2)) && is_hex(raw.byte(scan + 3)) {
+                let cp = (hex_digit(raw.byte(scan)) << 12) |
+                    (hex_digit(raw.byte(scan + 1)) << 8) |
+                    (hex_digit(raw.byte(scan + 2)) << 4) |
+                    hex_digit(raw.byte(scan + 3))
+                pos = scan + 4
+                let before_len = out.len()
+                let _ = out.push_scalar(cp)
+                let added = out.len() - before_len
+                for _ in 0..added {
+                    orig.push(esc_start.to_u32())
+                }
+                was_unicode_escape = true
+                was_backslash = (cp == 0x5Cu32) && !was_backslash
+            } else {
+                log.error(javac26_span(file_id, esc_start, scan), "illegal unicode escape")
+                pos = scan
+                was_backslash = false
+                was_unicode_escape = false
+            }
+        } else {
+            out.push_byte(b)
+            orig.push(pos.to_u32())
+            if b == '\\' {
+                was_unicode_escape = false
+                was_backslash = !was_backslash
+            } else {
+                was_backslash = false
+                was_unicode_escape = false
+            }
+            pos += 1
+        }
+    }
+    orig.push(raw.len().to_u32())
+    DecodedSource {
+        text: out.to_str() ?? raw.clone(),
+        orig_offsets: move orig,
+    }
+}
+
+priv fn javac26_span(file_id: u32, start: u64, end: u64) -> javac.util.Span {
+    javac.util.Span.new(file_id, start.to_u32(), end.to_u32())
+}
+
+pub fn DecodedSource.raw_offset(ds: DecodedSource, pos: u64) -> u32 {
+    if pos < ds.orig_offsets.len() {
+        ds.orig_offsets[pos]
+    } else if !ds.orig_offsets.is_empty() {
+        ds.orig_offsets[ds.orig_offsets.len() - 1]
+    } else {
+        0
+    }
+}

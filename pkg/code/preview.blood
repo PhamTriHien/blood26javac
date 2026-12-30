@@ -1,0 +1,30 @@
+namespace javac.code
+
+/// Port of `com.sun.tools.javac.code.Preview` from OpenJDK 26 (`openjdk/jdk26u`).
+@derive(Copy, Eq, Show)
+pub struct Preview {
+    pub enabled: bool
+    pub force_preview: bool
+}
+
+pub fn Preview.new(enabled: bool) -> Preview {
+    Preview { enabled, force_preview: false }
+}
+
+/// In OpenJDK 26 (`Preview.java:220`), `PRIMITIVE_PATTERNS` (JEP 530) is the active preview language feature.
+pub fn Preview.is_preview(p: Preview, f: Feature) -> bool {
+    match f {
+        .PrimitivePatterns => true
+        _ => p.force_preview
+    }
+}
+
+pub fn Preview.check_feature(p: Preview, f: Feature, src: Source) -> Option<str> {
+    if !f.allowed_in_source(src) {
+        return .Some("feature is not supported in -source ${src.release_number()}")
+    }
+    if p.is_preview(f) && !p.enabled {
+        return .Some("primitive types in patterns, instanceof, and switch are a preview feature and are disabled by default (use --enable-preview to enable)")
+    }
+    .None
+}

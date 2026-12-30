@@ -1,0 +1,116 @@
+namespace javac.util
+
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Error
+    Warning
+    Note
+}
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub severity: Severity
+    pub span: Span
+    pub message: str
+}
+
+/// Compiler diagnostic log (`com.sun.tools.javac.util.Log` + `JCDiagnostic`).
+pub struct Log {
+    pub items: Vec<Diagnostic>
+    pub error_count: u64
+    pub warning_count: u64
+}
+
+pub fn Log.new() -> Log {
+    Log {
+        items: [],
+        error_count: 0,
+        warning_count: 0,
+    }
+}
+
+pub fn Log.error(mut log: Log, span: Span, message: str) {
+    log.items.push(Diagnostic {
+        severity: .Error,
+        span,
+        message: message.clone(),
+    })
+    log.error_count += 1
+}
+
+pub fn Log.warning(mut log: Log, span: Span, message: str) {
+    log.items.push(Diagnostic {
+        severity: .Warning,
+        span,
+        message: message.clone(),
+    })
+    log.warning_count += 1
+}
+
+pub fn Log.has_errors(log: Log) -> bool {
+    log.error_count > 0
+}
+
+pub fn Log.format_all(log: Log, maps: Vec<LineMap>) -> str {
+    let out = std.bytes.Bytes.new()
+    for d in log.items {
+        let sev = match d.severity {
+            .Error => "error"
+            .Warning => "warning"
+            .Note => "note"
+        }
+        let fid = d.span.file_id.to_u64()
+        if fid < maps.len() {
+            let lm = maps[fid]
+            let lc = lm.locate(d.span.start)
+            out.push_str(lm.file_name)
+            out.push_byte(':')
+            out.push_u64(lc.line.to_u64())
+            out.push_str(": ")
+            out.push_str(sev)
+            out.push_str(": ")
+            out.push_str(d.message)
+            out.push_byte('\n')
+            let src_line = lm.line_text(lc.line)
+            if !src_line.is_empty() {
+                out.push_str(src_line)
+                out.push_byte('\n')
+                let pad: u32 = if lc.col > 1 { lc.col - 1 } else { 0 }
+                let k: u32 = 0
+                while k < pad {
+                    let ch: u8 = if k.to_u64() < src_line.len() && src_line.byte(k.to_u64()) == '\t' {
+                        '\t'
+                    } else {
+                        ' '
+                    }
+                    out.push_byte(ch)
+                    k += 1
+                }
+                out.push_byte('^')
+                out.push_byte('\n')
+            }
+        } else {
+            out.push_str(sev)
+            out.push_str(": ")
+            out.push_str(d.message)
+            out.push_byte('\n')
+        }
+    }
+    if log.error_count > 0 {
+        out.push_u64(log.error_count)
+        if log.error_count == 1 {
+            out.push_str(" error\n")
+        } else {
+            out.push_str(" errors\n")
+        }
+    }
+    if log.warning_count > 0 {
+        out.push_u64(log.warning_count)
+        if log.warning_count == 1 {
+            out.push_str(" warning\n")
+        } else {
+            out.push_str(" warnings\n")
+        }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,117 @@
+namespace javac.file
+
+/// Indexed view over a real JDK `lib/ct.sym` archive for a target Java release.
+/// Resolves EVERY public JDK API class (`.sig` binary classfiles) across all JDK modules.
+pub struct CtSymIndex {
+    pub archive: ZipArchive
+    pub target_release_char: u8
+    /// `internal_name` (e.g. `java/math/BigInteger`) -> ZIP entry path in `ct.sym`.
+    pub class_to_entry: Map<str, str>
+    /// `internal_name` -> module name (e.g. `java.base`).
+    pub class_to_module: Map<str, str>
+    /// `module:SimpleName` -> `internal_name` for JEP 511 `import module java.base;` resolution.
+    pub module_simple_index: Map<str, str>
+}
+
+priv fn release_char_rank(ch: u8) -> u16 {
+    if ch >= '0' && ch <= '9' {
+        (ch - '0').to_u16()
+    } else if ch >= 'A' && ch <= 'Z' {
+        10 + (ch - 'A').to_u16()
+    } else {
+        0
+    }
+}
+
+/// Best release rank <= `target_rank` present inside a `ct.sym` prefix like `"MNOP"`.
+priv fn best_rank_in_prefix(prefix: str, target_rank: u16) -> u16 {
+    let best: u16 = 0
+    for i in 0..prefix.len() {
+        let r = release_char_rank(prefix.byte(i))
+        if r <= target_rank && r > best {
+            best = r
+        }
+    }
+    best
+}
+
+priv fn simple_name_of(internal_name: str) -> str {
+    let start: u64 = 0
+    for i in 0..internal_name.len() {
+        if internal_name.byte(i) == '/' {
+            start = i + 1
+        }
+    }
+    internal_name[start..internal_name.len()].clone()
+}
+
+/// Index a JDK `lib/ct.sym` archive for `target_release` (e.g. 21, 25, or 26).
+pub fn CtSymIndex.from_bytes(move raw: Vec<u8>, target_release: u16) -> CtSymIndex fails { ZipError } {
+    let archive = ZipArchive.parse(move raw)?
+    let target_ch = javac.code.ct_sym_release_char(target_release)
+    let class_to_entry: Map<str, str> = Map.new()
+    let class_to_rank: Map<str, u16> = Map.new()
+    let class_to_module: Map<str, str> = Map.new()
+    let module_simple_index: Map<str, str> = Map.new()
+
+    // Each `.sig` entry has format: `<release_chars>/<module>/<pkg/.../ClassName>.sig`
+    for ename in archive.entry_names {
+        if !ename.ends_with(".sig") || ename.len() <= 4 {
+            continue
+        }
+        let s1 = ename.find("/") ?? 0
+        if s1 == 0 || s1 + 1 >= ename.len() {
+            continue
+        }
+        let s2 = ename.find_from("/", s1 + 1) ?? 0
+        if s2 == 0 || s2 + 1 >= ename.len() - 4 {
+            continue
+        }
+        let rel_prefix = ename[0..s1]
+        let rank = best_rank_in_prefix(rel_prefix, target_release)
+        if rank == 0 {
+            continue
+        }
+        let mod_name = ename[(s1 + 1)..s2]
+        let internal_name = ename[(s2 + 1)..(ename.len() - 4)]
+
+        let prev_rank = class_to_rank.lookup(internal_name) ?? 0
+        if rank >= prev_rank {
+            let owned_internal = internal_name.clone()
+            class_to_rank.insert(owned_internal.clone(), rank)
+            class_to_entry.insert(owned_internal.clone(), ename.clone())
+            class_to_module.insert(owned_internal.clone(), mod_name.clone())
+
+            // Index top-level public classes (skip `$` inner classes) for `import module M;` lookup.
+            if !owned_internal.contains("$") {
+                let sname = simple_name_of(owned_internal)
+                let mkey = "$mod_name:$sname"
+                // Prefer `java/lang/*` over other packages when a module exports colliding names.
+                if !module_simple_index.contains(mkey) || owned_internal.starts_with("java/lang/") {
+                    module_simple_index.insert(move mkey, owned_internal)
+                }
+            }
+        }
+    }
+
+    CtSymIndex {
+        archive: move archive,
+        target_release_char: target_ch,
+        class_to_entry: move class_to_entry,
+        class_to_module: move class_to_module,
+        module_simple_index: move module_simple_index,
+    }
+}
+
+pub fn CtSymIndex.read_class_bytes(idx: CtSymIndex, internal_name: str) -> Option<Vec<u8>> {
+    let Some(entry_name) = idx.class_to_entry.lookup(internal_name) else { return .None }
+    idx.archive.read_entry(entry_name)
+}
+
+pub fn CtSymIndex.has_class(idx: CtSymIndex, internal_name: str) -> bool {
+    idx.class_to_entry.contains(internal_name)
+}
+
+pub fn CtSymIndex.resolve_in_module(idx: CtSymIndex, module_name: str, simple_name: str) -> Option<str> {
+    idx.module_simple_index.lookup("$module_name:$simple_name")
+}

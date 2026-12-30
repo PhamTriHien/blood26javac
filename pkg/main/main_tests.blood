@@ -1,0 +1,143 @@
+namespace javac.main
+
+test "emits classfile v70.0 and enforces JEP 530 --enable-preview gate" {
+    provide { std.sys.MemFs } {
+        let src = """
+            public class PrimCheck {
+                public static int castIt(double d) {
+                    if (d instanceof int n) {
+                        return n;
+                    }
+                    return -1;
+                }
+            }
+            """
+        let opts_off = javac.util.Options.default()
+        let res_off = compile_sources([SourceInput { file_name: "PrimCheck.java", source: src.clone() }], opts_off)
+        assert !res_off.ok()
+        assert res_off.diagnostics_text().contains("--enable-preview")
+
+        let opts_on = javac.util.Options { enable_preview: true }
+        let res_on = compile_sources([SourceInput { file_name: "PrimCheck.java", source: src }], opts_on)
+        assert res_on.ok()
+        assert res_on.classes.len() == 1
+
+        let parsed = javac.jvm.read_binary_class(res_on.classes[0].bytes)?
+        assert parsed.major_version == 70
+        assert parsed.minor_version == 65535
+        assert parsed.this_class == "PrimCheck"
+    }
+}
+
+test "compiles sealed interface, record, JEP 513 prologue, and JEP 456 unnamed variable" {
+    provide { std.sys.MemFs } {
+        let src = """
+            public sealed interface Shape permits Circle {}
+            public record Circle(int r) implements Shape {
+                public Circle(int r) {
+                    int _ = r * 2;
+                    if (r < 0) {
+                        throw new RuntimeException("negative");
+                    }
+                    this.r = r;
+                }
+            }
+            """
+        let res = compile_sources(
+            [SourceInput { file_name: "Shape.java", source: src }],
+            javac.util.Options.default(),
+        )
+        assert res.ok()
+        assert res.classes.len() == 2
+
+        let c0 = javac.jvm.read_binary_class(res.classes[0].bytes)?
+        assert c0.major_version == 70 && c0.minor_version == 0
+        assert c0.class_attributes.contains("PermittedSubclasses")
+
+        let c1 = javac.jvm.read_binary_class(res.classes[1].bytes)?
+        assert c1.class_attributes.contains("Record")
+        assert c1.record_components.len() == 1
+        assert c1.record_components[0].name == "r"
+    }
+}
+
+test "compiles real JDK APIs loaded dynamically from lib/ct.sym via ClassReader" {
+    provide { std.sys.Host } {
+        let fm = javac.file.JavacFileManager.open(javac.util.Options.default())
+        if fm.ctsym is .None {
+            return
+        }
+        // Verify ClassReader parses real ct.sym BigInteger and IO descriptors.
+        let Some(io_raw) = fm.read_class_bytes("java/lang/IO") else {
+            assert false
+            return
+        }
+        let io_cls = javac.jvm.read_binary_class(io_raw)?
+        assert io_cls.this_class == "java/lang/IO"
+        assert !io_cls.methods.is_empty()
+
+        let src = """
+            import module java.base;
+            void main() {
+                BigInteger a = BigInteger.valueOf(6L);
+                BigInteger b = BigInteger.valueOf(7L);
+                BigInteger prod = a.multiply(b);
+                LocalDate d = LocalDate.of(2026, 3, 17);
+                IO.println(prod.toString() + ":" + d.getYear());
+            }
+            """
+        let res = compile_sources_with_fm(
+            [SourceInput { file_name: "CtSymDemo.java", source: src }],
+            fm,
+            javac.util.Options.default(),
+        )
+        assert res.ok()
+        assert res.classes.len() == 1
+        let parsed = javac.jvm.read_binary_class(res.classes[0].bytes)?
+        assert parsed.this_class == "CtSymDemo"
+        assert parsed.major_version == 70
+    }
+}
+
+test "parses Windows and POSIX classpaths and CLI flags accurately" {
+    let win_cp = split_classpath("C:\\libs\\a.jar;D:\\out\\classes")
+    assert win_cp.len() == 2
+    assert win_cp[0] == "C:\\libs\\a.jar"
+    assert win_cp[1] == "D:\\out\\classes"
+
+    let single_win = split_classpath("C:\\work\\lib_out")
+    assert single_win.len() == 1
+    assert single_win[0] == "C:\\work\\lib_out"
+
+    let posix_cp = split_classpath("/opt/a.jar:/opt/classes")
+    assert posix_cp.len() == 2
+    assert posix_cp[0] == "/opt/a.jar"
+    assert posix_cp[1] == "/opt/classes"
+
+    let parsed = parse_cli_args(["-d", "out", "--release", "25", "--enable-preview", "-cp", "C:\\lib", "App.java"])
+    assert parsed.error is .None
+    assert parsed.options.output_dir == "out"
+    assert parsed.options.release == 25
+    assert parsed.options.enable_preview
+    assert parsed.options.classpath.len() == 1
+    assert parsed.files.len() == 1
+}
+
+test "compiles multi-file project to disk under MemFs and reads back valid classfiles" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("src")?
+            std.sys.write_text("src/Adder.java", "package demo; public class Adder { public static int add(int a, int b) { return a + b; } }")?
+            std.sys.write_text("src/App.java", "package demo; public class App { public static int run() { return Adder.add(19, 23); } }")?
+            let opts = javac.util.Options { output_dir: "out" }
+            let res = compile_files_to_disk(["src/Adder.java", "src/App.java"], opts)
+            assert res.ok()
+            assert res.classes.len() == 2
+
+            let app_bytes = std.sys.Fs.read("out/demo/App.class")?
+            let parsed = javac.jvm.read_binary_class(app_bytes)?
+            assert parsed.this_class == "demo/App"
+            assert parsed.major_version == 70
+        }
+    }
+}

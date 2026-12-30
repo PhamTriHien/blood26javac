@@ -1,0 +1,59 @@
+namespace javac.code
+
+/// Exact 64-bit access & compiler flags ported 1:1 from OpenJDK 26 `com.sun.tools.javac.code.Flags`.
+pub const FLAG_PUBLIC: u64 = 1u64
+pub const FLAG_PRIVATE: u64 = 1u64 << 1
+pub const FLAG_PROTECTED: u64 = 1u64 << 2
+pub const FLAG_STATIC: u64 = 1u64 << 3
+pub const FLAG_FINAL: u64 = 1u64 << 4
+pub const FLAG_SYNCHRONIZED: u64 = 1u64 << 5
+pub const FLAG_VOLATILE: u64 = 1u64 << 6
+pub const FLAG_TRANSIENT: u64 = 1u64 << 7
+pub const FLAG_NATIVE: u64 = 1u64 << 8
+pub const FLAG_INTERFACE: u64 = 1u64 << 9
+pub const FLAG_ABSTRACT: u64 = 1u64 << 10
+pub const FLAG_STRICTFP: u64 = 1u64 << 11
+pub const FLAG_SYNTHETIC: u64 = 1u64 << 12
+pub const FLAG_ANNOTATION: u64 = 1u64 << 13
+pub const FLAG_ENUM: u64 = 1u64 << 14
+pub const FLAG_MANDATED: u64 = 1u64 << 15
+pub const STANDARD_FLAGS: u64 = 0x0FFFu64
+
+// Classfile-overloaded low-16 bits
+pub const ACC_SUPER: u64 = 1u64 << 5
+pub const ACC_BRIDGE: u64 = 1u64 << 6
+pub const ACC_VARARGS: u64 = 1u64 << 7
+pub const ACC_MODULE: u64 = 1u64 << 15
+
+// Internal compiler flags (bits 17..63 matching OpenJDK 26 Flags.java)
+pub const FLAG_DEPRECATED: u64 = 1u64 << 17
+pub const FLAG_HASINIT: u64 = 1u64 << 18
+pub const FLAG_IMPLICIT_CLASS: u64 = 1u64 << 19
+pub const FLAG_BLOCK: u64 = 1u64 << 20
+pub const FLAG_FROM_SOURCE: u64 = 1u64 << 21
+pub const FLAG_NOOUTERTHIS: u64 = 1u64 << 22
+pub const FLAG_EXISTS: u64 = 1u64 << 23
+pub const FLAG_COMPOUND: u64 = 1u64 << 24
+pub const FLAG_CLASS_SEEN: u64 = 1u64 << 25
+pub const FLAG_SOURCE_SEEN: u64 = 1u64 << 26
+pub const FLAG_LOCKED: u64 = 1u64 << 27
+pub const FLAG_UNATTRIBUTED: u64 = 1u64 << 28
+pub const FLAG_ANONCONSTR: u64 = 1u64 << 29
+pub const FLAG_ACYCLIC: u64 = 1u64 << 30
+pub const FLAG_BRIDGE: u64 = 1u64 << 31
+pub const FLAG_PARAMETER: u64 = 1u64 << 33
+pub const FLAG_VARARGS: u64 = 1u64 << 34
+pub const FLAG_GENERATEDCONSTR: u64 = 1u64 << 36
+pub const FLAG_EFFECTIVELY_FINAL: u64 = 1u64 << 41
+pub const FLAG_DEFAULT: u64 = 1u64 << 43
+pub const FLAG_SEALED: u64 = 1u64 << 48
+pub const FLAG_LAMBDA_METHOD: u64 = 1u64 << 49
+pub const FLAG_MODULE: u64 = 1u64 << 51
+pub const FLAG_PREVIEW_API: u64 = 1u64 << 56
+pub const FLAG_MATCH_BINDING: u64 = 1u64 << 59
+pub const FLAG_NON_SEALED: u64 = 1u64 << 60
+pub const FLAG_RECORD: u64 = 1u64 << 61
+
+pub fn has_flag(flags: u64, mask: u64) -> bool {
+    (flags & mask) != 0
+}

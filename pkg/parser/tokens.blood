@@ -1,0 +1,201 @@
+namespace javac.parser
+
+/// Exact port of `com.sun.tools.javac.parser.Tokens.Token.Tag` from OpenJDK 26.
+@derive(Copy, Eq, Show)
+pub enum TokenTag {
+    Default
+    Named
+    String
+    Numeric
+}
+
+/// Exact 1:1 port of `com.sun.tools.javac.parser.Tokens.TokenKind` from OpenJDK 26 (`openjdk/jdk26u`).
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Eof
+    Error
+    Ident
+    KwAbstract
+    KwAssert
+    KwBoolean
+    KwBreak
+    KwByte
+    KwCase
+    KwCatch
+    KwChar
+    KwClass
+    KwConst
+    KwContinue
+    KwDefault
+    KwDo
+    KwDouble
+    KwElse
+    KwEnum
+    KwExtends
+    KwFinal
+    KwFinally
+    KwFloat
+    KwFor
+    KwGoto
+    KwIf
+    KwImplements
+    KwImport
+    KwInstanceof
+    KwInt
+    KwInterface
+    KwLong
+    KwNative
+    KwNew
+    KwPackage
+    KwPrivate
+    KwProtected
+    KwPublic
+    KwReturn
+    KwShort
+    KwStatic
+    KwStrictfp
+    KwSuper
+    KwSwitch
+    KwSynchronized
+    KwThis
+    KwThrow
+    KwThrows
+    KwTransient
+    KwTry
+    KwVoid
+    KwVolatile
+    KwWhile
+    IntLit
+    LongLit
+    FloatLit
+    DoubleLit
+    CharLit
+    StringLit
+    TextBlockLit
+    KwTrue
+    KwFalse
+    KwNull
+    Underscore
+    Arrow
+    ColonColon
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Comma
+    Dot
+    Ellipsis
+    Assign
+    Gt
+    Lt
+    Bang
+    Tilde
+    Question
+    Colon
+    EqEq
+    LtEq
+    GtEq
+    BangEq
+    AmpAmp
+    PipePipe
+    PlusPlus
+    MinusMinus
+    Plus
+    Minus
+    Star
+    Slash
+    Amp
+    Pipe
+    Caret
+    Percent
+    LShift
+    RShift
+    URShift
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    AmpEq
+    PipeEq
+    CaretEq
+    PercentEq
+    LShiftEq
+    RShiftEq
+    URShiftEq
+    At
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub text: str
+    pub span: javac.util.Span
+}
+
+pub fn Token.is_contextual(tok: Token, word: str) -> bool {
+    tok.kind is .Ident && tok.text == word
+}
+
+/// Keyword table matching `Tokens.java` in OpenJDK 26.
+pub fn lookup_keyword(word: str) -> TokenKind {
+    match word {
+        "_" => .Underscore
+        "abstract" => .KwAbstract
+        "assert" => .KwAssert
+        "boolean" => .KwBoolean
+        "break" => .KwBreak
+        "byte" => .KwByte
+        "case" => .KwCase
+        "catch" => .KwCatch
+        "char" => .KwChar
+        "class" => .KwClass
+        "const" => .KwConst
+        "continue" => .KwContinue
+        "default" => .KwDefault
+        "do" => .KwDo
+        "double" => .KwDouble
+        "else" => .KwElse
+        "enum" => .KwEnum
+        "extends" => .KwExtends
+        "false" => .KwFalse
+        "final" => .KwFinal
+        "finally" => .KwFinally
+        "float" => .KwFloat
+        "for" => .KwFor
+        "goto" => .KwGoto
+        "if" => .KwIf
+        "implements" => .KwImplements
+        "import" => .KwImport
+        "instanceof" => .KwInstanceof
+        "int" => .KwInt
+        "interface" => .KwInterface
+        "long" => .KwLong
+        "native" => .KwNative
+        "new" => .KwNew
+        "null" => .KwNull
+        "package" => .KwPackage
+        "private" => .KwPrivate
+        "protected" => .KwProtected
+        "public" => .KwPublic
+        "return" => .KwReturn
+        "short" => .KwShort
+        "static" => .KwStatic
+        "strictfp" => .KwStrictfp
+        "super" => .KwSuper
+        "switch" => .KwSwitch
+        "synchronized" => .KwSynchronized
+        "this" => .KwThis
+        "throw" => .KwThrow
+        "throws" => .KwThrows
+        "transient" => .KwTransient
+        "true" => .KwTrue
+        "try" => .KwTry
+        "void" => .KwVoid
+        "volatile" => .KwVolatile
+        "while" => .KwWhile
+        _ => .Ident
+    }
+}

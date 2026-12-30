@@ -1,0 +1,68 @@
+namespace javac.util
+
+/// Interned identifier handle (`com.sun.tools.javac.util.Name`).
+@derive(Copy, Eq, Hash, Show)
+pub struct NameId {
+    pub raw: u32
+}
+
+/// Arena-backed string interner (`com.sun.tools.javac.util.Names`).
+pub struct Names {
+    pub strings: Vec<str>
+    priv index: Map<str, u32>
+    pub init: NameId
+    pub clinit: NameId
+    pub java_lang_object: NameId
+    pub java_lang_string: NameId
+    pub java_lang_record: NameId
+    pub java_lang_enum: NameId
+    pub main_name: NameId
+    pub length: NameId
+    pub to_string: NameId
+    pub equals: NameId
+    pub hash_code: NameId
+}
+
+pub fn Names.new() -> Names {
+    let t = Names {
+        strings: [],
+        index: Map.new(),
+        init: NameId { raw: 0 },
+        clinit: NameId { raw: 0 },
+        java_lang_object: NameId { raw: 0 },
+        java_lang_string: NameId { raw: 0 },
+        java_lang_record: NameId { raw: 0 },
+        java_lang_enum: NameId { raw: 0 },
+        main_name: NameId { raw: 0 },
+        length: NameId { raw: 0 },
+        to_string: NameId { raw: 0 },
+        equals: NameId { raw: 0 },
+        hash_code: NameId { raw: 0 },
+    }
+    t.init = t.intern("<init>")
+    t.clinit = t.intern("<clinit>")
+    t.java_lang_object = t.intern("java/lang/Object")
+    t.java_lang_string = t.intern("java/lang/String")
+    t.java_lang_record = t.intern("java/lang/Record")
+    t.java_lang_enum = t.intern("java/lang/Enum")
+    t.main_name = t.intern("main")
+    t.length = t.intern("length")
+    t.to_string = t.intern("toString")
+    t.equals = t.intern("equals")
+    t.hash_code = t.intern("hashCode")
+    t
+}
+
+pub fn Names.intern(mut t: Names, s: str) -> NameId {
+    if t.index.lookup(s) is .Some(id) {
+        return NameId { raw: id }
+    }
+    let id = t.strings.len().to_u32()
+    t.strings.push(s.clone())
+    t.index.insert(s.clone(), id)
+    NameId { raw: id }
+}
+
+pub fn Names.get(t: Names, id: NameId) -> view str {
+    t.strings[id.raw.to_u64()]
+}

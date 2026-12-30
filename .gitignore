@@ -1,0 +1,10 @@
+.blood/
+upstream/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/javac26

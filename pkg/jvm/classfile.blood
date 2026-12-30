@@ -1,0 +1,65 @@
+namespace javac.jvm
+
+/// Port of `com.sun.tools.javac.jvm.ClassFile` constants from OpenJDK 26.
+pub const JAVA_MAGIC: u32 = 0xCAFEBABEu32
+pub const PREVIEW_MINOR_VERSION: u16 = 65535
+
+pub const ACC_PUBLIC: u16 = 0x0001
+pub const ACC_PRIVATE: u16 = 0x0002
+pub const ACC_PROTECTED: u16 = 0x0004
+pub const ACC_STATIC: u16 = 0x0008
+pub const ACC_FINAL: u16 = 0x0010
+pub const ACC_SUPER: u16 = 0x0020
+pub const ACC_SYNCHRONIZED: u16 = 0x0020
+pub const ACC_BRIDGE: u16 = 0x0040
+pub const ACC_VOLATILE: u16 = 0x0040
+pub const ACC_VARARGS: u16 = 0x0080
+pub const ACC_TRANSIENT: u16 = 0x0080
+pub const ACC_NATIVE: u16 = 0x0100
+pub const ACC_INTERFACE: u16 = 0x0200
+pub const ACC_ABSTRACT: u16 = 0x0400
+pub const ACC_STRICT: u16 = 0x0800
+pub const ACC_SYNTHETIC: u16 = 0x1000
+pub const ACC_ANNOTATION: u16 = 0x2000
+pub const ACC_ENUM: u16 = 0x4000
+pub const ACC_MODULE: u16 = 0x8000
+
+// JVMS §4.4 Constant Pool tags (including Module=19 and Package=20 for JDK 9..26 classfiles).
+pub const CP_UTF8: u8 = 1
+pub const CP_INTEGER: u8 = 3
+pub const CP_FLOAT: u8 = 4
+pub const CP_LONG: u8 = 5
+pub const CP_DOUBLE: u8 = 6
+pub const CP_CLASS: u8 = 7
+pub const CP_STRING: u8 = 8
+pub const CP_FIELDREF: u8 = 9
+pub const CP_METHODREF: u8 = 10
+pub const CP_INTERFACE_METHODREF: u8 = 11
+pub const CP_NAME_AND_TYPE: u8 = 12
+pub const CP_METHOD_HANDLE: u8 = 15
+pub const CP_METHOD_TYPE: u8 = 16
+pub const CP_DYNAMIC: u8 = 17
+pub const CP_INVOKE_DYNAMIC: u8 = 18
+pub const CP_MODULE: u8 = 19
+pub const CP_PACKAGE: u8 = 20
+
+// JVMS §6.5 newarray type codes
+pub const T_BOOLEAN: u8 = 4
+pub const T_CHAR: u8 = 5
+pub const T_FLOAT: u8 = 6
+pub const T_DOUBLE: u8 = 7
+pub const T_BYTE: u8 = 8
+pub const T_SHORT: u8 = 9
+pub const T_INT: u8 = 10
+pub const T_LONG: u8 = 11
+
+// JVMS §4.7.4 StackMapTable verification_type_info tags
+pub const ITEM_TOP: u8 = 0
+pub const ITEM_INTEGER: u8 = 1
+pub const ITEM_FLOAT: u8 = 2
+pub const ITEM_DOUBLE: u8 = 3
+pub const ITEM_LONG: u8 = 4
+pub const ITEM_NULL: u8 = 5
+pub const ITEM_UNINITIALIZED_THIS: u8 = 6
+pub const ITEM_OBJECT: u8 = 7
+pub const ITEM_UNINITIALIZED: u8 = 8

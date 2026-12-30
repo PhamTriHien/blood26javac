@@ -1,0 +1,28 @@
+namespace javac.util
+
+/// Compiler configuration (`com.sun.tools.javac.util.Options`).
+pub struct Options {
+    pub release: u16 = 26
+    pub enable_preview: bool = false
+    pub output_dir: str = "."
+    pub classpath: Vec<str> = []
+    pub system_jdk: Option<str> = .None
+    pub emit_ast: bool = false
+    pub dump_bytecode: bool = false
+}
+
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+pub fn Options.classfile_major(options: Options) -> u16 {
+    options.release + 44
+}
+
+pub fn Options.classfile_minor(options: Options) -> u16 {
+    if options.enable_preview { 65535 } else { 0 }
+}
+
+pub fn Options.is_supported_release(release: u16) -> bool {
+    release >= 8 && release <= 26
+}

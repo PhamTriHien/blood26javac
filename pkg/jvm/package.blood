@@ -1,0 +1,9 @@
+Package {
+    name: "javac.jvm"
+    version: "26.0.0"
+    deps: [
+        Dep { name: "javac.util" }
+        Dep { name: "javac.code" }
+        Dep { name: "javac.tree" }
+    ]
+}

@@ -1,0 +1,1777 @@
+namespace javac.jvm
+
+/// Compiled `.class` artifact produced by `javac.jvm.emit_program` (`Gen.java`).
+pub struct EmittedClass {
+    pub internal_name: str
+    pub bytes: Vec<u8>
+}
+
+priv struct LocalVarSlot {
+    name: str
+    slot: u16
+    ty: javac.code.SemType
+    is_unnamed: bool
+}
+
+priv struct LoopTarget {
+    label: Option<str>
+    break_lbl: u32
+    continue_lbl: Option<u32>
+}
+
+priv struct MethodCtx {
+    owner_internal: str
+    super_internal: str
+    this_cp: u16
+    return_type: javac.code.SemType
+    in_ctor: bool
+    next_slot: u16
+    scopes: Vec<Vec<LocalVarSlot>>
+    loops: Vec<LoopTarget>
+    switch_result_slots: Vec<(u16, javac.code.SemType, u32)>
+    pending_label: Option<str>
+}
+
+priv fn MethodCtx.push_scope(mut ctx: MethodCtx) { ctx.scopes.push([]) }
+
+priv fn MethodCtx.pop_scope(mut ctx: MethodCtx, mut cb: Code) {
+    let popped = ctx.scopes.pop() ?? []
+    for lv in popped { cb.clear_local(lv.slot, lv.ty.slot_size() == 2) }
+}
+
+priv fn MethodCtx.alloc_temp(mut ctx: MethodCtx, ty: javac.code.SemType) -> u16 {
+    let s = ctx.next_slot
+    ctx.next_slot += ty.slot_size()
+    s
+}
+
+priv fn MethodCtx.declare_local(mut ctx: MethodCtx, name: str, ty: javac.code.SemType, is_unnamed: bool) -> u16 {
+    let slot = ctx.next_slot
+    ctx.next_slot += ty.slot_size()
+    if ctx.scopes.is_empty() { ctx.scopes.push([]) }
+    let last = ctx.scopes.len() - 1
+    ctx.scopes[last].push(LocalVarSlot { name: name.clone(), slot, ty: ty.clone(), is_unnamed })
+    slot
+}
+
+priv fn MethodCtx.lookup_local(ctx: MethodCtx, name: str) -> Option<LocalVarSlot> {
+    let i = ctx.scopes.len()
+    while i > 0 {
+        i -= 1
+        for lv in ctx.scopes[i] {
+            if !lv.is_unnamed && lv.name == name { return .Some(lv.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn emit_convert(mut cb: Code, from: javac.code.SemType, to: javac.code.SemType, mut cp: PoolWriter) {
+    if from == to || (from is .Error) || (to is .Error) || to.is_void() { return }
+    match (from, to) {
+        (.Prim { prim: fp }, .Prim { prim: tp }) => {
+            if fp == tp { return }
+            match (fp, tp) {
+                (.Byte | .Short | .Char | .Int, .Long) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_I2L); cb.push_vtype(.Long) }
+                (.Byte | .Short | .Char | .Int, .Float) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_I2F); cb.push_vtype(.Float) }
+                (.Byte | .Short | .Char | .Int, .Double) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_I2D); cb.push_vtype(.Double) }
+                (.Byte | .Short | .Char | .Int, .Byte) => cb.emit_u8(OP_I2B)
+                (.Byte | .Short | .Char | .Int, .Short) => cb.emit_u8(OP_I2S)
+                (.Byte | .Short | .Char | .Int, .Char) => cb.emit_u8(OP_I2C)
+                (.Long, .Int) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_L2I); cb.push_vtype(.Integer) }
+                (.Long, .Byte) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_L2I); cb.emit_u8(OP_I2B); cb.push_vtype(.Integer) }
+                (.Long, .Short) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_L2I); cb.emit_u8(OP_I2S); cb.push_vtype(.Integer) }
+                (.Long, .Char) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_L2I); cb.emit_u8(OP_I2C); cb.push_vtype(.Integer) }
+                (.Long, .Float) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_L2F); cb.push_vtype(.Float) }
+                (.Long, .Double) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_L2D); cb.push_vtype(.Double) }
+                (.Float, .Int) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_F2I); cb.push_vtype(.Integer) }
+                (.Float, .Long) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_F2L); cb.push_vtype(.Long) }
+                (.Float, .Double) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_F2D); cb.push_vtype(.Double) }
+                (.Double, .Int) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_D2I); cb.push_vtype(.Integer) }
+                (.Double, .Byte) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_D2I); cb.emit_u8(OP_I2B); cb.push_vtype(.Integer) }
+                (.Double, .Short) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_D2I); cb.emit_u8(OP_I2S); cb.push_vtype(.Integer) }
+                (.Double, .Char) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_D2I); cb.emit_u8(OP_I2C); cb.push_vtype(.Integer) }
+                (.Double, .Long) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_D2L); cb.push_vtype(.Long) }
+                (.Double, .Float) => { let _ = cb.pop_vtype(); cb.emit_u8(OP_D2F); cb.push_vtype(.Float) }
+                _ => ()
+            }
+        }
+        (.Prim { prim: fp }, .Class { .. }) => {
+            let box_cls = javac.code.boxed_class_name(fp)
+            let pdesc = javac.code.prim_descriptor(fp)
+            cb.emit_invoke(.Static, box_cls, "valueOf", "($pdesc)L$box_cls;", [from.clone()], .Class { internal_name: box_cls.clone() }, mut cp)
+        }
+        (.Class { internal_name }, .Prim { prim: tp }) => {
+            let actual_prim = javac.code.unboxed_prim(internal_name) ?? tp
+            let box_cls = javac.code.boxed_class_name(actual_prim)
+            if internal_name == "java/lang/Object" || internal_name == "java/lang/Number" {
+                let cidx = cp.add_class(box_cls)
+                let _ = cb.pop_vtype()
+                cb.emit_u8(OP_CHECKCAST)
+                cb.emit_u16(cidx)
+                cb.push_vtype(.Object { class_cp_idx: cidx })
+            }
+            let um = javac.code.unbox_method_name(actual_prim)
+            let udesc = "()${javac.code.prim_descriptor(actual_prim)}"
+            let unboxed = javac.code.SemType.Prim { prim: actual_prim }
+            cb.emit_invoke(.Virtual, box_cls, um, udesc, [], unboxed, mut cp)
+            emit_convert(mut cb, unboxed, to, mut cp)
+        }
+        _ => ()
+    }
+}
+
+priv fn emit_string_append_arg(mut cb: Code, arg_ty: javac.code.SemType, mut cp: PoolWriter) {
+    let pty = match arg_ty {
+        .Prim { prim } => match prim {
+            .Boolean => javac.code.SemType.boolean()
+            .Char => javac.code.SemType.char()
+            .Byte | .Short | .Int => javac.code.SemType.int()
+            .Long => javac.code.SemType.long()
+            .Float => javac.code.SemType.float()
+            .Double => javac.code.SemType.double()
+            .Void => javac.code.SemType.object()
+        }
+        .Class { internal_name } => if internal_name == "java/lang/String" { javac.code.SemType.string() } else { javac.code.SemType.object() }
+        _ => javac.code.SemType.object()
+    }
+    let sb_ty = javac.code.SemType.Class { internal_name: "java/lang/StringBuilder" }
+    let desc = "(${pty.jvm_descriptor()})Ljava/lang/StringBuilder;"
+    cb.emit_invoke(.Virtual, "java/lang/StringBuilder", "append", desc, [pty], sb_ty, mut cp)
+}
+
+priv fn emit_primitive_exact_check(mut cb: Code, from_p: javac.code.PrimType, to_p: javac.code.PrimType, mut cp: PoolWriter) {
+    if javac.code.primitive_exactness(from_p, to_p) is .UnconditionallyExact {
+        cb.emit_pop(.Prim { prim: from_p })
+        cb.emit_iconst(1, mut cp)
+        return
+    }
+    let ok_lbl = cb.new_label()
+    let done_lbl = cb.new_label()
+    match (from_p, to_p) {
+        (.Int, .Byte) => { cb.emit_dup(.Prim { prim: .Int }); cb.emit_u8(OP_I2B); cb.emit_jump(OP_IF_ICMPEQ, ok_lbl) }
+        (.Int, .Short) => { cb.emit_dup(.Prim { prim: .Int }); cb.emit_u8(OP_I2S); cb.emit_jump(OP_IF_ICMPEQ, ok_lbl) }
+        (.Int, .Char) => { cb.emit_dup(.Prim { prim: .Int }); cb.emit_u8(OP_I2C); cb.emit_jump(OP_IF_ICMPEQ, ok_lbl) }
+        (.Int, .Float) => {
+            cb.emit_dup(.Prim { prim: .Int })
+            let _ = cb.pop_vtype(); cb.emit_u8(OP_I2F); cb.push_vtype(.Float)
+            let _ = cb.pop_vtype(); cb.emit_u8(OP_F2I); cb.push_vtype(.Integer)
+            cb.emit_jump(OP_IF_ICMPEQ, ok_lbl)
+        }
+        (.Long, .Int) | (.Long, .Byte) | (.Long, .Short) | (.Long, .Char) => {
+            cb.emit_dup(.Prim { prim: .Long })
+            emit_convert(mut cb, .Prim { prim: .Long }, .Prim { prim: to_p }, mut cp)
+            emit_convert(mut cb, .Prim { prim: to_p }, .Prim { prim: .Long }, mut cp)
+            cb.pop_n(2); cb.emit_u8(OP_LCMP); cb.push_vtype(.Integer)
+            cb.emit_jump(OP_IFEQ, ok_lbl)
+        }
+        (.Double, .Int) | (.Double, .Byte) | (.Double, .Short) | (.Double, .Char) | (.Double, .Long) | (.Double, .Float) => {
+            cb.emit_dup(.Prim { prim: .Double })
+            emit_convert(mut cb, .Prim { prim: .Double }, .Prim { prim: to_p }, mut cp)
+            emit_convert(mut cb, .Prim { prim: to_p }, .Prim { prim: .Double }, mut cp)
+            cb.pop_n(2); cb.emit_u8(OP_DCMPL); cb.push_vtype(.Integer)
+            cb.emit_jump(OP_IFEQ, ok_lbl)
+        }
+        (.Float, .Int) | (.Float, .Byte) | (.Float, .Short) | (.Float, .Char) => {
+            cb.emit_dup(.Prim { prim: .Float })
+            emit_convert(mut cb, .Prim { prim: .Float }, .Prim { prim: to_p }, mut cp)
+            emit_convert(mut cb, .Prim { prim: to_p }, .Prim { prim: .Float }, mut cp)
+            cb.pop_n(2); cb.emit_u8(OP_FCMPL); cb.push_vtype(.Integer)
+            cb.emit_jump(OP_IFEQ, ok_lbl)
+        }
+        (.Byte, .Char) | (.Short, .Char) | (.Char, .Byte) | (.Char, .Short) | (.Short, .Byte) => {
+            cb.emit_dup(.Prim { prim: from_p })
+            emit_convert(mut cb, .Prim { prim: from_p }, .Prim { prim: to_p }, mut cp)
+            cb.emit_jump(OP_IF_ICMPEQ, ok_lbl)
+        }
+        _ => { cb.emit_pop(.Prim { prim: from_p }); cb.emit_jump(OP_GOTO, ok_lbl) }
+    }
+    cb.emit_iconst(0, mut cp)
+    cb.emit_jump(OP_GOTO, done_lbl)
+    cb.mark_label(ok_lbl)
+    cb.emit_iconst(1, mut cp)
+    cb.mark_label(done_lbl)
+}
+
+priv fn emit_cmp_bool(mut cb: Code, op: javac.tree.BinaryOp, lhs_ty: javac.code.SemType, rhs_ty: javac.code.SemType, mut cp: PoolWriter) {
+    let true_lbl = cb.new_label()
+    let end_lbl = cb.new_label()
+    if lhs_ty.is_reference() || rhs_ty.is_reference() {
+        cb.emit_jump(if op is .Eq { OP_IF_ACMPEQ } else { OP_IF_ACMPNE }, true_lbl)
+    } else {
+        let promo = javac.code.binary_numeric_promotion(lhs_ty, rhs_ty)
+        match promo {
+            .Prim { prim: .Long } => {
+                cb.pop_n(2); cb.emit_u8(OP_LCMP); cb.push_vtype(.Integer)
+                let jmp = match op { .Eq => OP_IFEQ, .Ne => OP_IFNE, .Lt => OP_IFLT, .Le => OP_IFLE, .Gt => OP_IFGT, _ => OP_IFGE }
+                cb.emit_jump(jmp, true_lbl)
+            }
+            .Prim { prim: .Float } => {
+                cb.pop_n(2); cb.emit_u8(if op is .Lt || op is .Le { OP_FCMPG } else { OP_FCMPL }); cb.push_vtype(.Integer)
+                let jmp = match op { .Eq => OP_IFEQ, .Ne => OP_IFNE, .Lt => OP_IFLT, .Le => OP_IFLE, .Gt => OP_IFGT, _ => OP_IFGE }
+                cb.emit_jump(jmp, true_lbl)
+            }
+            .Prim { prim: .Double } => {
+                cb.pop_n(2); cb.emit_u8(if op is .Lt || op is .Le { OP_DCMPG } else { OP_DCMPL }); cb.push_vtype(.Integer)
+                let jmp = match op { .Eq => OP_IFEQ, .Ne => OP_IFNE, .Lt => OP_IFLT, .Le => OP_IFLE, .Gt => OP_IFGT, _ => OP_IFGE }
+                cb.emit_jump(jmp, true_lbl)
+            }
+            _ => {
+                let jmp = match op { .Eq => OP_IF_ICMPEQ, .Ne => OP_IF_ICMPNE, .Lt => OP_IF_ICMPLT, .Le => OP_IF_ICMPLE, .Gt => OP_IF_ICMPGT, _ => OP_IF_ICMPGE }
+                cb.emit_jump(jmp, true_lbl)
+            }
+        }
+    }
+    cb.emit_iconst(0, mut cp)
+    cb.emit_jump(OP_GOTO, end_lbl)
+    cb.mark_label(true_lbl)
+    cb.emit_iconst(1, mut cp)
+    cb.mark_label(end_lbl)
+}
+
+priv fn emit_arith_op(mut cb: Code, op: javac.tree.BinaryOp, ty: javac.code.SemType) {
+    let prim: javac.code.PrimType = match ty { .Prim { prim } => prim, _ => .Int }
+    cb.pop_n(2)
+    let code: u8 = match (op, prim) {
+        (.Add, .Long) => OP_LADD, (.Add, .Float) => OP_FADD, (.Add, .Double) => OP_DADD, (.Add, _) => OP_IADD
+        (.Sub, .Long) => OP_LSUB, (.Sub, .Float) => OP_FSUB, (.Sub, .Double) => OP_DSUB, (.Sub, _) => OP_ISUB
+        (.Mul, .Long) => OP_LMUL, (.Mul, .Float) => OP_FMUL, (.Mul, .Double) => OP_DMUL, (.Mul, _) => OP_IMUL
+        (.Div, .Long) => OP_LDIV, (.Div, .Float) => OP_FDIV, (.Div, .Double) => OP_DDIV, (.Div, _) => OP_IDIV
+        (.Mod, .Long) => OP_LREM, (.Mod, .Float) => OP_FREM, (.Mod, .Double) => OP_DREM, (.Mod, _) => OP_IREM
+        (.Shl, .Long) => OP_LSHL, (.Shl, _) => OP_ISHL
+        (.Shr, .Long) => OP_LSHR, (.Shr, _) => OP_ISHR
+        (.UShr, .Long) => OP_LUSHR, (.UShr, _) => OP_IUSHR
+        (.BitAnd, .Long) => OP_LAND, (.BitAnd, _) => OP_IAND
+        (.BitOr, .Long) => OP_LOR, (.BitOr, _) => OP_IOR
+        (.BitXor, .Long) => OP_LXOR, _ => OP_IXOR
+    }
+    cb.emit_u8(code)
+    let vt: VType = match prim { .Long => .Long, .Float => .Float, .Double => .Double, _ => .Integer }
+    cb.push_vtype(vt)
+}
+
+priv fn emit_array_load(mut cb: Code, elem_ty: javac.code.SemType, mut cp: PoolWriter) {
+    cb.pop_n(2)
+    match elem_ty {
+        .Prim { prim } => match prim {
+            .Boolean | .Byte => { cb.emit_u8(OP_BALOAD); cb.push_vtype(.Integer) }
+            .Short => { cb.emit_u8(OP_SALOAD); cb.push_vtype(.Integer) }
+            .Char => { cb.emit_u8(OP_CALOAD); cb.push_vtype(.Integer) }
+            .Int => { cb.emit_u8(OP_IALOAD); cb.push_vtype(.Integer) }
+            .Long => { cb.emit_u8(OP_LALOAD); cb.push_vtype(.Long) }
+            .Float => { cb.emit_u8(OP_FALOAD); cb.push_vtype(.Float) }
+            .Double => { cb.emit_u8(OP_DALOAD); cb.push_vtype(.Double) }
+            .Void => ()
+        }
+        _ => { cb.emit_u8(OP_AALOAD); cb.push_vtype(vtype_of_sem(elem_ty, mut cp)) }
+    }
+}
+
+priv fn emit_array_store(mut cb: Code, elem_ty: javac.code.SemType) {
+    cb.pop_n(3)
+    match elem_ty {
+        .Prim { prim } => match prim {
+            .Boolean | .Byte => cb.emit_u8(OP_BASTORE)
+            .Short => cb.emit_u8(OP_SASTORE)
+            .Char => cb.emit_u8(OP_CASTORE)
+            .Int => cb.emit_u8(OP_IASTORE)
+            .Long => cb.emit_u8(OP_LASTORE)
+            .Float => cb.emit_u8(OP_FASTORE)
+            .Double => cb.emit_u8(OP_DASTORE)
+            .Void => ()
+        }
+        _ => cb.emit_u8(OP_AASTORE)
+    }
+}
+
+priv fn newarray_atype(p: javac.code.PrimType) -> u8 {
+    match p {
+        .Boolean => T_BOOLEAN, .Char => T_CHAR, .Float => T_FLOAT, .Double => T_DOUBLE
+        .Byte => T_BYTE, .Short => T_SHORT, .Int => T_INT, .Long => T_LONG, .Void => T_INT
+    }
+}
+
+priv fn emit_expr(
+    eid: javac.tree.ExprId,
+    pool: javac.tree.AstPool,
+    prog: javac.code.TypedProgram,
+    lmap: javac.util.LineMap,
+    mut ctx: MethodCtx,
+    mut cb: Code,
+    mut cp: PoolWriter,
+) {
+    let node = pool.exprs[eid.raw.to_u64()]
+    let expr_ty = prog.expr_types[eid.raw.to_u64()]
+    cb.record_line(lmap.locate(node.span.start).line.to_u16())
+
+    match node.kind {
+        .IntLit { value } => cb.emit_iconst(value.to_i32(), mut cp)
+        .LongLit { value } => cb.emit_lconst(value, mut cp)
+        .FloatLit { value } => cb.emit_fconst(value, mut cp)
+        .DoubleLit { value } => cb.emit_dconst(value, mut cp)
+        .CharLit { value } => cb.emit_iconst(value.to_i32(), mut cp)
+        .BoolLit { value } => cb.emit_iconst(if value { 1 } else { 0 }, mut cp)
+        .StringLit { value } => cb.emit_string(value, mut cp)
+        .NullLit => { cb.emit_u8(OP_ACONST_NULL); cb.push_vtype(.Null) }
+        .This | .Super => cb.emit_load(0, .Class { internal_name: ctx.owner_internal.clone() }, mut cp)
+        .Paren { inner } => emit_expr(inner, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        .Ident { name } => {
+            if ctx.lookup_local(name) is .Some(lv) {
+                cb.emit_load(lv.slot, lv.ty, mut cp)
+            } else if prog.field_targets.lookup(eid.raw) is .Some(rf) {
+                let fr = cp.add_fieldref(rf.owner, rf.name, rf.descriptor)
+                if rf.is_static {
+                    cb.emit_u8(OP_GETSTATIC); cb.emit_u16(fr)
+                } else {
+                    cb.emit_load(0, .Class { internal_name: ctx.owner_internal.clone() }, mut cp)
+                    let _ = cb.pop_vtype()
+                    cb.emit_u8(OP_GETFIELD); cb.emit_u16(fr)
+                }
+                cb.push_vtype(vtype_of_sem(rf.field_type, mut cp))
+            }
+        }
+        .Unary { op, expr } => {
+            let inner_ty = prog.expr_types[expr.raw.to_u64()]
+            match op {
+                .Pos => emit_expr(expr, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                .Neg => {
+                    let inner_node = pool.exprs[expr.raw.to_u64()]
+                    if inner_node.kind is .IntLit { value } { cb.emit_iconst((-value).to_i32(), mut cp) }
+                    else if inner_node.kind is .LongLit { value } { cb.emit_lconst(0i64.wrapping_sub(value), mut cp) }
+                    else {
+                        emit_expr(expr, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                        let promo = javac.code.unary_numeric_promotion(inner_ty)
+                        emit_convert(mut cb, inner_ty, promo, mut cp)
+                        match promo {
+                            .Prim { prim: .Long } => cb.emit_u8(OP_LNEG)
+                            .Prim { prim: .Float } => cb.emit_u8(OP_FNEG)
+                            .Prim { prim: .Double } => cb.emit_u8(OP_DNEG)
+                            _ => cb.emit_u8(OP_INEG)
+                        }
+                    }
+                }
+                .BitNot => {
+                    emit_expr(expr, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    let promo = javac.code.unary_numeric_promotion(inner_ty)
+                    emit_convert(mut cb, inner_ty, promo, mut cp)
+                    if promo is .Prim { prim: .Long } { cb.emit_lconst(-1, mut cp); emit_arith_op(mut cb, .BitXor, promo) }
+                    else { cb.emit_iconst(-1, mut cp); emit_arith_op(mut cb, .BitXor, promo) }
+                }
+                .LogNot => {
+                    emit_expr(expr, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    cb.emit_iconst(1, mut cp)
+                    emit_arith_op(mut cb, .BitXor, javac.code.SemType.int())
+                }
+                .PreInc | .PreDec | .PostInc | .PostDec => {
+                    let delta: i32 = if op is .PreInc || op is .PostInc { 1 } else { -1 }
+                    let is_post = op is .PostInc || op is .PostDec
+                    emit_inc_dec(expr, delta, is_post, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                }
+            }
+        }
+        .Binary { op, left, right } => {
+            let lt = prog.expr_types[left.raw.to_u64()]
+            let rt = prog.expr_types[right.raw.to_u64()]
+            if op is .Add && (lt.is_string() || rt.is_string()) {
+                let sb_cp = cp.add_class("java/lang/StringBuilder")
+                let sb_ty = javac.code.SemType.Class { internal_name: "java/lang/StringBuilder" }
+                let new_pc = cb.cur_pc()
+                cb.emit_u8(OP_NEW); cb.emit_u16(sb_cp); cb.push_vtype(.Uninitialized { new_pc })
+                cb.emit_dup(sb_ty)
+                cb.emit_invoke(.Special, "java/lang/StringBuilder", "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+                let _ = cb.pop_vtype(); cb.push_vtype(.Object { class_cp_idx: sb_cp })
+                emit_string_concat_chain(eid, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.emit_invoke(.Virtual, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", [], javac.code.SemType.string(), mut cp)
+            } else if op is .LogAnd {
+                let false_lbl = cb.new_label()
+                let end_lbl = cb.new_label()
+                emit_expr(left, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.emit_jump(OP_IFEQ, false_lbl)
+                emit_expr(right, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.emit_jump(OP_IFEQ, false_lbl)
+                cb.emit_iconst(1, mut cp)
+                cb.emit_jump(OP_GOTO, end_lbl)
+                cb.mark_label(false_lbl)
+                cb.emit_iconst(0, mut cp)
+                cb.mark_label(end_lbl)
+            } else if op is .LogOr {
+                let true_lbl = cb.new_label()
+                let end_lbl = cb.new_label()
+                emit_expr(left, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.emit_jump(OP_IFNE, true_lbl)
+                emit_expr(right, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.emit_jump(OP_IFNE, true_lbl)
+                cb.emit_iconst(0, mut cp)
+                cb.emit_jump(OP_GOTO, end_lbl)
+                cb.mark_label(true_lbl)
+                cb.emit_iconst(1, mut cp)
+                cb.mark_label(end_lbl)
+            } else if op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge {
+                if lt.is_reference() || rt.is_reference() {
+                    emit_expr(left, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    emit_expr(right, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    emit_cmp_bool(mut cb, op, lt, rt, mut cp)
+                } else {
+                    let promo = javac.code.binary_numeric_promotion(lt, rt)
+                    emit_expr(left, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    emit_convert(mut cb, lt, promo, mut cp)
+                    emit_expr(right, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    emit_convert(mut cb, rt, promo, mut cp)
+                    emit_cmp_bool(mut cb, op, promo, promo, mut cp)
+                }
+            } else if op is .Shl || op is .Shr || op is .UShr {
+                let promo = javac.code.unary_numeric_promotion(lt)
+                emit_expr(left, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_convert(mut cb, lt, promo, mut cp)
+                emit_expr(right, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_convert(mut cb, rt, javac.code.SemType.int(), mut cp)
+                emit_arith_op(mut cb, op, promo)
+            } else {
+                let promo = if lt.is_boolean() && rt.is_boolean() { javac.code.SemType.int() } else { javac.code.binary_numeric_promotion(lt, rt) }
+                emit_expr(left, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_convert(mut cb, lt, promo, mut cp)
+                emit_expr(right, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_convert(mut cb, rt, promo, mut cp)
+                emit_arith_op(mut cb, op, promo)
+            }
+        }
+        .Assign { op, target, value } => emit_assign(op, target, value, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        .Ternary { cond, then_expr, else_expr } => {
+            let res_slot = ctx.alloc_temp(expr_ty)
+            let else_lbl = cb.new_label()
+            let end_lbl = cb.new_label()
+            emit_expr(cond, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            cb.emit_jump(OP_IFEQ, else_lbl)
+            emit_expr(then_expr, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            emit_convert(mut cb, prog.expr_types[then_expr.raw.to_u64()], expr_ty, mut cp)
+            cb.emit_store(res_slot, expr_ty, mut cp)
+            cb.emit_jump(OP_GOTO, end_lbl)
+            cb.mark_label(else_lbl)
+            emit_expr(else_expr, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            emit_convert(mut cb, prog.expr_types[else_expr.raw.to_u64()], expr_ty, mut cp)
+            cb.emit_store(res_slot, expr_ty, mut cp)
+            cb.mark_label(end_lbl)
+            cb.emit_load(res_slot, expr_ty, mut cp)
+            cb.clear_local(res_slot, expr_ty.slot_size() == 2)
+        }
+        .Cast { expr, .. } => {
+            let src_ty = prog.expr_types[expr.raw.to_u64()]
+            emit_expr(expr, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            if expr_ty.is_reference() && src_ty.is_reference() {
+                if expr_ty != src_ty && !expr_ty.is_object() {
+                    let cidx = cp.add_class(expr_ty.jvm_class_name())
+                    let _ = cb.pop_vtype()
+                    cb.emit_u8(OP_CHECKCAST); cb.emit_u16(cidx)
+                    cb.push_vtype(.Object { class_cp_idx: cidx })
+                }
+            } else {
+                emit_convert(mut cb, src_ty, expr_ty, mut cp)
+            }
+        }
+        .InstanceOf { expr, ty: tid, binding, is_unnamed } => {
+            let src_ty = prog.expr_types[expr.raw.to_u64()]
+            let pat_ty = prog.resolved_types.lookup(tid.raw) ?? javac.code.SemType.object()
+            emit_expr(expr, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            let tmp_src = ctx.alloc_temp(src_ty)
+            cb.emit_store(tmp_src, src_ty, mut cp)
+            cb.emit_load(tmp_src, src_ty, mut cp)
+            if src_ty is .Prim { prim: sp } && pat_ty is .Prim { prim: tp } {
+                emit_primitive_exact_check(mut cb, sp, tp, mut cp)
+                if binding is .Some(bname) {
+                    if !is_unnamed {
+                        let bslot = ctx.declare_local(bname, pat_ty, false)
+                        cb.emit_load(tmp_src, src_ty, mut cp)
+                        emit_convert(mut cb, src_ty, pat_ty, mut cp)
+                        cb.emit_store(bslot, pat_ty, mut cp)
+                    }
+                }
+            } else {
+                let cidx = cp.add_class(pat_ty.jvm_class_name())
+                let _ = cb.pop_vtype()
+                cb.emit_u8(OP_INSTANCEOF); cb.emit_u16(cidx); cb.push_vtype(.Integer)
+                if binding is .Some(bname) {
+                    if !is_unnamed {
+                        let bslot = ctx.declare_local(bname, pat_ty, false)
+                        let skip_bind = cb.new_label()
+                        let after_bind = cb.new_label()
+                        cb.emit_dup(javac.code.SemType.int())
+                        cb.emit_jump(OP_IFEQ, skip_bind)
+                        cb.emit_load(tmp_src, src_ty, mut cp)
+                        let _ = cb.pop_vtype()
+                        cb.emit_u8(OP_CHECKCAST); cb.emit_u16(cidx); cb.push_vtype(.Object { class_cp_idx: cidx })
+                        cb.emit_store(bslot, pat_ty, mut cp)
+                        cb.emit_jump(OP_GOTO, after_bind)
+                        cb.mark_label(skip_bind)
+                        cb.emit_u8(OP_ACONST_NULL); cb.push_vtype(.Null)
+                        cb.emit_store(bslot, pat_ty, mut cp)
+                        cb.mark_label(after_bind)
+                    }
+                }
+            }
+            cb.clear_local(tmp_src, src_ty.slot_size() == 2)
+        }
+        .FieldAccess { target, .. } => {
+            if prog.field_targets.lookup(eid.raw) is .Some(rf) {
+                if rf.is_array_length {
+                    emit_expr(target, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    let _ = cb.pop_vtype(); cb.emit_u8(OP_ARRAYLENGTH); cb.push_vtype(.Integer)
+                } else if rf.is_static {
+                    let fr = cp.add_fieldref(rf.owner, rf.name, rf.descriptor)
+                    cb.emit_u8(OP_GETSTATIC); cb.emit_u16(fr)
+                    cb.push_vtype(vtype_of_sem(rf.field_type, mut cp))
+                } else {
+                    emit_expr(target, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    let fr = cp.add_fieldref(rf.owner, rf.name, rf.descriptor)
+                    let _ = cb.pop_vtype(); cb.emit_u8(OP_GETFIELD); cb.emit_u16(fr)
+                    cb.push_vtype(vtype_of_sem(rf.field_type, mut cp))
+                }
+            }
+        }
+        .ArrayAccess { target, index } => {
+            emit_expr(target, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            emit_expr(index, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            emit_convert(mut cb, prog.expr_types[index.raw.to_u64()], javac.code.SemType.int(), mut cp)
+            emit_array_load(mut cb, expr_ty, mut cp)
+        }
+        .Call { callee, args, .. } => {
+            if prog.call_targets.lookup(eid.raw) is .Some(rc) {
+                if !(rc.invoke_kind is .Static) {
+                    if callee is .Some(recv_id) { emit_expr(recv_id, pool, prog, lmap, mut ctx, mut cb, mut cp) }
+                    else { cb.emit_load(0, .Class { internal_name: ctx.owner_internal.clone() }, mut cp) }
+                }
+                for i in 0..args.len() {
+                    emit_expr(args[i], pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    if i < rc.param_types.len() {
+                        emit_convert(mut cb, prog.expr_types[args[i].raw.to_u64()], rc.param_types[i], mut cp)
+                    }
+                }
+                cb.emit_invoke(rc.invoke_kind, rc.owner, rc.name, rc.descriptor, rc.param_types, rc.return_type, mut cp)
+            }
+        }
+        .NewObject { args, .. } => {
+            if prog.ctor_targets.lookup(eid.raw) is .Some(rc) {
+                let cidx = cp.add_class(rc.owner)
+                let new_pc = cb.cur_pc()
+                cb.emit_u8(OP_NEW); cb.emit_u16(cidx); cb.push_vtype(.Uninitialized { new_pc })
+                cb.emit_dup(expr_ty)
+                for i in 0..args.len() {
+                    emit_expr(args[i], pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    if i < rc.param_types.len() {
+                        emit_convert(mut cb, prog.expr_types[args[i].raw.to_u64()], rc.param_types[i], mut cp)
+                    }
+                }
+                cb.emit_invoke(.Special, rc.owner, "<init>", rc.descriptor, rc.param_types, javac.code.SemType.void(), mut cp)
+                let _ = cb.pop_vtype()
+                cb.push_vtype(.Object { class_cp_idx: cidx })
+            }
+        }
+        .NewArray { elem_ty, dims, init } => {
+            let base_ty = prog.resolved_types.lookup(elem_ty.raw) ?? javac.code.SemType.int()
+            if !init.is_empty() {
+                emit_array_alloc_with_init(base_ty, init, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            } else if !dims.is_empty() {
+                emit_expr(dims[0], pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_convert(mut cb, prog.expr_types[dims[0].raw.to_u64()], javac.code.SemType.int(), mut cp)
+                let _ = cb.pop_vtype()
+                if base_ty is .Prim { prim } {
+                    cb.emit_u8(OP_NEWARRAY); cb.emit_u8(newarray_atype(prim))
+                } else {
+                    cb.emit_u8(OP_ANEWARRAY); cb.emit_u16(cp.add_class(base_ty.jvm_class_name()))
+                }
+                cb.push_vtype(vtype_of_sem(expr_ty, mut cp))
+            }
+        }
+        .ArrayInit { elems } => {
+            let elem_ty = expr_ty.array_element() ?? javac.code.SemType.int()
+            emit_array_alloc_with_init(elem_ty, elems, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        }
+        .SwitchExpr { selector, cases } => emit_switch(selector, cases, true, expr_ty, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        .Lambda { .. } | .MethodRef { .. } => { cb.emit_u8(OP_ACONST_NULL); cb.push_vtype(.Null) }
+    }
+}
+
+priv fn emit_string_concat_chain(eid: javac.tree.ExprId, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut ctx: MethodCtx, mut cb: Code, mut cp: PoolWriter) {
+    let node = pool.exprs[eid.raw.to_u64()]
+    if node.kind is .Binary { op: .Add, left, right } {
+        let lt = prog.expr_types[left.raw.to_u64()]
+        let rt = prog.expr_types[right.raw.to_u64()]
+        if lt.is_string() || rt.is_string() {
+            if lt.is_string() && (pool.exprs[left.raw.to_u64()].kind is .Binary { op: .Add, .. }) {
+                emit_string_concat_chain(left, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            } else {
+                emit_expr(left, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_string_append_arg(mut cb, lt, mut cp)
+            }
+            emit_expr(right, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            emit_string_append_arg(mut cb, rt, mut cp)
+            return
+        }
+    }
+    emit_expr(eid, pool, prog, lmap, mut ctx, mut cb, mut cp)
+    emit_string_append_arg(mut cb, prog.expr_types[eid.raw.to_u64()], mut cp)
+}
+
+priv fn emit_array_alloc_with_init(elem_ty: javac.code.SemType, elems: Vec<javac.tree.ExprId>, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut ctx: MethodCtx, mut cb: Code, mut cp: PoolWriter) {
+    cb.emit_iconst(elems.len().to_i32(), mut cp)
+    let _ = cb.pop_vtype()
+    let arr_ty = elem_ty.with_array_dims(1)
+    if elem_ty is .Prim { prim } { cb.emit_u8(OP_NEWARRAY); cb.emit_u8(newarray_atype(prim)) }
+    else { cb.emit_u8(OP_ANEWARRAY); cb.emit_u16(cp.add_class(elem_ty.jvm_class_name())) }
+    cb.push_vtype(vtype_of_sem(arr_ty, mut cp))
+    for i in 0..elems.len() {
+        cb.emit_dup(arr_ty)
+        cb.emit_iconst(i.to_i32(), mut cp)
+        emit_expr(elems[i], pool, prog, lmap, mut ctx, mut cb, mut cp)
+        emit_convert(mut cb, prog.expr_types[elems[i].raw.to_u64()], elem_ty, mut cp)
+        emit_array_store(mut cb, elem_ty)
+    }
+}
+
+priv fn compound_binary_op(op: javac.tree.AssignOp) -> javac.tree.BinaryOp {
+    match op {
+        .AddAssign => .Add, .SubAssign => .Sub, .MulAssign => .Mul, .DivAssign => .Div
+        .ModAssign => .Mod, .BitAndAssign => .BitAnd, .BitOrAssign => .BitOr
+        .BitXorAssign => .BitXor, .ShlAssign => .Shl, .ShrAssign => .Shr, _ => .UShr
+    }
+}
+
+priv fn emit_inc_dec(target: javac.tree.ExprId, delta: i32, is_post: bool, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut ctx: MethodCtx, mut cb: Code, mut cp: PoolWriter) {
+    let tnode = pool.exprs[target.raw.to_u64()]
+    let tty = prog.expr_types[target.raw.to_u64()]
+    if tnode.kind is .Ident { name } {
+        if ctx.lookup_local(name) is .Some(lv) {
+            if is_post { cb.emit_load(lv.slot, lv.ty, mut cp) }
+            if lv.ty is .Prim { prim: .Int } && lv.slot <= 255 {
+                cb.emit_u8(OP_IINC); cb.emit_u8(lv.slot.to_u8()); cb.emit_u8(delta.to_u8())
+            } else {
+                cb.emit_load(lv.slot, lv.ty, mut cp)
+                if lv.ty is .Prim { prim: .Long } { cb.emit_lconst(delta.to_i64(), mut cp); emit_arith_op(mut cb, .Add, lv.ty) }
+                else if lv.ty is .Prim { prim: .Double } { cb.emit_dconst(delta.to_f64(), mut cp); emit_arith_op(mut cb, .Add, lv.ty) }
+                else { cb.emit_iconst(delta, mut cp); emit_arith_op(mut cb, .Add, javac.code.SemType.int()); emit_convert(mut cb, javac.code.SemType.int(), lv.ty, mut cp) }
+                cb.emit_store(lv.slot, lv.ty, mut cp)
+            }
+            if !is_post { cb.emit_load(lv.slot, lv.ty, mut cp) }
+            return
+        }
+    }
+    emit_expr(target, pool, prog, lmap, mut ctx, mut cb, mut cp)
+    let old_slot = ctx.alloc_temp(tty)
+    cb.emit_store(old_slot, tty, mut cp)
+    cb.emit_load(old_slot, tty, mut cp)
+    if tty is .Prim { prim: .Long } { cb.emit_lconst(delta.to_i64(), mut cp); emit_arith_op(mut cb, .Add, tty) }
+    else { cb.emit_iconst(delta, mut cp); emit_arith_op(mut cb, .Add, javac.code.SemType.int()); emit_convert(mut cb, javac.code.SemType.int(), tty, mut cp) }
+    let new_slot = ctx.alloc_temp(tty)
+    cb.emit_store(new_slot, tty, mut cp)
+    store_slot_to_lvalue(target, new_slot, tty, pool, prog, lmap, mut ctx, mut cb, mut cp)
+    if is_post { cb.emit_load(old_slot, tty, mut cp) } else { cb.emit_load(new_slot, tty, mut cp) }
+    cb.clear_local(old_slot, tty.slot_size() == 2)
+    cb.clear_local(new_slot, tty.slot_size() == 2)
+}
+
+priv fn store_slot_to_lvalue(target: javac.tree.ExprId, val_slot: u16, tty: javac.code.SemType, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut ctx: MethodCtx, mut cb: Code, mut cp: PoolWriter) {
+    let tnode = pool.exprs[target.raw.to_u64()]
+    match tnode.kind {
+        .Ident { name } => {
+            if ctx.lookup_local(name) is .Some(lv) {
+                cb.emit_load(val_slot, tty, mut cp); cb.emit_store(lv.slot, lv.ty, mut cp)
+            } else if prog.field_targets.lookup(target.raw) is .Some(rf) {
+                let fr = cp.add_fieldref(rf.owner, rf.name, rf.descriptor)
+                if rf.is_static {
+                    cb.emit_load(val_slot, tty, mut cp); let _ = cb.pop_vtype(); cb.emit_u8(OP_PUTSTATIC); cb.emit_u16(fr)
+                } else {
+                    cb.emit_load(0, .Class { internal_name: ctx.owner_internal.clone() }, mut cp)
+                    cb.emit_load(val_slot, tty, mut cp); cb.pop_n(2); cb.emit_u8(OP_PUTFIELD); cb.emit_u16(fr)
+                }
+            }
+        }
+        .FieldAccess { target: obj_id, .. } => {
+            if prog.field_targets.lookup(target.raw) is .Some(rf) {
+                let fr = cp.add_fieldref(rf.owner, rf.name, rf.descriptor)
+                if rf.is_static {
+                    cb.emit_load(val_slot, tty, mut cp); let _ = cb.pop_vtype(); cb.emit_u8(OP_PUTSTATIC); cb.emit_u16(fr)
+                } else {
+                    emit_expr(obj_id, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    cb.emit_load(val_slot, tty, mut cp); cb.pop_n(2); cb.emit_u8(OP_PUTFIELD); cb.emit_u16(fr)
+                }
+            }
+        }
+        .ArrayAccess { target: arr_id, index } => {
+            emit_expr(arr_id, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            emit_expr(index, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            emit_convert(mut cb, prog.expr_types[index.raw.to_u64()], javac.code.SemType.int(), mut cp)
+            cb.emit_load(val_slot, tty, mut cp)
+            emit_array_store(mut cb, tty)
+        }
+        _ => ()
+    }
+}
+
+priv fn emit_assign(op: javac.tree.AssignOp, target: javac.tree.ExprId, value: javac.tree.ExprId, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut ctx: MethodCtx, mut cb: Code, mut cp: PoolWriter) {
+    let tty = prog.expr_types[target.raw.to_u64()]
+    let vty = prog.expr_types[value.raw.to_u64()]
+    let tmp = ctx.alloc_temp(tty)
+    if op is .Assign {
+        emit_expr(value, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        emit_convert(mut cb, vty, tty, mut cp)
+        cb.emit_store(tmp, tty, mut cp)
+    } else if op is .AddAssign && tty.is_string() {
+        let sb_cp = cp.add_class("java/lang/StringBuilder")
+        let sb_ty = javac.code.SemType.Class { internal_name: "java/lang/StringBuilder" }
+        let new_pc = cb.cur_pc()
+        cb.emit_u8(OP_NEW); cb.emit_u16(sb_cp); cb.push_vtype(.Uninitialized { new_pc })
+        cb.emit_dup(sb_ty)
+        cb.emit_invoke(.Special, "java/lang/StringBuilder", "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+        let _ = cb.pop_vtype(); cb.push_vtype(.Object { class_cp_idx: sb_cp })
+        emit_expr(target, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        emit_string_append_arg(mut cb, tty, mut cp)
+        emit_expr(value, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        emit_string_append_arg(mut cb, vty, mut cp)
+        cb.emit_invoke(.Virtual, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", [], javac.code.SemType.string(), mut cp)
+        cb.emit_store(tmp, tty, mut cp)
+    } else {
+        let bop = compound_binary_op(op)
+        let promo = javac.code.binary_numeric_promotion(tty, vty)
+        emit_expr(target, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        emit_convert(mut cb, tty, promo, mut cp)
+        emit_expr(value, pool, prog, lmap, mut ctx, mut cb, mut cp)
+        if bop is .Shl || bop is .Shr || bop is .UShr { emit_convert(mut cb, vty, javac.code.SemType.int(), mut cp) }
+        else { emit_convert(mut cb, vty, promo, mut cp) }
+        emit_arith_op(mut cb, bop, promo)
+        emit_convert(mut cb, promo, tty, mut cp)
+        cb.emit_store(tmp, tty, mut cp)
+    }
+    store_slot_to_lvalue(target, tmp, tty, pool, prog, lmap, mut ctx, mut cb, mut cp)
+    cb.emit_load(tmp, tty, mut cp)
+    cb.clear_local(tmp, tty.slot_size() == 2)
+}
+
+priv fn emit_switch(selector: javac.tree.ExprId, cases: Vec<javac.tree.SwitchCase>, is_expr: bool, result_ty: javac.code.SemType, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut ctx: MethodCtx, mut cb: Code, mut cp: PoolWriter) {
+    let sel_ty = prog.expr_types[selector.raw.to_u64()]
+    let sel_slot = ctx.alloc_temp(sel_ty)
+    emit_expr(selector, pool, prog, lmap, mut ctx, mut cb, mut cp)
+    cb.emit_store(sel_slot, sel_ty, mut cp)
+
+    let end_lbl = cb.new_label()
+    let res_slot: u16 = if is_expr && !result_ty.is_void() {
+        let rs = ctx.alloc_temp(result_ty)
+        ctx.switch_result_slots.push((rs, result_ty.clone(), end_lbl))
+        rs
+    } else { 0 }
+    ctx.loops.push(LoopTarget { label: .None, break_lbl: end_lbl, continue_lbl: .None })
+
+    let case_body_lbls: Vec<u32> = []
+    for _ in 0..cases.len() { case_body_lbls.push(cb.new_label()) }
+    let default_idx: Option<u64> = .None
+
+    for ci in 0..cases.len() {
+        let sc = cases[ci]
+        let next_check = cb.new_label()
+        let is_default_only = false
+        for lbl in sc.labels {
+            if lbl is .Default {
+                default_idx = .Some(ci)
+                if sc.labels.len() == 1 { is_default_only = true }
+            }
+        }
+        if is_default_only { continue }
+        for lbl in sc.labels {
+            match lbl {
+                .Default => ()
+                .Null => {
+                    cb.emit_load(sel_slot, sel_ty, mut cp)
+                    if sc.guard is .None { cb.emit_jump(OP_IFNULL, case_body_lbls[ci]) }
+                    else {
+                        let skip_g = cb.new_label()
+                        cb.emit_jump(OP_IFNONNULL, skip_g)
+                        if sc.guard is .Some(ge) { emit_expr(ge, pool, prog, lmap, mut ctx, mut cb, mut cp); cb.emit_jump(OP_IFNE, case_body_lbls[ci]) }
+                        cb.mark_label(skip_g)
+                    }
+                }
+                .Expr { expr: le } => {
+                    let le_node = pool.exprs[le.raw.to_u64()]
+                    if sel_ty.is_string() {
+                        cb.emit_load(sel_slot, sel_ty, mut cp)
+                        let skip_eq = cb.new_label()
+                        cb.emit_jump(OP_IFNULL, skip_eq)
+                        cb.emit_load(sel_slot, sel_ty, mut cp)
+                        emit_expr(le, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                        cb.emit_invoke(.Virtual, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", [javac.code.SemType.object()], javac.code.SemType.boolean(), mut cp)
+                        cb.emit_jump(OP_IFNE, case_body_lbls[ci])
+                        cb.mark_label(skip_eq)
+                    } else if sel_ty is .Class { internal_name } && (le_node.kind is .Ident { name }) {
+                        cb.emit_load(sel_slot, sel_ty, mut cp)
+                        cb.emit_u8(OP_GETSTATIC); cb.emit_u16(cp.add_fieldref(internal_name, name, sel_ty.jvm_descriptor()))
+                        cb.push_vtype(vtype_of_sem(sel_ty, mut cp))
+                        cb.emit_jump(OP_IF_ACMPEQ, case_body_lbls[ci])
+                    } else {
+                        let promo = javac.code.binary_numeric_promotion(sel_ty, prog.expr_types[le.raw.to_u64()])
+                        cb.emit_load(sel_slot, sel_ty, mut cp)
+                        emit_convert(mut cb, sel_ty, promo, mut cp)
+                        emit_expr(le, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                        emit_convert(mut cb, prog.expr_types[le.raw.to_u64()], promo, mut cp)
+                        emit_cmp_bool(mut cb, .Eq, promo, promo, mut cp)
+                        cb.emit_jump(OP_IFNE, case_body_lbls[ci])
+                    }
+                }
+                .Pattern { pat } => {
+                    let pnode = pool.patterns[pat.raw.to_u64()]
+                    match pnode.kind {
+                        .TypePattern { ty: ptid, binding, is_unnamed } => {
+                            let pat_ty = prog.resolved_types.lookup(ptid.raw) ?? javac.code.SemType.object()
+                            if sel_ty is .Prim { prim: sp } && pat_ty is .Prim { prim: tp } {
+                                cb.emit_load(sel_slot, sel_ty, mut cp)
+                                emit_primitive_exact_check(mut cb, sp, tp, mut cp)
+                                cb.emit_jump(OP_IFEQ, next_check)
+                                if sc.guard is .Some(ge) {
+                                    ctx.push_scope()
+                                    if binding is .Some(bname) {
+                                        if !is_unnamed {
+                                            let bs = ctx.declare_local(bname, pat_ty, false)
+                                            cb.emit_load(sel_slot, sel_ty, mut cp)
+                                            emit_convert(mut cb, sel_ty, pat_ty, mut cp)
+                                            cb.emit_store(bs, pat_ty, mut cp)
+                                        }
+                                    }
+                                    emit_expr(ge, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                                    ctx.pop_scope(mut cb)
+                                    cb.emit_jump(OP_IFEQ, next_check)
+                                }
+                                cb.emit_jump(OP_GOTO, case_body_lbls[ci])
+                            } else {
+                                cb.emit_load(sel_slot, sel_ty, mut cp)
+                                let cidx = cp.add_class(pat_ty.jvm_class_name())
+                                let _ = cb.pop_vtype(); cb.emit_u8(OP_INSTANCEOF); cb.emit_u16(cidx); cb.push_vtype(.Integer)
+                                cb.emit_jump(OP_IFEQ, next_check)
+                                if sc.guard is .Some(ge) {
+                                    ctx.push_scope()
+                                    if binding is .Some(bname) {
+                                        if !is_unnamed {
+                                            let bs = ctx.declare_local(bname, pat_ty, false)
+                                            cb.emit_load(sel_slot, sel_ty, mut cp)
+                                            let _ = cb.pop_vtype(); cb.emit_u8(OP_CHECKCAST); cb.emit_u16(cidx); cb.push_vtype(.Object { class_cp_idx: cidx })
+                                            cb.emit_store(bs, pat_ty, mut cp)
+                                        }
+                                    }
+                                    emit_expr(ge, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                                    ctx.pop_scope(mut cb)
+                                    cb.emit_jump(OP_IFEQ, next_check)
+                                }
+                                cb.emit_jump(OP_GOTO, case_body_lbls[ci])
+                            }
+                        }
+                        .RecordPattern { ty: ptid, .. } => {
+                            let pat_ty = prog.resolved_types.lookup(ptid.raw) ?? javac.code.SemType.object()
+                            cb.emit_load(sel_slot, sel_ty, mut cp)
+                            let cidx = cp.add_class(pat_ty.jvm_class_name())
+                            let _ = cb.pop_vtype(); cb.emit_u8(OP_INSTANCEOF); cb.emit_u16(cidx); cb.push_vtype(.Integer)
+                            cb.emit_jump(OP_IFNE, case_body_lbls[ci])
+                        }
+                    }
+                }
+            }
+        }
+        cb.mark_label(next_check)
+    }
+
+    if default_idx is .Some(di) {
+        cb.emit_jump(OP_GOTO, case_body_lbls[di])
+    } else if is_expr {
+        let mex_cp = cp.add_class("java/lang/MatchException")
+        let np = cb.cur_pc()
+        cb.emit_u8(OP_NEW); cb.emit_u16(mex_cp); cb.push_vtype(.Uninitialized { new_pc: np })
+        cb.emit_dup(.Class { internal_name: "java/lang/MatchException" })
+        cb.emit_u8(OP_ACONST_NULL); cb.push_vtype(.Null)
+        cb.emit_u8(OP_ACONST_NULL); cb.push_vtype(.Null)
+        cb.emit_invoke(.Special, "java/lang/MatchException", "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V", [javac.code.SemType.string(), .Class { internal_name: "java/lang/Throwable" }], javac.code.SemType.void(), mut cp)
+        let _ = cb.pop_vtype(); cb.emit_u8(OP_ATHROW); cb.reachable = false
+    } else {
+        cb.emit_jump(OP_GOTO, end_lbl)
+    }
+
+    for ci in 0..cases.len() {
+        let sc = cases[ci]
+        cb.mark_label(case_body_lbls[ci])
+        ctx.push_scope()
+        for lbl in sc.labels {
+            if lbl is .Pattern { pat } {
+                let pnode = pool.patterns[pat.raw.to_u64()]
+                match pnode.kind {
+                    .TypePattern { ty: ptid, binding, is_unnamed } => {
+                        let pat_ty = prog.resolved_types.lookup(ptid.raw) ?? javac.code.SemType.object()
+                        if binding is .Some(bname) {
+                            if !is_unnamed {
+                                let bs = ctx.declare_local(bname, pat_ty, false)
+                                cb.emit_load(sel_slot, sel_ty, mut cp)
+                                if pat_ty.is_primitive() { emit_convert(mut cb, sel_ty, pat_ty, mut cp) }
+                                else {
+                                    let cidx = cp.add_class(pat_ty.jvm_class_name())
+                                    let _ = cb.pop_vtype(); cb.emit_u8(OP_CHECKCAST); cb.emit_u16(cidx); cb.push_vtype(.Object { class_cp_idx: cidx })
+                                }
+                                cb.emit_store(bs, pat_ty, mut cp)
+                            }
+                        }
+                    }
+                    .RecordPattern { ty: ptid, subpatterns } => {
+                        let pat_ty = prog.resolved_types.lookup(ptid.raw) ?? javac.code.SemType.object()
+                        if pat_ty is .Class { internal_name: rc_name } {
+                            if prog.symbols.find_class(rc_name) is .Some(ridx) {
+                                let rsym = prog.symbols.classes[ridx.to_u64()]
+                                let rec_slot = ctx.alloc_temp(pat_ty)
+                                let cidx = cp.add_class(rc_name)
+                                cb.emit_load(sel_slot, sel_ty, mut cp)
+                                let _ = cb.pop_vtype(); cb.emit_u8(OP_CHECKCAST); cb.emit_u16(cidx); cb.push_vtype(.Object { class_cp_idx: cidx })
+                                cb.emit_store(rec_slot, pat_ty, mut cp)
+                                for si in 0..subpatterns.len() {
+                                    if si < rsym.record_components.len() {
+                                        let spn = pool.patterns[subpatterns[si].raw.to_u64()]
+                                        if spn.kind is .TypePattern { binding, is_unnamed, .. } {
+                                            if binding is .Some(bname) {
+                                                if !is_unnamed {
+                                                    let comp = rsym.record_components[si]
+                                                    let bs = ctx.declare_local(bname, comp.ty, false)
+                                                    cb.emit_load(rec_slot, pat_ty, mut cp)
+                                                    cb.emit_invoke(.Virtual, rc_name, comp.name, "()${comp.ty.jvm_descriptor()}", [], comp.ty, mut cp)
+                                                    cb.emit_store(bs, comp.ty, mut cp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                cb.clear_local(rec_slot, false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if sc.body_expr is .Some(be) {
+            emit_expr(be, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            if is_expr && !result_ty.is_void() {
+                emit_convert(mut cb, prog.expr_types[be.raw.to_u64()], result_ty, mut cp)
+                cb.emit_store(res_slot, result_ty, mut cp)
+            } else { cb.emit_pop(prog.expr_types[be.raw.to_u64()]) }
+        }
+        for st_id in sc.body_stmts { emit_stmt(st_id, pool, prog, lmap, mut ctx, mut cb, mut cp) }
+        ctx.pop_scope(mut cb)
+        if cb.reachable && (sc.is_arrow || ci + 1 == cases.len()) { cb.emit_jump(OP_GOTO, end_lbl) }
+    }
+
+    let _ = ctx.loops.pop() ?? LoopTarget { label: .None, break_lbl: end_lbl, continue_lbl: .None }
+    cb.mark_label(end_lbl)
+    cb.clear_local(sel_slot, sel_ty.slot_size() == 2)
+    if is_expr && !result_ty.is_void() {
+        let _ = ctx.switch_result_slots.pop() ?? (res_slot, result_ty.clone(), end_lbl)
+        cb.emit_load(res_slot, result_ty, mut cp)
+        cb.clear_local(res_slot, result_ty.slot_size() == 2)
+    }
+}
+
+priv fn find_loop_target(loops: Vec<LoopTarget>, label: Option<str>, need_continue: bool) -> Option<u32> {
+    let i = loops.len()
+    while i > 0 {
+        i -= 1
+        let lt = loops[i]
+        let name_ok = match label {
+            .None => true
+            .Some(want) => match lt.label { .Some(have) => have == want, .None => false }
+        }
+        if name_ok {
+            if need_continue { if lt.continue_lbl is .Some(cl) { return .Some(cl) } }
+            else { return .Some(lt.break_lbl) }
+        }
+    }
+    .None
+}
+
+priv fn emit_close_resource(mut cb: Code, slot: u16, mut cp: PoolWriter) {
+    let skip = cb.new_label()
+    cb.emit_load(slot, .Class { internal_name: "java/lang/AutoCloseable" }, mut cp)
+    cb.emit_jump(OP_IFNULL, skip)
+    cb.emit_load(slot, .Class { internal_name: "java/lang/AutoCloseable" }, mut cp)
+    cb.emit_invoke(.Interface, "java/lang/AutoCloseable", "close", "()V", [], javac.code.SemType.void(), mut cp)
+    cb.mark_label(skip)
+}
+
+priv fn emit_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut ctx: MethodCtx, mut cb: Code, mut cp: PoolWriter) {
+    if !cb.reachable { return }
+    let snode = pool.stmts[sid.raw.to_u64()]
+    cb.record_line(lmap.locate(snode.span.start).line.to_u16())
+
+    match snode.kind {
+        .Empty => ()
+        .Block { stmts } => {
+            ctx.push_scope()
+            for s in stmts { emit_stmt(s, pool, prog, lmap, mut ctx, mut cb, mut cp) }
+            ctx.pop_scope(mut cb)
+        }
+        .LocalVar { ty: tid, decls, .. } => {
+            let fallback_ty = prog.local_var_types.lookup(sid.raw) ?? (prog.resolved_types.lookup(tid.raw) ?? javac.code.SemType.int())
+            let declared_base = prog.resolved_types.lookup(tid.raw) ?? fallback_ty
+            let is_var_decl = pool.types[tid.raw.to_u64()].kind is .Var
+            for d in decls {
+                if d.is_unnamed {
+                    if d.init is .Some(ie) { emit_expr(ie, pool, prog, lmap, mut ctx, mut cb, mut cp); cb.emit_pop(prog.expr_types[ie.raw.to_u64()]) }
+                } else if is_var_decl {
+                    if d.init is .Some(ie) {
+                        let ivty = prog.expr_types[ie.raw.to_u64()]
+                        let slot = ctx.declare_local(d.name, ivty, false)
+                        emit_expr(ie, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                        cb.emit_store(slot, ivty, mut cp)
+                    } else { let _ = ctx.declare_local(d.name, fallback_ty, false) }
+                } else {
+                    let vty = declared_base.with_array_dims(d.extra_dims)
+                    let slot = ctx.declare_local(d.name, vty, false)
+                    if d.init is .Some(ie) {
+                        emit_expr(ie, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                        emit_convert(mut cb, prog.expr_types[ie.raw.to_u64()], vty, mut cp)
+                        cb.emit_store(slot, vty, mut cp)
+                    }
+                }
+            }
+        }
+        .Expr { expr } => { emit_expr(expr, pool, prog, lmap, mut ctx, mut cb, mut cp); cb.emit_pop(prog.expr_types[expr.raw.to_u64()]) }
+        .If { cond, then_branch, else_branch } => {
+            ctx.push_scope()
+            let else_lbl = cb.new_label()
+            let end_lbl = cb.new_label()
+            emit_expr(cond, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            if else_branch is .Some(eb) {
+                cb.emit_jump(OP_IFEQ, else_lbl)
+                emit_stmt(then_branch, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                if cb.reachable { cb.emit_jump(OP_GOTO, end_lbl) }
+                cb.mark_label(else_lbl)
+                emit_stmt(eb, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.mark_label(end_lbl)
+            } else {
+                cb.emit_jump(OP_IFEQ, end_lbl)
+                emit_stmt(then_branch, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.mark_label(end_lbl)
+            }
+            ctx.pop_scope(mut cb)
+        }
+        .While { cond, body } => {
+            let lbl_name = ctx.pending_label.clone(); ctx.pending_label = .None
+            let start_lbl = cb.new_label(); let end_lbl = cb.new_label()
+            ctx.loops.push(LoopTarget { label: move lbl_name, break_lbl: end_lbl, continue_lbl: .Some(start_lbl) })
+            cb.mark_loop_header(start_lbl)
+            emit_expr(cond, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            cb.emit_jump(OP_IFEQ, end_lbl)
+            emit_stmt(body, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            if cb.reachable { cb.emit_jump(OP_GOTO, start_lbl) }
+            cb.mark_label(end_lbl)
+            let _ = ctx.loops.pop() ?? LoopTarget { label: .None, break_lbl: end_lbl, continue_lbl: .None }
+        }
+        .DoWhile { body, cond } => {
+            let lbl_name = ctx.pending_label.clone(); ctx.pending_label = .None
+            let start_lbl = cb.new_label(); let cond_lbl = cb.new_label(); let end_lbl = cb.new_label()
+            ctx.loops.push(LoopTarget { label: move lbl_name, break_lbl: end_lbl, continue_lbl: .Some(cond_lbl) })
+            cb.mark_loop_header(start_lbl)
+            emit_stmt(body, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            cb.mark_label(cond_lbl)
+            if cb.reachable { emit_expr(cond, pool, prog, lmap, mut ctx, mut cb, mut cp); cb.emit_jump(OP_IFNE, start_lbl) }
+            cb.mark_label(end_lbl)
+            let _ = ctx.loops.pop() ?? LoopTarget { label: .None, break_lbl: end_lbl, continue_lbl: .None }
+        }
+        .For { init_var, init_exprs, cond, update, body } => {
+            let lbl_name = ctx.pending_label.clone(); ctx.pending_label = .None
+            ctx.push_scope()
+            if init_var is .Some(iv) { emit_stmt(iv, pool, prog, lmap, mut ctx, mut cb, mut cp) }
+            for ie in init_exprs { emit_expr(ie, pool, prog, lmap, mut ctx, mut cb, mut cp); cb.emit_pop(prog.expr_types[ie.raw.to_u64()]) }
+            let cond_lbl = cb.new_label(); let update_lbl = cb.new_label(); let end_lbl = cb.new_label()
+            ctx.loops.push(LoopTarget { label: move lbl_name, break_lbl: end_lbl, continue_lbl: .Some(update_lbl) })
+            cb.mark_loop_header(cond_lbl)
+            if cond is .Some(c) { emit_expr(c, pool, prog, lmap, mut ctx, mut cb, mut cp); cb.emit_jump(OP_IFEQ, end_lbl) }
+            emit_stmt(body, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            cb.mark_label(update_lbl)
+            if cb.reachable {
+                for u in update { emit_expr(u, pool, prog, lmap, mut ctx, mut cb, mut cp); cb.emit_pop(prog.expr_types[u.raw.to_u64()]) }
+                cb.emit_jump(OP_GOTO, cond_lbl)
+            }
+            cb.mark_label(end_lbl)
+            let _ = ctx.loops.pop() ?? LoopTarget { label: .None, break_lbl: end_lbl, continue_lbl: .None }
+            ctx.pop_scope(mut cb)
+        }
+        .ForEach { name, is_unnamed, iterable, body, .. } => {
+            let lbl_name = ctx.pending_label.clone(); ctx.pending_label = .None
+            let iter_ty = prog.expr_types[iterable.raw.to_u64()]
+            let elem_ty = prog.local_var_types.lookup(sid.raw) ?? (iter_ty.array_element() ?? javac.code.SemType.object())
+            ctx.push_scope()
+            if iter_ty.is_array() {
+                let arr_slot = ctx.alloc_temp(iter_ty)
+                let idx_slot = ctx.alloc_temp(javac.code.SemType.int())
+                let len_slot = ctx.alloc_temp(javac.code.SemType.int())
+                emit_expr(iterable, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.emit_store(arr_slot, iter_ty, mut cp)
+                cb.emit_load(arr_slot, iter_ty, mut cp)
+                let _ = cb.pop_vtype(); cb.emit_u8(OP_ARRAYLENGTH); cb.push_vtype(.Integer)
+                cb.emit_store(len_slot, javac.code.SemType.int(), mut cp)
+                cb.emit_iconst(0, mut cp); cb.emit_store(idx_slot, javac.code.SemType.int(), mut cp)
+                let loop_lbl = cb.new_label(); let step_lbl = cb.new_label(); let end_lbl = cb.new_label()
+                ctx.loops.push(LoopTarget { label: move lbl_name, break_lbl: end_lbl, continue_lbl: .Some(step_lbl) })
+                cb.mark_loop_header(loop_lbl)
+                cb.emit_load(idx_slot, javac.code.SemType.int(), mut cp)
+                cb.emit_load(len_slot, javac.code.SemType.int(), mut cp)
+                cb.emit_jump(OP_IF_ICMPGE, end_lbl)
+                ctx.push_scope()
+                if !is_unnamed {
+                    let elem_slot = ctx.declare_local(name, elem_ty, false)
+                    cb.emit_load(arr_slot, iter_ty, mut cp)
+                    cb.emit_load(idx_slot, javac.code.SemType.int(), mut cp)
+                    let ae = iter_ty.array_element() ?? elem_ty.clone()
+                    emit_array_load(mut cb, ae, mut cp)
+                    emit_convert(mut cb, ae, elem_ty, mut cp)
+                    cb.emit_store(elem_slot, elem_ty, mut cp)
+                }
+                emit_stmt(body, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                ctx.pop_scope(mut cb)
+                cb.mark_label(step_lbl)
+                if cb.reachable { cb.emit_u8(OP_IINC); cb.emit_u8(idx_slot.to_u8()); cb.emit_u8(1); cb.emit_jump(OP_GOTO, loop_lbl) }
+                cb.mark_label(end_lbl)
+                let _ = ctx.loops.pop() ?? LoopTarget { label: .None, break_lbl: end_lbl, continue_lbl: .None }
+                cb.clear_local(arr_slot, false); cb.clear_local(idx_slot, false); cb.clear_local(len_slot, false)
+            } else {
+                let it_ty = javac.code.SemType.Class { internal_name: "java/util/Iterator" }
+                let it_slot = ctx.alloc_temp(it_ty)
+                emit_expr(iterable, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                cb.emit_invoke(.Interface, "java/lang/Iterable", "iterator", "()Ljava/util/Iterator;", [], it_ty, mut cp)
+                cb.emit_store(it_slot, it_ty, mut cp)
+                let loop_lbl = cb.new_label(); let end_lbl = cb.new_label()
+                ctx.loops.push(LoopTarget { label: move lbl_name, break_lbl: end_lbl, continue_lbl: .Some(loop_lbl) })
+                cb.mark_loop_header(loop_lbl)
+                cb.emit_load(it_slot, it_ty, mut cp)
+                cb.emit_invoke(.Interface, "java/util/Iterator", "hasNext", "()Z", [], javac.code.SemType.boolean(), mut cp)
+                cb.emit_jump(OP_IFEQ, end_lbl)
+                ctx.push_scope()
+                cb.emit_load(it_slot, it_ty, mut cp)
+                cb.emit_invoke(.Interface, "java/util/Iterator", "next", "()Ljava/lang/Object;", [], javac.code.SemType.object(), mut cp)
+                if is_unnamed { cb.emit_pop(javac.code.SemType.object()) }
+                else {
+                    if elem_ty.is_reference() && !elem_ty.is_object() {
+                        let cidx = cp.add_class(elem_ty.jvm_class_name())
+                        let _ = cb.pop_vtype(); cb.emit_u8(OP_CHECKCAST); cb.emit_u16(cidx); cb.push_vtype(.Object { class_cp_idx: cidx })
+                    } else if elem_ty.is_primitive() {
+                        emit_convert(mut cb, javac.code.SemType.object(), elem_ty, mut cp)
+                    }
+                    let elem_slot = ctx.declare_local(name, elem_ty, false)
+                    cb.emit_store(elem_slot, elem_ty, mut cp)
+                }
+                emit_stmt(body, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                ctx.pop_scope(mut cb)
+                if cb.reachable { cb.emit_jump(OP_GOTO, loop_lbl) }
+                cb.mark_label(end_lbl)
+                let _ = ctx.loops.pop() ?? LoopTarget { label: .None, break_lbl: end_lbl, continue_lbl: .None }
+                cb.clear_local(it_slot, false)
+            }
+            ctx.pop_scope(mut cb)
+        }
+        .Switch { selector, cases } => emit_switch(selector, cases, false, javac.code.SemType.void(), pool, prog, lmap, mut ctx, mut cb, mut cp)
+        .Return { value } => {
+            if value is .Some(ve) {
+                emit_expr(ve, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_convert(mut cb, prog.expr_types[ve.raw.to_u64()], ctx.return_type, mut cp)
+                cb.emit_return(ctx.return_type)
+            } else { cb.emit_return(javac.code.SemType.void()) }
+        }
+        .Yield { value } => {
+            if !ctx.switch_result_slots.is_empty() {
+                let top = ctx.switch_result_slots[ctx.switch_result_slots.len() - 1].clone()
+                emit_expr(value, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_convert(mut cb, prog.expr_types[value.raw.to_u64()], top.1, mut cp)
+                cb.emit_store(top.0, top.1, mut cp)
+                cb.emit_jump(OP_GOTO, top.2)
+            }
+        }
+        .Break { label } => { if find_loop_target(ctx.loops, label, false) is .Some(bl) { cb.emit_jump(OP_GOTO, bl) } }
+        .Continue { label } => { if find_loop_target(ctx.loops, label, true) is .Some(cl) { cb.emit_jump(OP_GOTO, cl) } }
+        .Throw { expr } => { emit_expr(expr, pool, prog, lmap, mut ctx, mut cb, mut cp); let _ = cb.pop_vtype(); cb.emit_u8(OP_ATHROW); cb.reachable = false }
+        .Assert { cond, message } => {
+            let ok_lbl = cb.new_label()
+            emit_expr(cond, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            cb.emit_jump(OP_IFNE, ok_lbl)
+            let ae_cp = cp.add_class("java/lang/AssertionError")
+            let np = cb.cur_pc()
+            cb.emit_u8(OP_NEW); cb.emit_u16(ae_cp); cb.push_vtype(.Uninitialized { new_pc: np })
+            cb.emit_dup(.Class { internal_name: "java/lang/AssertionError" })
+            if message is .Some(me) {
+                emit_expr(me, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                emit_convert(mut cb, prog.expr_types[me.raw.to_u64()], javac.code.SemType.object(), mut cp)
+                cb.emit_invoke(.Special, "java/lang/AssertionError", "<init>", "(Ljava/lang/Object;)V", [javac.code.SemType.object()], javac.code.SemType.void(), mut cp)
+            } else {
+                cb.emit_invoke(.Special, "java/lang/AssertionError", "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+            }
+            let _ = cb.pop_vtype(); cb.emit_u8(OP_ATHROW); cb.reachable = false
+            cb.mark_label(ok_lbl)
+        }
+        .Labeled { label, body } => { ctx.pending_label = .Some(label.clone()); emit_stmt(body, pool, prog, lmap, mut ctx, mut cb, mut cp); ctx.pending_label = .None }
+        .Try { resources, body, catches, finally_block } => {
+            ctx.push_scope()
+            let res_slots: Vec<u16> = []
+            for r in resources {
+                emit_stmt(r, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                let last_sc = ctx.scopes[ctx.scopes.len() - 1]
+                if !last_sc.is_empty() { res_slots.push(last_sc[last_sc.len() - 1].slot) }
+            }
+            let pre_try_locals = cb.local_slots.clone()
+            let try_start = cb.cur_pc()
+            emit_stmt(body, pool, prog, lmap, mut ctx, mut cb, mut cp)
+            let try_end = cb.cur_pc()
+            let after_try = cb.new_label()
+            if cb.reachable {
+                let ri = res_slots.len()
+                while ri > 0 { ri -= 1; emit_close_resource(mut cb, res_slots[ri], mut cp) }
+                if finally_block is .Some(fb) { emit_stmt(fb, pool, prog, lmap, mut ctx, mut cb, mut cp) }
+                if cb.reachable { cb.emit_jump(OP_GOTO, after_try) }
+            }
+            if try_end > try_start {
+                for c in catches {
+                    let catch_cls = if !c.types.is_empty() { (prog.resolved_types.lookup(c.types[0].raw) ?? .Class { internal_name: "java/lang/Throwable" }).jvm_class_name() } else { "java/lang/Throwable" }
+                    let catch_cp = cp.add_class(catch_cls)
+                    let hpc = cb.cur_pc()
+                    for ct_id in c.types {
+                        let cname = (prog.resolved_types.lookup(ct_id.raw) ?? .Class { internal_name: "java/lang/Throwable" }).jvm_class_name()
+                        cb.handlers.push(ExceptionHandler { start_pc: try_start, end_pc: try_end, handler_pc: hpc, catch_type_cp: cp.add_class(cname) })
+                    }
+                    cb.record_handler_frame(pre_try_locals, catch_cp)
+                    ctx.push_scope()
+                    if c.is_unnamed { cb.emit_pop(.Class { internal_name: catch_cls }) }
+                    else {
+                        let ex_ty = javac.code.SemType.Class { internal_name: catch_cls }
+                        let es = ctx.declare_local(c.name, ex_ty, false)
+                        cb.emit_store(es, ex_ty, mut cp)
+                    }
+                    emit_stmt(c.body, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    ctx.pop_scope(mut cb)
+                    if cb.reachable {
+                        if finally_block is .Some(fb) { emit_stmt(fb, pool, prog, lmap, mut ctx, mut cb, mut cp) }
+                        if cb.reachable { cb.emit_jump(OP_GOTO, after_try) }
+                    }
+                }
+                if (finally_block is .Some(_)) || !res_slots.is_empty() {
+                    let th_cp = cp.add_class("java/lang/Throwable")
+                    let hpc = cb.cur_pc()
+                    cb.handlers.push(ExceptionHandler { start_pc: try_start, end_pc: try_end, handler_pc: hpc, catch_type_cp: 0 })
+                    cb.record_handler_frame(pre_try_locals, th_cp)
+                    let th_ty = javac.code.SemType.Class { internal_name: "java/lang/Throwable" }
+                    let th_slot = ctx.alloc_temp(th_ty)
+                    cb.emit_store(th_slot, th_ty, mut cp)
+                    let ri = res_slots.len()
+                    while ri > 0 { ri -= 1; emit_close_resource(mut cb, res_slots[ri], mut cp) }
+                    if finally_block is .Some(fb) { emit_stmt(fb, pool, prog, lmap, mut ctx, mut cb, mut cp) }
+                    if cb.reachable { cb.emit_load(th_slot, th_ty, mut cp); let _ = cb.pop_vtype(); cb.emit_u8(OP_ATHROW); cb.reachable = false }
+                    cb.clear_local(th_slot, false)
+                }
+            }
+            cb.mark_label(after_try)
+            ctx.pop_scope(mut cb)
+        }
+        .ExplicitCtorCall { args, .. } => {
+            if prog.explicit_ctor_targets.lookup(sid.raw) is .Some(rc) {
+                cb.emit_load(0, .Class { internal_name: ctx.owner_internal.clone() }, mut cp)
+                for i in 0..args.len() {
+                    emit_expr(args[i], pool, prog, lmap, mut ctx, mut cb, mut cp)
+                    if i < rc.param_types.len() { emit_convert(mut cb, prog.expr_types[args[i].raw.to_u64()], rc.param_types[i], mut cp) }
+                }
+                cb.emit_invoke(.Special, rc.owner, "<init>", rc.descriptor, rc.param_types, javac.code.SemType.void(), mut cp)
+                cb.mark_this_initialized(ctx.this_cp)
+            }
+        }
+    }
+}
+
+priv fn flags_to_jvm(flags: u64, is_class: bool, kind: javac.code.TypeDeclKind) -> u16 {
+    let acc: u16 = (flags & javac.code.STANDARD_FLAGS).to_u16()
+    if is_class {
+        acc &= ~ACC_SYNCHRONIZED
+        match kind {
+            .Interface => acc | ACC_INTERFACE | ACC_ABSTRACT
+            .Annotation => acc | ACC_INTERFACE | ACC_ABSTRACT | ACC_ANNOTATION
+            .Record => acc | ACC_FINAL | ACC_SUPER
+            .Enum => acc | ACC_FINAL | ACC_SUPER | ACC_ENUM
+            .Class => acc | ACC_SUPER
+        }
+    } else {
+        acc
+    }
+}
+
+priv fn emit_instance_field_inits(td: javac.tree.TypeDecl, sym: javac.code.ClassSymbol, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut ctx: MethodCtx, mut cb: Code, mut cp: PoolWriter) {
+    for m in td.members {
+        match m {
+            .Field { decl } => {
+                if !javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC) {
+                    let base_ty = prog.resolved_types.lookup(decl.ty.raw) ?? javac.code.SemType.int()
+                    for d in decl.decls {
+                        if d.init is .Some(ie) {
+                            let fty = base_ty.with_array_dims(d.extra_dims)
+                            cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+                            emit_expr(ie, pool, prog, lmap, mut ctx, mut cb, mut cp)
+                            emit_convert(mut cb, prog.expr_types[ie.raw.to_u64()], fty, mut cp)
+                            cb.pop_n(2); cb.emit_u8(OP_PUTFIELD); cb.emit_u16(cp.add_fieldref(sym.internal_name, d.name, fty.jvm_descriptor()))
+                        }
+                    }
+                }
+            }
+            .InitBlock { decl } => { if !decl.is_static { emit_stmt(decl.body, pool, prog, lmap, mut ctx, mut cb, mut cp) } }
+            _ => ()
+        }
+    }
+}
+
+priv fn emit_record_methods(sym: javac.code.ClassSymbol, this_cp: u16, mut cp: PoolWriter, mut methods: Vec<MethodInfo>) {
+    for comp in sym.record_components {
+        let cb = Code.new([.Object { class_cp_idx: this_cp }])
+        cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+        let _ = cb.pop_vtype(); cb.emit_u8(OP_GETFIELD); cb.emit_u16(cp.add_fieldref(sym.internal_name, comp.name, comp.ty.jvm_descriptor()))
+        cb.push_vtype(vtype_of_sem(comp.ty, mut cp))
+        cb.emit_return(comp.ty)
+        methods.push(MethodInfo { access_flags: ACC_PUBLIC, name_idx: cp.add_utf8(comp.name), desc_idx: cp.add_utf8("()${comp.ty.jvm_descriptor()}"), code: .Some(cb.finish()) })
+    }
+
+    let sb_cp = cp.add_class("java/lang/StringBuilder")
+    let sb_ty = javac.code.SemType.Class { internal_name: "java/lang/StringBuilder" }
+    let cb_ts = Code.new([.Object { class_cp_idx: this_cp }])
+    let np = cb_ts.cur_pc()
+    cb_ts.emit_u8(OP_NEW); cb_ts.emit_u16(sb_cp); cb_ts.push_vtype(.Uninitialized { new_pc: np })
+    cb_ts.emit_dup(sb_ty)
+    cb_ts.emit_invoke(.Special, "java/lang/StringBuilder", "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+    let _ = cb_ts.pop_vtype(); cb_ts.push_vtype(.Object { class_cp_idx: sb_cp })
+    cb_ts.emit_string("${sym.simple_name}[", mut cp)
+    emit_string_append_arg(mut cb_ts, javac.code.SemType.string(), mut cp)
+    for i in 0..sym.record_components.len() {
+        let comp = sym.record_components[i]
+        cb_ts.emit_string(if i == 0 { "${comp.name}=" } else { ", ${comp.name}=" }, mut cp)
+        emit_string_append_arg(mut cb_ts, javac.code.SemType.string(), mut cp)
+        cb_ts.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+        let _ = cb_ts.pop_vtype(); cb_ts.emit_u8(OP_GETFIELD); cb_ts.emit_u16(cp.add_fieldref(sym.internal_name, comp.name, comp.ty.jvm_descriptor()))
+        cb_ts.push_vtype(vtype_of_sem(comp.ty, mut cp))
+        emit_string_append_arg(mut cb_ts, comp.ty, mut cp)
+    }
+    cb_ts.emit_string("]", mut cp)
+    emit_string_append_arg(mut cb_ts, javac.code.SemType.string(), mut cp)
+    cb_ts.emit_invoke(.Virtual, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", [], javac.code.SemType.string(), mut cp)
+    cb_ts.emit_return(javac.code.SemType.string())
+    methods.push(MethodInfo { access_flags: ACC_PUBLIC, name_idx: cp.add_utf8("toString"), desc_idx: cp.add_utf8("()Ljava/lang/String;"), code: .Some(cb_ts.finish()) })
+
+    let obj_cp = cp.add_class("java/lang/Object")
+    let cb_eq = Code.new([.Object { class_cp_idx: this_cp }, .Object { class_cp_idx: obj_cp }])
+    let not_same = cb_eq.new_label(); let ret_false = cb_eq.new_label()
+    cb_eq.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+    cb_eq.emit_load(1, javac.code.SemType.object(), mut cp)
+    cb_eq.emit_jump(OP_IF_ACMPNE, not_same)
+    cb_eq.emit_iconst(1, mut cp); cb_eq.emit_return(javac.code.SemType.boolean())
+    cb_eq.mark_label(not_same)
+    cb_eq.emit_load(1, javac.code.SemType.object(), mut cp)
+    let _ = cb_eq.pop_vtype(); cb_eq.emit_u8(OP_INSTANCEOF); cb_eq.emit_u16(this_cp); cb_eq.push_vtype(.Integer)
+    cb_eq.emit_jump(OP_IFEQ, ret_false)
+    cb_eq.emit_load(1, javac.code.SemType.object(), mut cp)
+    let _ = cb_eq.pop_vtype(); cb_eq.emit_u8(OP_CHECKCAST); cb_eq.emit_u16(this_cp); cb_eq.push_vtype(.Object { class_cp_idx: this_cp })
+    cb_eq.emit_store(2, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+    for comp in sym.record_components {
+        let fr = cp.add_fieldref(sym.internal_name, comp.name, comp.ty.jvm_descriptor())
+        cb_eq.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+        let _ = cb_eq.pop_vtype(); cb_eq.emit_u8(OP_GETFIELD); cb_eq.emit_u16(fr); cb_eq.push_vtype(vtype_of_sem(comp.ty, mut cp))
+        cb_eq.emit_load(2, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+        let _ = cb_eq.pop_vtype(); cb_eq.emit_u8(OP_GETFIELD); cb_eq.emit_u16(fr); cb_eq.push_vtype(vtype_of_sem(comp.ty, mut cp))
+        if comp.ty.is_reference() {
+            cb_eq.emit_invoke(.Static, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z", [javac.code.SemType.object(), javac.code.SemType.object()], javac.code.SemType.boolean(), mut cp)
+            cb_eq.emit_jump(OP_IFEQ, ret_false)
+        } else {
+            emit_cmp_bool(mut cb_eq, .Eq, comp.ty, comp.ty, mut cp)
+            cb_eq.emit_jump(OP_IFEQ, ret_false)
+        }
+    }
+    cb_eq.emit_iconst(1, mut cp); cb_eq.emit_return(javac.code.SemType.boolean())
+    cb_eq.mark_label(ret_false)
+    cb_eq.emit_iconst(0, mut cp); cb_eq.emit_return(javac.code.SemType.boolean())
+    methods.push(MethodInfo { access_flags: ACC_PUBLIC, name_idx: cp.add_utf8("equals"), desc_idx: cp.add_utf8("(Ljava/lang/Object;)Z"), code: .Some(cb_eq.finish()) })
+
+    let cb_hc = Code.new([.Object { class_cp_idx: this_cp }])
+    cb_hc.emit_iconst(1, mut cp)
+    for comp in sym.record_components {
+        cb_hc.emit_iconst(31, mut cp); emit_arith_op(mut cb_hc, .Mul, javac.code.SemType.int())
+        cb_hc.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+        let _ = cb_hc.pop_vtype(); cb_hc.emit_u8(OP_GETFIELD); cb_hc.emit_u16(cp.add_fieldref(sym.internal_name, comp.name, comp.ty.jvm_descriptor()))
+        cb_hc.push_vtype(vtype_of_sem(comp.ty, mut cp))
+        if comp.ty.is_reference() { cb_hc.emit_invoke(.Static, "java/util/Objects", "hashCode", "(Ljava/lang/Object;)I", [javac.code.SemType.object()], javac.code.SemType.int(), mut cp) }
+        else if comp.ty is .Prim { prim: .Long } { cb_hc.emit_invoke(.Static, "java/lang/Long", "hashCode", "(J)I", [javac.code.SemType.long()], javac.code.SemType.int(), mut cp) }
+        else if comp.ty is .Prim { prim: .Double } { cb_hc.emit_invoke(.Static, "java/lang/Double", "hashCode", "(D)I", [javac.code.SemType.double()], javac.code.SemType.int(), mut cp) }
+        else if comp.ty is .Prim { prim: .Float } { cb_hc.emit_invoke(.Static, "java/lang/Float", "hashCode", "(F)I", [javac.code.SemType.float()], javac.code.SemType.int(), mut cp) }
+        emit_arith_op(mut cb_hc, .Add, javac.code.SemType.int())
+    }
+    cb_hc.emit_return(javac.code.SemType.int())
+    methods.push(MethodInfo { access_flags: ACC_PUBLIC, name_idx: cp.add_utf8("hashCode"), desc_idx: cp.add_utf8("()I"), code: .Some(cb_hc.finish()) })
+}
+
+priv fn emit_enum_plumbing(td: javac.tree.TypeDecl, sym: javac.code.ClassSymbol, this_cp: u16, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, lmap: javac.util.LineMap, mut cp: PoolWriter, mut fields: Vec<FieldInfo>, mut methods: Vec<MethodInfo>) {
+    let self_ty = javac.code.SemType.Class { internal_name: sym.internal_name.clone() }
+    let arr_ty = self_ty.with_array_dims(1)
+    let self_desc = self_ty.jvm_descriptor()
+    let arr_desc = arr_ty.jvm_descriptor()
+
+    for ec in td.enum_constants {
+        fields.push(FieldInfo { access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM, name_idx: cp.add_utf8(ec.name), desc_idx: cp.add_utf8(self_desc), const_value_idx: .None })
+    }
+    fields.push(FieldInfo { access_flags: ACC_PRIVATE | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC, name_idx: cp.add_utf8("$$VALUES"), desc_idx: cp.add_utf8(arr_desc), const_value_idx: .None })
+
+    let has_user_ctor = for m in td.members { if m is .Constructor { .. } { break true } } else { false }
+    if !has_user_ctor {
+        let str_cp = cp.add_class("java/lang/String")
+        let cb = Code.new([.UninitializedThis, .Object { class_cp_idx: str_cp }, .Integer])
+        cb.emit_load(0, self_ty, mut cp)
+        cb.emit_load(1, javac.code.SemType.string(), mut cp)
+        cb.emit_load(2, javac.code.SemType.int(), mut cp)
+        cb.emit_invoke(.Special, "java/lang/Enum", "<init>", "(Ljava/lang/String;I)V", [javac.code.SemType.string(), javac.code.SemType.int()], javac.code.SemType.void(), mut cp)
+        cb.mark_this_initialized(this_cp)
+        cb.emit_return(javac.code.SemType.void())
+        methods.push(MethodInfo { access_flags: ACC_PRIVATE, name_idx: cp.add_utf8("<init>"), desc_idx: cp.add_utf8("(Ljava/lang/String;I)V"), code: .Some(cb.finish()) })
+    }
+
+    let cb_cl = Code.new([])
+    let cl_ctx = MethodCtx { owner_internal: sym.internal_name.clone(), super_internal: "java/lang/Enum", this_cp, return_type: javac.code.SemType.void(), in_ctor: false, next_slot: 0, scopes: [], loops: [], switch_result_slots: [], pending_label: .None }
+    for i in 0..td.enum_constants.len() {
+        let ec = td.enum_constants[i]
+        let np = cb_cl.cur_pc()
+        cb_cl.emit_u8(OP_NEW); cb_cl.emit_u16(this_cp); cb_cl.push_vtype(.Uninitialized { new_pc: np })
+        cb_cl.emit_dup(self_ty)
+        cb_cl.emit_string(ec.name, mut cp); cb_cl.emit_iconst(i.to_i32(), mut cp)
+        let cparams: Vec<javac.code.SemType> = [javac.code.SemType.string(), javac.code.SemType.int()]
+        for a in ec.args { emit_expr(a, pool, prog, lmap, mut cl_ctx, mut cb_cl, mut cp); cparams.push(prog.expr_types[a.raw.to_u64()].clone()) }
+        let cdesc = javac.code.method_descriptor(cparams, javac.code.SemType.void())
+        cb_cl.emit_invoke(.Special, sym.internal_name, "<init>", cdesc, cparams, javac.code.SemType.void(), mut cp)
+        let _ = cb_cl.pop_vtype()
+        cb_cl.emit_u8(OP_PUTSTATIC); cb_cl.emit_u16(cp.add_fieldref(sym.internal_name, ec.name, self_desc))
+    }
+    cb_cl.emit_iconst(td.enum_constants.len().to_i32(), mut cp)
+    let _ = cb_cl.pop_vtype(); cb_cl.emit_u8(OP_ANEWARRAY); cb_cl.emit_u16(this_cp); cb_cl.push_vtype(vtype_of_sem(arr_ty, mut cp))
+    for i in 0..td.enum_constants.len() {
+        let ec = td.enum_constants[i]
+        cb_cl.emit_dup(arr_ty); cb_cl.emit_iconst(i.to_i32(), mut cp)
+        cb_cl.emit_u8(OP_GETSTATIC); cb_cl.emit_u16(cp.add_fieldref(sym.internal_name, ec.name, self_desc))
+        cb_cl.push_vtype(.Object { class_cp_idx: this_cp })
+        emit_array_store(mut cb_cl, self_ty)
+    }
+    let vfr = cp.add_fieldref(sym.internal_name, "$$VALUES", arr_desc)
+    let _ = cb_cl.pop_vtype(); cb_cl.emit_u8(OP_PUTSTATIC); cb_cl.emit_u16(vfr)
+    cb_cl.emit_return(javac.code.SemType.void())
+    methods.push(MethodInfo { access_flags: ACC_STATIC, name_idx: cp.add_utf8("<clinit>"), desc_idx: cp.add_utf8("()V"), code: .Some(cb_cl.finish()) })
+
+    let cb_vals = Code.new([])
+    cb_vals.emit_u8(OP_GETSTATIC); cb_vals.emit_u16(vfr); cb_vals.push_vtype(vtype_of_sem(arr_ty, mut cp))
+    cb_vals.emit_invoke(.Virtual, arr_ty.jvm_class_name(), "clone", "()Ljava/lang/Object;", [], javac.code.SemType.object(), mut cp)
+    let arr_cp = cp.add_class(arr_ty.jvm_class_name())
+    let _ = cb_vals.pop_vtype(); cb_vals.emit_u8(OP_CHECKCAST); cb_vals.emit_u16(arr_cp); cb_vals.push_vtype(.Object { class_cp_idx: arr_cp })
+    cb_vals.emit_return(arr_ty)
+    methods.push(MethodInfo { access_flags: ACC_PUBLIC | ACC_STATIC, name_idx: cp.add_utf8("values"), desc_idx: cp.add_utf8("()$arr_desc"), code: .Some(cb_vals.finish()) })
+
+    let str_cp = cp.add_class("java/lang/String")
+    let cb_vo = Code.new([.Object { class_cp_idx: str_cp }])
+    for ec in td.enum_constants {
+        let next_ec = cb_vo.new_label()
+        cb_vo.emit_string(ec.name, mut cp); cb_vo.emit_load(0, javac.code.SemType.string(), mut cp)
+        cb_vo.emit_invoke(.Virtual, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", [javac.code.SemType.object()], javac.code.SemType.boolean(), mut cp)
+        cb_vo.emit_jump(OP_IFEQ, next_ec)
+        cb_vo.emit_u8(OP_GETSTATIC); cb_vo.emit_u16(cp.add_fieldref(sym.internal_name, ec.name, self_desc))
+        cb_vo.push_vtype(.Object { class_cp_idx: this_cp })
+        cb_vo.emit_return(self_ty)
+        cb_vo.mark_label(next_ec)
+    }
+    let iae_cp = cp.add_class("java/lang/IllegalArgumentException")
+    let np = cb_vo.cur_pc()
+    cb_vo.emit_u8(OP_NEW); cb_vo.emit_u16(iae_cp); cb_vo.push_vtype(.Uninitialized { new_pc: np })
+    cb_vo.emit_dup(.Class { internal_name: "java/lang/IllegalArgumentException" })
+    cb_vo.emit_load(0, javac.code.SemType.string(), mut cp)
+    cb_vo.emit_invoke(.Special, "java/lang/IllegalArgumentException", "<init>", "(Ljava/lang/String;)V", [javac.code.SemType.string()], javac.code.SemType.void(), mut cp)
+    let _ = cb_vo.pop_vtype(); cb_vo.emit_u8(OP_ATHROW)
+    methods.push(MethodInfo { access_flags: ACC_PUBLIC | ACC_STATIC, name_idx: cp.add_utf8("valueOf"), desc_idx: cp.add_utf8("(Ljava/lang/String;)$self_desc"), code: .Some(cb_vo.finish()) })
+}
+
+priv fn emit_single_class(sym: javac.code.ClassSymbol, pool: javac.tree.AstPool, prog: javac.code.TypedProgram, units: Vec<javac.tree.CompilationUnit>, maps: Vec<javac.util.LineMap>, opts: javac.util.Options) -> EmittedClass {
+    let td = pool.type_decls[sym.type_decl_idx.to_u64()]
+    let unit = units[sym.unit_idx.to_u64()]
+    let lmap = maps[unit.file_id.to_u64()]
+
+    let cp = PoolWriter.new()
+    let this_cp = cp.add_class(sym.internal_name)
+    let super_cp = cp.add_class(sym.super_name)
+    let iface_cps: Vec<u16> = []
+    for iface in sym.interfaces { iface_cps.push(cp.add_class(iface)) }
+    let perm_cps: Vec<u16> = []
+    for sub in sym.permitted_subclasses { perm_cps.push(cp.add_class(sub)) }
+    let sf_idx = cp.add_utf8(javac.util.base_file_name(unit.file_name))
+
+    let fields: Vec<FieldInfo> = []
+    let methods: Vec<MethodInfo> = []
+    let rec_attrs: Vec<RecordComponentInfo> = []
+
+    if td.kind is .Record {
+        for comp in sym.record_components {
+            let nidx = cp.add_utf8(comp.name); let didx = cp.add_utf8(comp.ty.jvm_descriptor())
+            rec_attrs.push(RecordComponentInfo { name_idx: nidx, desc_idx: didx })
+            fields.push(FieldInfo { access_flags: ACC_PRIVATE | ACC_FINAL, name_idx: nidx, desc_idx: didx, const_value_idx: .None })
+        }
+    }
+
+    let has_static_init = false
+    for m in td.members {
+        match m {
+            .Field { decl } => {
+                let base_ty = prog.resolved_types.lookup(decl.ty.raw) ?? javac.code.SemType.int()
+                let is_static = javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC)
+                let eff_acc = if td.kind is .Interface { flags_to_jvm(decl.flags, false, td.kind) | ACC_PUBLIC | ACC_STATIC | ACC_FINAL } else { flags_to_jvm(decl.flags, false, td.kind) }
+                for d in decl.decls {
+                    let fty = base_ty.with_array_dims(d.extra_dims)
+                    if (is_static || (td.kind is .Interface)) && (d.init is .Some(_)) { has_static_init = true }
+                    fields.push(FieldInfo { access_flags: eff_acc, name_idx: cp.add_utf8(d.name), desc_idx: cp.add_utf8(fty.jvm_descriptor()), const_value_idx: .None })
+                }
+            }
+            .InitBlock { decl } => { if decl.is_static { has_static_init = true } }
+            _ => ()
+        }
+    }
+
+    if td.kind is .Enum { emit_enum_plumbing(td, sym, this_cp, pool, prog, lmap, mut cp, mut fields, mut methods) }
+
+    if has_static_init && !(td.kind is .Enum) {
+        let cb_cl = Code.new([])
+        let cl_ctx = MethodCtx { owner_internal: sym.internal_name.clone(), super_internal: sym.super_name.clone(), this_cp, return_type: javac.code.SemType.void(), in_ctor: false, next_slot: 0, scopes: [], loops: [], switch_result_slots: [], pending_label: .None }
+        for m in td.members {
+            match m {
+                .Field { decl } => {
+                    if javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC) || (td.kind is .Interface) {
+                        let base_ty = prog.resolved_types.lookup(decl.ty.raw) ?? javac.code.SemType.int()
+                        for d in decl.decls {
+                            if d.init is .Some(ie) {
+                                let fty = base_ty.with_array_dims(d.extra_dims)
+                                emit_expr(ie, pool, prog, lmap, mut cl_ctx, mut cb_cl, mut cp)
+                                emit_convert(mut cb_cl, prog.expr_types[ie.raw.to_u64()], fty, mut cp)
+                                let _ = cb_cl.pop_vtype()
+                                cb_cl.emit_u8(OP_PUTSTATIC); cb_cl.emit_u16(cp.add_fieldref(sym.internal_name, d.name, fty.jvm_descriptor()))
+                            }
+                        }
+                    }
+                }
+                .InitBlock { decl } => { if decl.is_static { emit_stmt(decl.body, pool, prog, lmap, mut cl_ctx, mut cb_cl, mut cp) } }
+                _ => ()
+            }
+        }
+        if cb_cl.reachable { cb_cl.emit_return(javac.code.SemType.void()) }
+        methods.push(MethodInfo { access_flags: ACC_STATIC, name_idx: cp.add_utf8("<clinit>"), desc_idx: cp.add_utf8("()V"), code: .Some(cb_cl.finish()) })
+    }
+
+    let emitted_ctor = false
+    let compact_main_kind: u8 = 0
+    let has_standard_static_main = false
+
+    for m in td.members {
+        match m {
+            .Constructor { decl } => {
+                emitted_ctor = true
+                let is_compact_record_ctor = (td.kind is .Record) && decl.params.is_empty() && !sym.record_components.is_empty()
+                let init_locals: Vec<VType> = [.UninitializedThis]
+                let param_types: Vec<javac.code.SemType> = []
+                let next_slot: u16 = 1
+                if td.kind is .Enum {
+                    init_locals.push(.Object { class_cp_idx: cp.add_class("java/lang/String") })
+                    init_locals.push(.Integer)
+                    param_types.push(javac.code.SemType.string()); param_types.push(javac.code.SemType.int())
+                    next_slot = 3
+                }
+                let mctx = MethodCtx { owner_internal: sym.internal_name.clone(), super_internal: sym.super_name.clone(), this_cp, return_type: javac.code.SemType.void(), in_ctor: true, next_slot, scopes: [], loops: [], switch_result_slots: [], pending_label: .None }
+                mctx.push_scope()
+                if is_compact_record_ctor {
+                    for rc in sym.record_components {
+                        init_locals.push(vtype_of_sem(rc.ty, mut cp))
+                        if rc.ty.slot_size() == 2 { init_locals.push(.Top) }
+                        param_types.push(rc.ty.clone())
+                        let _ = mctx.declare_local(rc.name, rc.ty, false)
+                    }
+                } else {
+                    for prm in decl.params {
+                        let pty = prog.resolved_types.lookup(prm.ty.raw) ?? javac.code.SemType.object()
+                        init_locals.push(vtype_of_sem(pty, mut cp))
+                        if pty.slot_size() == 2 { init_locals.push(.Top) }
+                        param_types.push(pty.clone())
+                        let _ = mctx.declare_local(prm.name, pty, prm.is_unnamed)
+                    }
+                }
+                let cb = Code.new(init_locals)
+                let explicit_idx: Option<u64> = .None
+                let explicit_is_this = false
+                if pool.stmts[decl.body.raw.to_u64()].kind is .Block { stmts } {
+                    for si in 0..stmts.len() {
+                        if pool.stmts[stmts[si].raw.to_u64()].kind is .ExplicitCtorCall { is_this, .. } {
+                            explicit_idx = .Some(si); explicit_is_this = is_this; break
+                        }
+                    }
+                }
+                if explicit_idx is .Some(ei) {
+                    if pool.stmts[decl.body.raw.to_u64()].kind is .Block { stmts } {
+                        for si in 0..ei { emit_stmt(stmts[si], pool, prog, lmap, mut mctx, mut cb, mut cp) }
+                        emit_stmt(stmts[ei], pool, prog, lmap, mut mctx, mut cb, mut cp)
+                        if !explicit_is_this { emit_instance_field_inits(td, sym, pool, prog, lmap, mut mctx, mut cb, mut cp) }
+                        for si in (ei + 1)..stmts.len() { emit_stmt(stmts[si], pool, prog, lmap, mut mctx, mut cb, mut cp) }
+                    }
+                } else if is_compact_record_ctor {
+                    emit_stmt(decl.body, pool, prog, lmap, mut mctx, mut cb, mut cp)
+                    cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+                    cb.emit_invoke(.Special, "java/lang/Record", "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+                    cb.mark_this_initialized(this_cp)
+                    for rc in sym.record_components {
+                        if mctx.lookup_local(rc.name) is .Some(lv) {
+                            cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+                            cb.emit_load(lv.slot, rc.ty, mut cp)
+                            cb.pop_n(2); cb.emit_u8(OP_PUTFIELD); cb.emit_u16(cp.add_fieldref(sym.internal_name, rc.name, rc.ty.jvm_descriptor()))
+                        }
+                    }
+                } else if td.kind is .Enum {
+                    cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+                    cb.emit_load(1, javac.code.SemType.string(), mut cp)
+                    cb.emit_load(2, javac.code.SemType.int(), mut cp)
+                    cb.emit_invoke(.Special, "java/lang/Enum", "<init>", "(Ljava/lang/String;I)V", [javac.code.SemType.string(), javac.code.SemType.int()], javac.code.SemType.void(), mut cp)
+                    cb.mark_this_initialized(this_cp)
+                    emit_instance_field_inits(td, sym, pool, prog, lmap, mut mctx, mut cb, mut cp)
+                    emit_stmt(decl.body, pool, prog, lmap, mut mctx, mut cb, mut cp)
+                } else {
+                    cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+                    cb.emit_invoke(.Special, sym.super_name, "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+                    cb.mark_this_initialized(this_cp)
+                    emit_instance_field_inits(td, sym, pool, prog, lmap, mut mctx, mut cb, mut cp)
+                    emit_stmt(decl.body, pool, prog, lmap, mut mctx, mut cb, mut cp)
+                }
+                if cb.reachable { cb.emit_return(javac.code.SemType.void()) }
+                let cdesc = javac.code.method_descriptor(param_types, javac.code.SemType.void())
+                let cacc = if td.kind is .Enum { ACC_PRIVATE } else { flags_to_jvm(decl.flags, false, td.kind) }
+                methods.push(MethodInfo { access_flags: cacc, name_idx: cp.add_utf8("<init>"), desc_idx: cp.add_utf8(cdesc), code: .Some(cb.finish()) })
+            }
+            .Method { decl } => {
+                let is_static = javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC)
+                let ret_ty = prog.resolved_types.lookup(decl.return_ty.raw) ?? javac.code.SemType.void()
+                let param_types: Vec<javac.code.SemType> = []
+                let init_locals: Vec<VType> = []
+                let next_slot: u16 = 0
+                if !is_static { init_locals.push(.Object { class_cp_idx: this_cp }); next_slot = 1 }
+                let mctx = MethodCtx { owner_internal: sym.internal_name.clone(), super_internal: sym.super_name.clone(), this_cp, return_type: ret_ty.clone(), in_ctor: false, next_slot, scopes: [], loops: [], switch_result_slots: [], pending_label: .None }
+                mctx.push_scope()
+                for prm in decl.params {
+                    let pty = prog.resolved_types.lookup(prm.ty.raw) ?? javac.code.SemType.object()
+                    init_locals.push(vtype_of_sem(pty, mut cp))
+                    if pty.slot_size() == 2 { init_locals.push(.Top) }
+                    param_types.push(pty.clone())
+                    let _ = mctx.declare_local(prm.name, pty, prm.is_unnamed)
+                }
+                let mdesc = javac.code.method_descriptor(param_types, ret_ty)
+                if decl.name == "main" && ret_ty.is_void() {
+                    if is_static && mdesc == "([Ljava/lang/String;)V" { has_standard_static_main = true }
+                    else if is_static && mdesc == "()V" { compact_main_kind = 3 }
+                    else if !is_static && mdesc == "()V" { compact_main_kind = 1 }
+                    else if !is_static && mdesc == "([Ljava/lang/String;)V" { compact_main_kind = 2 }
+                }
+                let eff_acc = if td.kind is .Interface {
+                    let a = flags_to_jvm(decl.flags, false, td.kind) | ACC_PUBLIC
+                    if decl.body is .None { a | ACC_ABSTRACT } else { a }
+                } else { flags_to_jvm(decl.flags, false, td.kind) }
+                if decl.body is .Some(body_id) {
+                    let cb = Code.new(init_locals)
+                    emit_stmt(body_id, pool, prog, lmap, mut mctx, mut cb, mut cp)
+                    if cb.reachable && ret_ty.is_void() { cb.emit_return(javac.code.SemType.void()) }
+                    methods.push(MethodInfo { access_flags: eff_acc, name_idx: cp.add_utf8(decl.name), desc_idx: cp.add_utf8(mdesc), code: .Some(cb.finish()) })
+                } else {
+                    methods.push(MethodInfo { access_flags: eff_acc, name_idx: cp.add_utf8(decl.name), desc_idx: cp.add_utf8(mdesc), code: .None })
+                }
+            }
+            _ => ()
+        }
+    }
+
+    if !emitted_ctor && (td.kind is .Class) {
+        let cb = Code.new([.UninitializedThis])
+        let mctx = MethodCtx { owner_internal: sym.internal_name.clone(), super_internal: sym.super_name.clone(), this_cp, return_type: javac.code.SemType.void(), in_ctor: true, next_slot: 1, scopes: [], loops: [], switch_result_slots: [], pending_label: .None }
+        cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+        cb.emit_invoke(.Special, sym.super_name, "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+        cb.mark_this_initialized(this_cp)
+        emit_instance_field_inits(td, sym, pool, prog, lmap, mut mctx, mut cb, mut cp)
+        cb.emit_return(javac.code.SemType.void())
+        methods.push(MethodInfo { access_flags: ACC_PUBLIC, name_idx: cp.add_utf8("<init>"), desc_idx: cp.add_utf8("()V"), code: .Some(cb.finish()) })
+    } else if !emitted_ctor && (td.kind is .Record) {
+        let init_locals: Vec<VType> = [.UninitializedThis]
+        let param_types: Vec<javac.code.SemType> = []
+        let slots: Vec<u16> = []
+        let cur_slot: u16 = 1
+        for rc in sym.record_components {
+            slots.push(cur_slot)
+            init_locals.push(vtype_of_sem(rc.ty, mut cp))
+            if rc.ty.slot_size() == 2 { init_locals.push(.Top) }
+            cur_slot += rc.ty.slot_size()
+            param_types.push(rc.ty.clone())
+        }
+        let cb = Code.new(init_locals)
+        cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+        cb.emit_invoke(.Special, "java/lang/Record", "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+        cb.mark_this_initialized(this_cp)
+        for i in 0..sym.record_components.len() {
+            let rc = sym.record_components[i]
+            cb.emit_load(0, .Class { internal_name: sym.internal_name.clone() }, mut cp)
+            cb.emit_load(slots[i], rc.ty, mut cp)
+            cb.pop_n(2); cb.emit_u8(OP_PUTFIELD); cb.emit_u16(cp.add_fieldref(sym.internal_name, rc.name, rc.ty.jvm_descriptor()))
+        }
+        cb.emit_return(javac.code.SemType.void())
+        let cdesc = javac.code.method_descriptor(param_types, javac.code.SemType.void())
+        methods.push(MethodInfo { access_flags: ACC_PUBLIC, name_idx: cp.add_utf8("<init>"), desc_idx: cp.add_utf8(cdesc), code: .Some(cb.finish()) })
+    }
+
+    if td.kind is .Record { emit_record_methods(sym, this_cp, mut cp, mut methods) }
+
+    if !has_standard_static_main && compact_main_kind > 0 {
+        let str_arr_ty = javac.code.SemType.ClassArray { internal_name: "java/lang/String", dims: 1 }
+        let cb_m = Code.new([.Object { class_cp_idx: cp.add_class("[Ljava/lang/String;") }])
+        if compact_main_kind == 3 {
+            cb_m.emit_invoke(.Static, sym.internal_name, "main", "()V", [], javac.code.SemType.void(), mut cp)
+        } else {
+            let np = cb_m.cur_pc()
+            cb_m.emit_u8(OP_NEW); cb_m.emit_u16(this_cp); cb_m.push_vtype(.Uninitialized { new_pc: np })
+            cb_m.emit_dup(.Class { internal_name: sym.internal_name.clone() })
+            cb_m.emit_invoke(.Special, sym.internal_name, "<init>", "()V", [], javac.code.SemType.void(), mut cp)
+            let _ = cb_m.pop_vtype(); cb_m.push_vtype(.Object { class_cp_idx: this_cp })
+            if compact_main_kind == 2 {
+                cb_m.emit_load(0, str_arr_ty, mut cp)
+                cb_m.emit_invoke(.Virtual, sym.internal_name, "main", "([Ljava/lang/String;)V", [str_arr_ty], javac.code.SemType.void(), mut cp)
+            } else {
+                cb_m.emit_invoke(.Virtual, sym.internal_name, "main", "()V", [], javac.code.SemType.void(), mut cp)
+            }
+        }
+        cb_m.emit_return(javac.code.SemType.void())
+        methods.push(MethodInfo { access_flags: ACC_PUBLIC | ACC_STATIC | ACC_SYNTHETIC, name_idx: cp.add_utf8("main"), desc_idx: cp.add_utf8("([Ljava/lang/String;)V"), code: .Some(cb_m.finish()) })
+    }
+
+    let cw = ClassWriter {
+        major_version: opts.classfile_major(),
+        minor_version: opts.classfile_minor(),
+        cp: move cp,
+        access_flags: flags_to_jvm(sym.flags, true, td.kind),
+        this_class: this_cp,
+        super_class: super_cp,
+        interfaces: move iface_cps,
+        fields: move fields,
+        methods: move methods,
+        source_file_idx: .Some(sf_idx),
+        record_components: move rec_attrs,
+        permitted_subclasses: move perm_cps,
+    }
+    EmittedClass { internal_name: sym.internal_name.clone(), bytes: cw.to_bytes() }
+}
+
+/// Emit JVM `.class` binaries for all source-compiled classes in `prog` (skipping binary-loaded JDK/JAR symbols).
+pub fn emit_program(
+    pool: javac.tree.AstPool,
+    prog: javac.code.TypedProgram,
+    units: Vec<javac.tree.CompilationUnit>,
+    maps: Vec<javac.util.LineMap>,
+    options: javac.util.Options,
+) -> Vec<EmittedClass> {
+    let out: Vec<EmittedClass> = []
+    for sym in prog.symbols.classes {
+        if !sym.from_binary {
+            out.push(emit_single_class(sym, pool, prog, units, maps, options))
+        }
+    }
+    out
+}

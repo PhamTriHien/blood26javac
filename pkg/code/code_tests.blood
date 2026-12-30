@@ -1,0 +1,42 @@
+namespace javac.code
+
+test "matches OpenJDK 26 Source, Target, Preview, and Flags tables" {
+    assert SOURCE_DEFAULT is .Jdk26
+    assert TARGET_DEFAULT is .Jdk1_26
+    assert TARGET_DEFAULT.major_version() == 70
+    assert Target.Jdk1_25.major_version() == 69
+    assert Target.Jdk1_21.major_version() == 65
+    assert ct_sym_release_char(8) == '8'
+    assert ct_sym_release_char(21) == 'L'
+    assert ct_sym_release_char(25) == 'P'
+    assert ct_sym_release_char(26) == 'Q'
+
+    assert Feature.CaptureMrefReturnType.allowed_in_source(.Jdk26)
+    assert !Feature.CaptureMrefReturnType.allowed_in_source(.Jdk25)
+    assert Feature.FlexibleConstructors.allowed_in_source(.Jdk25)
+    assert !Feature.FlexibleConstructors.allowed_in_source(.Jdk24)
+
+    let p_off = Preview.new(false)
+    assert p_off.is_preview(.PrimitivePatterns)
+    assert p_off.check_feature(.PrimitivePatterns, .Jdk26) is .Some(_)
+    let p_on = Preview.new(true)
+    assert p_on.check_feature(.PrimitivePatterns, .Jdk26) is .None
+
+    assert FLAG_PUBLIC == 1u64
+    assert FLAG_SEALED == (1u64 << 48)
+    assert FLAG_MATCH_BINDING == (1u64 << 59)
+}
+
+test "parses and round-trips JVMS field and method descriptors" {
+    let Some(sig) = parse_method_desc("([Ljava/lang/String;IJD)Ljava/math/BigInteger;") else {
+        assert false
+        return
+    }
+    assert sig.0.len() == 4
+    assert sig.0[0] == SemType.ClassArray { internal_name: "java/lang/String", dims: 1 }
+    assert sig.0[1] == SemType.int()
+    assert sig.0[2] == SemType.long()
+    assert sig.0[3] == SemType.double()
+    assert sig.1 == SemType.Class { internal_name: "java/math/BigInteger" }
+    assert method_descriptor(sig.0, sig.1) == "([Ljava/lang/String;IJD)Ljava/math/BigInteger;"
+}

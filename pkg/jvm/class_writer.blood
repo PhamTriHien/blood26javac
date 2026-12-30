@@ -1,0 +1,242 @@
+namespace javac.jvm
+
+@derive(Copy, Eq, Show)
+pub enum VType {
+    Top
+    Integer
+    Float
+    Double
+    Long
+    Null
+    UninitializedThis
+    Object { class_cp_idx: u16 }
+    Uninitialized { new_pc: u16 }
+}
+
+pub fn VType.write_to(v: VType, mut out: std.bytes.Bytes) {
+    match v {
+        .Top => out.push_byte(ITEM_TOP)
+        .Integer => out.push_byte(ITEM_INTEGER)
+        .Float => out.push_byte(ITEM_FLOAT)
+        .Double => out.push_byte(ITEM_DOUBLE)
+        .Long => out.push_byte(ITEM_LONG)
+        .Null => out.push_byte(ITEM_NULL)
+        .UninitializedThis => out.push_byte(ITEM_UNINITIALIZED_THIS)
+        .Object { class_cp_idx } => { out.push_byte(ITEM_OBJECT); out.push_u16_be(class_cp_idx) }
+        .Uninitialized { new_pc } => { out.push_byte(ITEM_UNINITIALIZED); out.push_u16_be(new_pc) }
+    }
+}
+
+pub struct StackMapFrame {
+    pub pc: u16
+    pub locals: Vec<VType>
+    pub stack: Vec<VType>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExceptionHandler {
+    pub start_pc: u16
+    pub end_pc: u16
+    pub handler_pc: u16
+    pub catch_type_cp: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineNumberEntry {
+    pub start_pc: u16
+    pub line_number: u16
+}
+
+pub struct CodeInfo {
+    pub max_stack: u16
+    pub max_locals: u16
+    pub code: Vec<u8>
+    pub handlers: Vec<ExceptionHandler>
+    pub line_numbers: Vec<LineNumberEntry>
+    pub frames: Vec<StackMapFrame>
+}
+
+@derive(Copy, Eq, Show)
+pub struct FieldInfo {
+    pub access_flags: u16
+    pub name_idx: u16
+    pub desc_idx: u16
+    pub const_value_idx: Option<u16>
+}
+
+pub struct MethodInfo {
+    pub access_flags: u16
+    pub name_idx: u16
+    pub desc_idx: u16
+    pub code: Option<CodeInfo>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordComponentInfo {
+    pub name_idx: u16
+    pub desc_idx: u16
+}
+
+/// Port of `com.sun.tools.javac.jvm.ClassWriter`.
+pub struct ClassWriter {
+    pub major_version: u16
+    pub minor_version: u16
+    pub cp: PoolWriter
+    pub access_flags: u16
+    pub this_class: u16
+    pub super_class: u16
+    pub interfaces: Vec<u16>
+    pub fields: Vec<FieldInfo>
+    pub methods: Vec<MethodInfo>
+    pub source_file_idx: Option<u16>
+    pub record_components: Vec<RecordComponentInfo>
+    pub permitted_subclasses: Vec<u16>
+}
+
+priv fn write_stack_map_table_attr(mut cp: PoolWriter, frames: Vec<StackMapFrame>, mut out: std.bytes.Bytes) {
+    let sorted = frames.clone()
+    sorted.sort_by { a, b => a.pc.cmp(b.pc) }
+    let unique: Vec<StackMapFrame> = []
+    for f in sorted {
+        if unique.is_empty() || unique[unique.len() - 1].pc != f.pc {
+            unique.push(f.clone())
+        }
+    }
+    let attr_name = cp.add_utf8("StackMapTable")
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(unique.len().to_u16())
+    let prev_pc: u16 = 0
+    for i in 0..unique.len() {
+        let f = unique[i]
+        let delta: u16 = if i == 0 { f.pc } else { f.pc - prev_pc - 1 }
+        prev_pc = f.pc
+        payload.push_byte(255)
+        payload.push_u16_be(delta)
+        payload.push_u16_be(f.locals.len().to_u16())
+        for lv in f.locals { lv.write_to(mut payload) }
+        payload.push_u16_be(f.stack.len().to_u16())
+        for sv in f.stack { sv.write_to(mut payload) }
+    }
+    out.push_u16_be(attr_name)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+priv fn write_code_attr(mut cp: PoolWriter, ci: CodeInfo, mut out: std.bytes.Bytes) {
+    let code_name = cp.add_utf8("Code")
+    let sub_attrs = std.bytes.Bytes.new()
+    let sub_count: u16 = 0
+    if !ci.line_numbers.is_empty() {
+        let lnt_name = cp.add_utf8("LineNumberTable")
+        sub_attrs.push_u16_be(lnt_name)
+        sub_attrs.push_u32_be((2 + ci.line_numbers.len() * 4).to_u32())
+        sub_attrs.push_u16_be(ci.line_numbers.len().to_u16())
+        for ln in ci.line_numbers {
+            sub_attrs.push_u16_be(ln.start_pc)
+            sub_attrs.push_u16_be(ln.line_number)
+        }
+        sub_count += 1
+    }
+    if !ci.frames.is_empty() {
+        write_stack_map_table_attr(mut cp, ci.frames, mut sub_attrs)
+        sub_count += 1
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(ci.max_stack)
+    body.push_u16_be(ci.max_locals)
+    body.push_u32_be(ci.code.len().to_u32())
+    body.push_bytes(ci.code)
+    body.push_u16_be(ci.handlers.len().to_u16())
+    for h in ci.handlers {
+        body.push_u16_be(h.start_pc)
+        body.push_u16_be(h.end_pc)
+        body.push_u16_be(h.handler_pc)
+        body.push_u16_be(h.catch_type_cp)
+    }
+    body.push_u16_be(sub_count)
+    body.push_bytes(sub_attrs)
+    out.push_u16_be(code_name)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+pub fn ClassWriter.to_bytes(mut cf: ClassWriter) -> Vec<u8> {
+    let fields_buf = std.bytes.Bytes.new()
+    fields_buf.push_u16_be(cf.fields.len().to_u16())
+    for f in cf.fields {
+        fields_buf.push_u16_be(f.access_flags)
+        fields_buf.push_u16_be(f.name_idx)
+        fields_buf.push_u16_be(f.desc_idx)
+        if f.const_value_idx is .Some(cv_idx) {
+            let cv_attr = cf.cp.add_utf8("ConstantValue")
+            fields_buf.push_u16_be(1)
+            fields_buf.push_u16_be(cv_attr)
+            fields_buf.push_u32_be(2)
+            fields_buf.push_u16_be(cv_idx)
+        } else {
+            fields_buf.push_u16_be(0)
+        }
+    }
+
+    let methods_buf = std.bytes.Bytes.new()
+    methods_buf.push_u16_be(cf.methods.len().to_u16())
+    for m in cf.methods {
+        methods_buf.push_u16_be(m.access_flags)
+        methods_buf.push_u16_be(m.name_idx)
+        methods_buf.push_u16_be(m.desc_idx)
+        if m.code is .Some(ci) {
+            methods_buf.push_u16_be(1)
+            write_code_attr(mut cf.cp, ci, mut methods_buf)
+        } else {
+            methods_buf.push_u16_be(0)
+        }
+    }
+
+    let class_attrs = std.bytes.Bytes.new()
+    let class_attr_count: u16 = 0
+    if cf.source_file_idx is .Some(sf_idx) {
+        let sf_attr = cf.cp.add_utf8("SourceFile")
+        class_attrs.push_u16_be(sf_attr)
+        class_attrs.push_u32_be(2)
+        class_attrs.push_u16_be(sf_idx)
+        class_attr_count += 1
+    }
+    if !cf.record_components.is_empty() {
+        let rec_attr = cf.cp.add_utf8("Record")
+        class_attrs.push_u16_be(rec_attr)
+        class_attrs.push_u32_be((2 + cf.record_components.len() * 6).to_u32())
+        class_attrs.push_u16_be(cf.record_components.len().to_u16())
+        for rc in cf.record_components {
+            class_attrs.push_u16_be(rc.name_idx)
+            class_attrs.push_u16_be(rc.desc_idx)
+            class_attrs.push_u16_be(0)
+        }
+        class_attr_count += 1
+    }
+    if !cf.permitted_subclasses.is_empty() {
+        let perm_attr = cf.cp.add_utf8("PermittedSubclasses")
+        class_attrs.push_u16_be(perm_attr)
+        class_attrs.push_u32_be((2 + cf.permitted_subclasses.len() * 2).to_u32())
+        class_attrs.push_u16_be(cf.permitted_subclasses.len().to_u16())
+        for sub_cp in cf.permitted_subclasses {
+            class_attrs.push_u16_be(sub_cp)
+        }
+        class_attr_count += 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(JAVA_MAGIC)
+    out.push_u16_be(cf.minor_version)
+    out.push_u16_be(cf.major_version)
+    cf.cp.write_to(mut out)
+    out.push_u16_be(cf.access_flags)
+    out.push_u16_be(cf.this_class)
+    out.push_u16_be(cf.super_class)
+    out.push_u16_be(cf.interfaces.len().to_u16())
+    for iface in cf.interfaces { out.push_u16_be(iface) }
+    out.push_bytes(fields_buf)
+    out.push_bytes(methods_buf)
+    out.push_u16_be(class_attr_count)
+    out.push_bytes(class_attrs)
+    out.into_vec()
+}

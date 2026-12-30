@@ -1,0 +1,365 @@
+namespace javac.code
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PrimType {
+    Boolean
+    Byte
+    Short
+    Char
+    Int
+    Long
+    Float
+    Double
+    Void
+}
+
+/// Canonical resolved JVM/Java type representation.
+@derive(Eq, Show)
+pub enum SemType {
+    Prim { prim: PrimType }
+    Null
+    Class { internal_name: str }
+    PrimArray { prim: PrimType, dims: u32 }
+    ClassArray { internal_name: str, dims: u32 }
+    Error
+}
+
+pub fn SemType.boolean() -> SemType { .Prim { prim: .Boolean } }
+pub fn SemType.byte() -> SemType { .Prim { prim: .Byte } }
+pub fn SemType.short() -> SemType { .Prim { prim: .Short } }
+pub fn SemType.char() -> SemType { .Prim { prim: .Char } }
+pub fn SemType.int() -> SemType { .Prim { prim: .Int } }
+pub fn SemType.long() -> SemType { .Prim { prim: .Long } }
+pub fn SemType.float() -> SemType { .Prim { prim: .Float } }
+pub fn SemType.double() -> SemType { .Prim { prim: .Double } }
+pub fn SemType.void() -> SemType { .Prim { prim: .Void } }
+pub fn SemType.object() -> SemType { .Class { internal_name: "java/lang/Object" } }
+pub fn SemType.string() -> SemType { .Class { internal_name: "java/lang/String" } }
+
+pub fn SemType.is_primitive(t: SemType) -> bool { t is .Prim { .. } }
+pub fn SemType.is_void(t: SemType) -> bool { t is .Prim { prim: .Void } }
+pub fn SemType.is_boolean(t: SemType) -> bool { t is .Prim { prim: .Boolean } }
+
+pub fn SemType.is_integral(t: SemType) -> bool {
+    match t {
+        .Prim { prim } => match prim {
+            .Byte | .Short | .Char | .Int | .Long => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+pub fn SemType.is_floating(t: SemType) -> bool {
+    match t {
+        .Prim { prim } => prim is .Float || prim is .Double
+        _ => false
+    }
+}
+
+pub fn SemType.is_numeric(t: SemType) -> bool {
+    t.is_integral() || t.is_floating()
+}
+
+pub fn SemType.is_reference(t: SemType) -> bool {
+    match t {
+        .Null | .Class { .. } | .PrimArray { .. } | .ClassArray { .. } => true
+        _ => false
+    }
+}
+
+pub fn SemType.is_string(t: SemType) -> bool {
+    match t {
+        .Class { internal_name } => internal_name == "java/lang/String"
+        _ => false
+    }
+}
+
+pub fn SemType.is_object(t: SemType) -> bool {
+    match t {
+        .Class { internal_name } => internal_name == "java/lang/Object"
+        _ => false
+    }
+}
+
+pub fn SemType.is_array(t: SemType) -> bool {
+    t is .PrimArray { .. } || t is .ClassArray { .. }
+}
+
+pub fn SemType.slot_size(t: SemType) -> u16 {
+    match t {
+        .Prim { prim } => match prim {
+            .Long | .Double => 2
+            .Void => 0
+            _ => 1
+        }
+        _ => 1
+    }
+}
+
+pub fn prim_descriptor(p: PrimType) -> str {
+    match p {
+        .Boolean => "Z"
+        .Byte => "B"
+        .Short => "S"
+        .Char => "C"
+        .Int => "I"
+        .Long => "J"
+        .Float => "F"
+        .Double => "D"
+        .Void => "V"
+    }
+}
+
+pub fn SemType.jvm_descriptor(t: SemType) -> str {
+    match t {
+        .Prim { prim } => prim_descriptor(prim)
+        .Null | .Error => "Ljava/lang/Object;"
+        .Class { internal_name } => "L$internal_name;"
+        .PrimArray { prim, dims } => {
+            let out = std.bytes.Bytes.new()
+            for _ in 0..dims.to_u64() { out.push_byte('[') }
+            out.push_str(prim_descriptor(prim))
+            out.to_str() ?? "[I"
+        }
+        .ClassArray { internal_name, dims } => {
+            let out = std.bytes.Bytes.new()
+            for _ in 0..dims.to_u64() { out.push_byte('[') }
+            out.push_byte('L')
+            out.push_str(internal_name)
+            out.push_byte(';')
+            out.to_str() ?? "[Ljava/lang/Object;"
+        }
+    }
+}
+
+pub fn method_descriptor(params: Vec<SemType>, ret: SemType) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('(')
+    for p in params {
+        out.push_str(p.jvm_descriptor())
+    }
+    out.push_byte(')')
+    out.push_str(ret.jvm_descriptor())
+    out.to_str() ?? "()V"
+}
+
+pub fn SemType.with_array_dims(t: SemType, add_dims: u32) -> SemType {
+    if add_dims == 0 {
+        return t.clone()
+    }
+    match t {
+        .Prim { prim } => .PrimArray { prim, dims: add_dims }
+        .Class { internal_name } => .ClassArray { internal_name: internal_name.clone(), dims: add_dims }
+        .PrimArray { prim, dims } => .PrimArray { prim, dims: dims + add_dims }
+        .ClassArray { internal_name, dims } => .ClassArray { internal_name: internal_name.clone(), dims: dims + add_dims }
+        _ => .ClassArray { internal_name: "java/lang/Object", dims: add_dims }
+    }
+}
+
+pub fn SemType.array_element(t: SemType) -> Option<SemType> {
+    match t {
+        .PrimArray { prim, dims } => if dims <= 1 { .Some(.Prim { prim }) } else { .Some(.PrimArray { prim, dims: dims - 1 }) }
+        .ClassArray { internal_name, dims } => if dims <= 1 { .Some(.Class { internal_name: internal_name.clone() }) } else { .Some(.ClassArray { internal_name: internal_name.clone(), dims: dims - 1 }) }
+        _ => .None
+    }
+}
+
+pub fn SemType.jvm_class_name(t: SemType) -> str {
+    match t {
+        .Class { internal_name } => internal_name.clone()
+        .PrimArray { .. } | .ClassArray { .. } => t.jvm_descriptor()
+        _ => "java/lang/Object"
+    }
+}
+
+/// Parse one JVMS §4.3.2 field descriptor starting at `pos`, advancing `pos` past it.
+pub fn parse_field_desc_at(desc: str, mut pos: u64) -> Option<SemType> {
+    if pos >= desc.len() {
+        return .None
+    }
+    let dims: u32 = 0
+    while pos < desc.len() && desc.byte(pos) == '[' {
+        dims += 1
+        pos += 1
+    }
+    if pos >= desc.len() {
+        return .None
+    }
+    let ch = desc.byte(pos)
+    pos += 1
+    let base: SemType = if ch == 'Z' {
+        SemType.boolean()
+    } else if ch == 'B' {
+        SemType.byte()
+    } else if ch == 'S' {
+        SemType.short()
+    } else if ch == 'C' {
+        SemType.char()
+    } else if ch == 'I' {
+        SemType.int()
+    } else if ch == 'J' {
+        SemType.long()
+    } else if ch == 'F' {
+        SemType.float()
+    } else if ch == 'D' {
+        SemType.double()
+    } else if ch == 'V' {
+        SemType.void()
+    } else if ch == 'L' {
+        let start = pos
+        while pos < desc.len() && desc.byte(pos) != ';' {
+            pos += 1
+        }
+        if pos >= desc.len() {
+            return .None
+        }
+        let cname = desc[start..pos].clone()
+        pos += 1
+        SemType.Class { internal_name: move cname }
+    } else {
+        return .None
+    }
+    .Some(base.with_array_dims(dims))
+}
+
+pub fn parse_field_desc(desc: str) -> Option<SemType> {
+    let pos: u64 = 0
+    parse_field_desc_at(desc, mut pos)
+}
+
+/// Parse a JVMS §4.3.3 method descriptor `(P1P2...)R` into `(param_types, return_type)`.
+pub fn parse_method_desc(desc: str) -> Option<(Vec<SemType>, SemType)> {
+    if desc.is_empty() || desc.byte(0) != '(' {
+        return .None
+    }
+    let pos: u64 = 1
+    let params: Vec<SemType> = []
+    while pos < desc.len() && desc.byte(pos) != ')' {
+        let Some(pt) = parse_field_desc_at(desc, mut pos) else { return .None }
+        params.push(move pt)
+    }
+    if pos >= desc.len() || desc.byte(pos) != ')' {
+        return .None
+    }
+    pos += 1
+    let Some(ret) = parse_field_desc_at(desc, mut pos) else { return .None }
+    .Some((move params, move ret))
+}
+
+pub fn boxed_class_name(p: PrimType) -> str {
+    match p {
+        .Boolean => "java/lang/Boolean"
+        .Byte => "java/lang/Byte"
+        .Short => "java/lang/Short"
+        .Char => "java/lang/Character"
+        .Int => "java/lang/Integer"
+        .Long => "java/lang/Long"
+        .Float => "java/lang/Float"
+        .Double => "java/lang/Double"
+        .Void => "java/lang/Void"
+    }
+}
+
+pub fn unboxed_prim(internal_name: str) -> Option<PrimType> {
+    match internal_name {
+        "java/lang/Boolean" => .Some(.Boolean)
+        "java/lang/Byte" => .Some(.Byte)
+        "java/lang/Short" => .Some(.Short)
+        "java/lang/Character" => .Some(.Char)
+        "java/lang/Integer" => .Some(.Int)
+        "java/lang/Long" => .Some(.Long)
+        "java/lang/Float" => .Some(.Float)
+        "java/lang/Double" => .Some(.Double)
+        _ => .None
+    }
+}
+
+pub fn unbox_method_name(p: PrimType) -> str {
+    match p {
+        .Boolean => "booleanValue"
+        .Byte => "byteValue"
+        .Short => "shortValue"
+        .Char => "charValue"
+        .Int => "intValue"
+        .Long => "longValue"
+        .Float => "floatValue"
+        .Double => "doubleValue"
+        .Void => ""
+    }
+}
+
+pub fn unary_numeric_promotion(t: SemType) -> SemType {
+    match t {
+        .Prim { prim } => match prim {
+            .Byte | .Short | .Char => SemType.int()
+            _ => t.clone()
+        }
+        _ => t.clone()
+    }
+}
+
+pub fn binary_numeric_promotion(a: SemType, b: SemType) -> SemType {
+    let ap: PrimType = match a {
+        .Prim { prim } => prim
+        .Class { internal_name } => unboxed_prim(internal_name) ?? .Int
+        _ => .Int
+    }
+    let bp: PrimType = match b {
+        .Prim { prim } => prim
+        .Class { internal_name } => unboxed_prim(internal_name) ?? .Int
+        _ => .Int
+    }
+    if ap is .Double || bp is .Double {
+        SemType.double()
+    } else if ap is .Float || bp is .Float {
+        SemType.float()
+    } else if ap is .Long || bp is .Long {
+        SemType.long()
+    } else {
+        SemType.int()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Exactness {
+    UnconditionallyExact
+    Conditional
+    NotApplicable
+}
+
+/// JEP 530 / JLS 26 §5.7.1 primitive exact testing conversions.
+pub fn primitive_exactness(from: PrimType, to: PrimType) -> Exactness {
+    if from is .Void || to is .Void {
+        return .NotApplicable
+    }
+    if from == to {
+        return .UnconditionallyExact
+    }
+    if from is .Boolean || to is .Boolean {
+        return .NotApplicable
+    }
+    match (from, to) {
+        (.Byte, .Short) | (.Byte, .Int) | (.Byte, .Long) | (.Byte, .Float) | (.Byte, .Double) => .UnconditionallyExact
+        (.Short, .Int) | (.Short, .Long) | (.Short, .Float) | (.Short, .Double) => .UnconditionallyExact
+        (.Char, .Int) | (.Char, .Long) | (.Char, .Float) | (.Char, .Double) => .UnconditionallyExact
+        (.Int, .Long) | (.Int, .Double) => .UnconditionallyExact
+        (.Float, .Double) => .UnconditionallyExact
+        _ => .Conditional
+    }
+}
+
+pub fn is_widening_primitive(from: PrimType, to: PrimType) -> bool {
+    if from == to {
+        return true
+    }
+    match (from, to) {
+        (.Byte, .Short) | (.Byte, .Int) | (.Byte, .Long) | (.Byte, .Float) | (.Byte, .Double) => true
+        (.Short, .Int) | (.Short, .Long) | (.Short, .Float) | (.Short, .Double) => true
+        (.Char, .Int) | (.Char, .Long) | (.Char, .Float) | (.Char, .Double) => true
+        (.Int, .Long) | (.Int, .Float) | (.Int, .Double) => true
+        (.Long, .Float) | (.Long, .Double) => true
+        (.Float, .Double) => true
+        _ => false
+    }
+}

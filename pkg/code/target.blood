@@ -1,0 +1,113 @@
+namespace javac.code
+
+/// Port of `com.sun.tools.javac.jvm.Target` from OpenJDK 26 (`openjdk/jdk26u`).
+@derive(Copy, Eq, Ord, Show)
+pub enum Target {
+    Jdk1_1
+    Jdk1_2
+    Jdk1_3
+    Jdk1_4
+    Jdk1_5
+    Jdk1_6
+    Jdk1_7
+    Jdk1_8
+    Jdk1_9
+    Jdk1_10
+    Jdk1_11
+    Jdk1_12
+    Jdk1_13
+    Jdk1_14
+    Jdk1_15
+    Jdk1_16
+    Jdk1_17
+    Jdk1_18
+    Jdk1_19
+    Jdk1_20
+    Jdk1_21
+    Jdk1_22
+    Jdk1_23
+    Jdk1_24
+    Jdk1_25
+    Jdk1_26
+}
+
+pub const TARGET_MIN: Target = .Jdk1_8
+pub const TARGET_DEFAULT: Target = .Jdk1_26
+
+pub fn Target.from_release(release: u16) -> Option<Target> {
+    match release {
+        8 => .Some(.Jdk1_8)
+        9 => .Some(.Jdk1_9)
+        10 => .Some(.Jdk1_10)
+        11 => .Some(.Jdk1_11)
+        12 => .Some(.Jdk1_12)
+        13 => .Some(.Jdk1_13)
+        14 => .Some(.Jdk1_14)
+        15 => .Some(.Jdk1_15)
+        16 => .Some(.Jdk1_16)
+        17 => .Some(.Jdk1_17)
+        18 => .Some(.Jdk1_18)
+        19 => .Some(.Jdk1_19)
+        20 => .Some(.Jdk1_20)
+        21 => .Some(.Jdk1_21)
+        22 => .Some(.Jdk1_22)
+        23 => .Some(.Jdk1_23)
+        24 => .Some(.Jdk1_24)
+        25 => .Some(.Jdk1_25)
+        26 => .Some(.Jdk1_26)
+        _ => .None
+    }
+}
+
+pub fn Target.major_version(t: Target) -> u16 {
+    match t {
+        .Jdk1_1 => 45
+        .Jdk1_2 => 46
+        .Jdk1_3 => 47
+        .Jdk1_4 => 48
+        .Jdk1_5 => 49
+        .Jdk1_6 => 50
+        .Jdk1_7 => 51
+        .Jdk1_8 => 52
+        .Jdk1_9 => 53
+        .Jdk1_10 => 54
+        .Jdk1_11 => 55
+        .Jdk1_12 => 56
+        .Jdk1_13 => 57
+        .Jdk1_14 => 58
+        .Jdk1_15 => 59
+        .Jdk1_16 => 60
+        .Jdk1_17 => 61
+        .Jdk1_18 => 62
+        .Jdk1_19 => 63
+        .Jdk1_20 => 64
+        .Jdk1_21 => 65
+        .Jdk1_22 => 66
+        .Jdk1_23 => 67
+        .Jdk1_24 => 68
+        .Jdk1_25 => 69
+        .Jdk1_26 => 70
+    }
+}
+
+pub fn Target.minor_version(t: Target) -> u16 {
+    if t is .Jdk1_1 { 3 } else { 0 }
+}
+
+/// OpenJDK `ct.sym` release code character (`'8'`, `'9'`, `'A'`=10 .. `'P'`=25, `'Q'`=26).
+pub fn ct_sym_release_char(release: u16) -> u8 {
+    if release <= 9 {
+        '0' + release.to_u8()
+    } else {
+        'A' + (release - 10).to_u8()
+    }
+}
+
+pub fn Target.has_method_parameters(t: Target) -> bool { t >= .Jdk1_8 }
+pub fn Target.has_string_concat_factory(t: Target) -> bool { t >= .Jdk1_9 }
+pub fn Target.has_nestmate_access(t: Target) -> bool { t >= .Jdk1_11 }
+pub fn Target.has_sealed_classes(t: Target) -> bool { t >= .Jdk1_15 }
+pub fn Target.obsolete_acc_strict(t: Target) -> bool { t >= .Jdk1_17 }
+pub fn Target.optimize_outer_this(t: Target) -> bool { t >= .Jdk1_18 }
+pub fn Target.uses_reference_only_selector_types(t: Target) -> bool { t < .Jdk1_23 }
+pub fn Target.null_check_outer_this_by_default(t: Target) -> bool { t >= .Jdk1_25 }

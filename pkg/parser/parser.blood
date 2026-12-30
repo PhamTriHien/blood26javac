@@ -1,0 +1,1258 @@
+namespace javac.parser
+
+priv struct Parser {
+    file_id: u32
+    file_name: str
+    tokens: Vec<Token>
+    pos: u64
+    in_case_label: bool
+}
+
+priv fn Parser.cur(p: Parser) -> Token {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { p.tokens[p.tokens.len() - 1].clone() }
+}
+priv fn Parser.peek_kind(p: Parser, offset: u64) -> TokenKind {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+priv fn Parser.peek_text(p: Parser, offset: u64) -> str {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].text.clone() } else { "" }
+}
+priv fn Parser.kind(p: Parser) -> TokenKind { p.peek_kind(0) }
+priv fn Parser.span(p: Parser) -> javac.util.Span {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].span } else { p.tokens[p.tokens.len() - 1].span }
+}
+priv fn Parser.eof(p: Parser) -> bool { p.kind() is .Eof }
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.cur()
+    if p.pos + 1 < p.tokens.len() { p.pos += 1 }
+    t
+}
+priv fn Parser.eat(mut p: Parser, expected: TokenKind) -> bool {
+    if p.kind() == expected { let _ = p.advance(); true } else { false }
+}
+priv fn Parser.expect(mut p: Parser, expected: TokenKind, what: str, mut log: javac.util.Log) -> Token {
+    if p.kind() == expected {
+        p.advance()
+    } else {
+        let t = p.cur()
+        log.error(t.span, "expected $what, found '${t.text}'")
+        t
+    }
+}
+priv fn Parser.is_contextual(p: Parser, word: str) -> bool {
+    p.cur().is_contextual(word)
+}
+
+priv fn is_primitive_kind(k: TokenKind) -> bool {
+    match k {
+        .KwBoolean | .KwByte | .KwShort | .KwChar | .KwInt | .KwLong | .KwFloat | .KwDouble | .KwVoid => true
+        _ => false
+    }
+}
+
+priv fn prim_from_token(k: TokenKind) -> javac.code.PrimType {
+    match k {
+        .KwBoolean => .Boolean
+        .KwByte => .Byte
+        .KwShort => .Short
+        .KwChar => .Char
+        .KwInt => .Int
+        .KwLong => .Long
+        .KwFloat => .Float
+        .KwDouble => .Double
+        _ => .Void
+    }
+}
+
+priv fn compact_class_name(file_name: str) -> str {
+    let base = javac.util.base_file_name(file_name)
+    let end = if base.ends_with(".java") && base.len() > 5 { base.len() - 5 } else { base.len() }
+    let clean = base[0..end].clone()
+    if clean.is_empty() { "Main" } else { clean }
+}
+
+priv fn strip_underscores_and_suffix(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let end = raw.len()
+    if end > 0 {
+        let last = raw.byte(end - 1)
+        if last == 'l' || last == 'L' || last == 'f' || last == 'F' || last == 'd' || last == 'D' {
+            end -= 1
+        }
+    }
+    for i in 0..end {
+        let b = raw.byte(i)
+        if b != '_' { out.push_byte(b) }
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn parse_int_bits(raw: str, span: javac.util.Span, mut log: javac.util.Log) -> i64 {
+    let s = strip_underscores_and_suffix(raw)
+    if s.len() >= 2 && s.byte(0) == '0' && (s.byte(1) == 'x' || s.byte(1) == 'X') {
+        let v = std.num.parse_u64_radix(s[2..s.len()], 16) catch {
+            Malformed { .. } | std.Overflow { .. } => { log.error(span, "invalid hex literal '$raw'"); 0u64 }
+        }
+        v.to_i64()
+    } else if s.len() >= 2 && s.byte(0) == '0' && (s.byte(1) == 'b' || s.byte(1) == 'B') {
+        let v = std.num.parse_u64_radix(s[2..s.len()], 2) catch {
+            Malformed { .. } | std.Overflow { .. } => { log.error(span, "invalid binary literal '$raw'"); 0u64 }
+        }
+        v.to_i64()
+    } else if s.len() > 1 && s.byte(0) == '0' {
+        let v = std.num.parse_u64_radix(s[1..s.len()], 8) catch {
+            Malformed { .. } | std.Overflow { .. } => { log.error(span, "invalid octal literal '$raw'"); 0u64 }
+        }
+        v.to_i64()
+    } else {
+        let v = std.num.parse_u64(s) catch {
+            Malformed { .. } | std.Overflow { .. } => { log.error(span, "integer literal out of range '$raw'"); 0u64 }
+        }
+        v.to_i64()
+    }
+}
+
+priv fn parse_qualified_name(mut p: Parser, mut log: javac.util.Log) -> str {
+    let first = p.expect(.Ident, "identifier", mut log)
+    let out = std.bytes.Bytes.new()
+    out.push_str(first.text)
+    while p.kind() is .Dot && p.peek_kind(1) is .Ident {
+        let _ = p.advance()
+        let seg = p.advance()
+        out.push_byte('.')
+        out.push_str(seg.text)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn skip_balanced_parens(mut p: Parser) {
+    if !p.eat(.LParen) { return }
+    let depth: u32 = 1
+    while !p.eof() && depth > 0 {
+        if p.kind() is .LParen { depth += 1 }
+        else if p.kind() is .RParen { depth -= 1 }
+        let _ = p.advance()
+    }
+}
+
+priv fn parse_modifiers(mut p: Parser, mut log: javac.util.Log) -> (u64, Vec<javac.tree.Annotation>) {
+    let flags: u64 = 0
+    let anns: Vec<javac.tree.Annotation> = []
+    while !p.eof() {
+        let k = p.kind()
+        if k is .At && !(p.peek_kind(1) is .KwInterface) {
+            let start = p.span()
+            let _ = p.advance()
+            let name = parse_qualified_name(mut p, mut log)
+            if p.kind() is .LParen { skip_balanced_parens(mut p) }
+            anns.push(javac.tree.Annotation { name: move name, span: start })
+        } else if k is .KwPublic { flags |= javac.code.FLAG_PUBLIC; let _ = p.advance() }
+        else if k is .KwProtected { flags |= javac.code.FLAG_PROTECTED; let _ = p.advance() }
+        else if k is .KwPrivate { flags |= javac.code.FLAG_PRIVATE; let _ = p.advance() }
+        else if k is .KwStatic { flags |= javac.code.FLAG_STATIC; let _ = p.advance() }
+        else if k is .KwFinal { flags |= javac.code.FLAG_FINAL; let _ = p.advance() }
+        else if k is .KwAbstract { flags |= javac.code.FLAG_ABSTRACT; let _ = p.advance() }
+        else if k is .KwSynchronized { flags |= javac.code.FLAG_SYNCHRONIZED; let _ = p.advance() }
+        else if k is .KwNative { flags |= javac.code.FLAG_NATIVE; let _ = p.advance() }
+        else if k is .KwTransient { flags |= javac.code.FLAG_TRANSIENT; let _ = p.advance() }
+        else if k is .KwVolatile { flags |= javac.code.FLAG_VOLATILE; let _ = p.advance() }
+        else if k is .KwDefault { flags |= javac.code.FLAG_DEFAULT; let _ = p.advance() }
+        else if k is .KwStrictfp { flags |= javac.code.FLAG_STRICTFP; let _ = p.advance() }
+        else if p.is_contextual("sealed") {
+            let next = p.peek_kind(1)
+            let nw = p.peek_text(1)
+            if next is .KwClass || next is .KwInterface || next is .KwPublic || next is .KwProtected || next is .KwPrivate || next is .KwAbstract || next is .KwStatic || next is .KwFinal || nw == "non" {
+                flags |= javac.code.FLAG_SEALED
+                let _ = p.advance()
+            } else { break }
+        } else if p.is_contextual("non") && p.peek_kind(1) is .Minus && p.peek_kind(2) is .Ident && p.peek_text(2) == "sealed" {
+            flags |= javac.code.FLAG_NON_SEALED
+            let _ = p.advance()
+            let _ = p.advance()
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    (flags, move anns)
+}
+
+priv fn parse_type_params(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> Vec<str> {
+    let params: Vec<str> = []
+    if !p.eat(.Lt) { return params }
+    while !p.eof() && !(p.kind() is .Gt) {
+        let tp_tok = p.expect(.Ident, "type parameter name", mut log)
+        params.push(move tp_tok.text)
+        if p.eat(.KwExtends) {
+            let _ = parse_type(mut p, mut pool, mut log)
+            while p.eat(.Amp) { let _ = parse_type(mut p, mut pool, mut log) }
+        }
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.Gt, "'>'", mut log)
+    params
+}
+
+priv fn parse_type_args(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> Vec<javac.tree.TypeId> {
+    let args: Vec<javac.tree.TypeId> = []
+    if !p.eat(.Lt) { return args }
+    while !p.eof() && !(p.kind() is .Gt) && !(p.kind() is .RShift) && !(p.kind() is .URShift) {
+        if p.kind() is .Question {
+            let sp = p.advance().span
+            if p.eat(.KwExtends) || p.eat(.KwSuper) { let _ = parse_type(mut p, mut pool, mut log) }
+            args.push(pool.add_type(javac.tree.TypeNode { kind: .Wildcard, span: sp }))
+        } else {
+            args.push(parse_type(mut p, mut pool, mut log))
+        }
+        if !p.eat(.Comma) { break }
+    }
+    if p.kind() is .Gt {
+        let _ = p.advance()
+    } else if p.kind() is .RShift {
+        let sp = p.span()
+        p.tokens[p.pos] = Token { kind: .Gt, text: ">", span: sp }
+    } else if p.kind() is .URShift {
+        let sp = p.span()
+        p.tokens[p.pos] = Token { kind: .RShift, text: ">>", span: sp }
+    } else {
+        log.error(p.span(), "expected '>' to close type arguments")
+    }
+    args
+}
+
+priv fn parse_base_type(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.TypeId {
+    let start = p.span()
+    if is_primitive_kind(p.kind()) {
+        let tok = p.advance()
+        return pool.add_type(javac.tree.TypeNode { kind: .Primitive { prim: prim_from_token(tok.kind) }, span: tok.span })
+    }
+    if p.is_contextual("var") {
+        let tok = p.advance()
+        return pool.add_type(javac.tree.TypeNode { kind: .Var, span: tok.span })
+    }
+    let name = parse_qualified_name(mut p, mut log)
+    let type_args: Vec<javac.tree.TypeId> = if p.kind() is .Lt { parse_type_args(mut p, mut pool, mut log) } else { [] }
+    while p.kind() is .Dot && p.peek_kind(1) is .Ident {
+        let _ = p.advance()
+        let seg = p.advance().text
+        name.push(".")
+        name.push(seg)
+        if p.kind() is .Lt { type_args = parse_type_args(mut p, mut pool, mut log) }
+    }
+    pool.add_type(javac.tree.TypeNode {
+        kind: .Named { name: move name, type_args: move type_args },
+        span: javac.util.Span.merge(start, p.span()),
+    })
+}
+
+priv fn parse_type(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.TypeId {
+    let start = p.span()
+    let base = parse_base_type(mut p, mut pool, mut log)
+    let dims: u32 = 0
+    while p.kind() is .LBracket && p.peek_kind(1) is .RBracket {
+        let _ = p.advance(); let _ = p.advance(); dims += 1
+    }
+    if dims > 0 {
+        pool.add_type(javac.tree.TypeNode { kind: .Array { elem: base, dims }, span: javac.util.Span.merge(start, p.span()) })
+    } else {
+        base
+    }
+}
+
+priv fn parse_param_list(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> Vec<javac.tree.Param> {
+    let params: Vec<javac.tree.Param> = []
+    let _ = p.expect(.LParen, "'('", mut log)
+    while !p.eof() && !(p.kind() is .RParen) {
+        let start = p.span()
+        let (flags, _) = parse_modifiers(mut p, mut log)
+        let ty = parse_type(mut p, mut pool, mut log)
+        let is_varargs = p.eat(.Ellipsis)
+        if is_varargs {
+            ty = pool.add_type(javac.tree.TypeNode { kind: .Array { elem: ty, dims: 1 }, span: start })
+        }
+        let is_unnamed = p.kind() is .Underscore
+        let name = if is_unnamed { let _ = p.advance(); "_" } else { p.expect(.Ident, "parameter name", mut log).text }
+        let extra_dims: u32 = 0
+        while p.kind() is .LBracket && p.peek_kind(1) is .RBracket {
+            let _ = p.advance(); let _ = p.advance(); extra_dims += 1
+        }
+        if extra_dims > 0 {
+            ty = pool.add_type(javac.tree.TypeNode { kind: .Array { elem: ty, dims: extra_dims }, span: start })
+        }
+        params.push(javac.tree.Param { flags, ty, name: move name, is_unnamed, is_varargs, span: javac.util.Span.merge(start, p.span()) })
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen, "')'", mut log)
+    params
+}
+
+priv fn looks_like_local_var(p: Parser) -> bool {
+    let idx = p.pos
+    while idx < p.tokens.len() {
+        let k = p.tokens[idx].kind
+        if k is .KwFinal { idx += 1 }
+        else if k is .At {
+            idx += 1
+            if idx < p.tokens.len() && p.tokens[idx].kind is .Ident { idx += 1 }
+            if idx < p.tokens.len() && p.tokens[idx].kind is .LParen {
+                let d: u32 = 1; idx += 1
+                while idx < p.tokens.len() && d > 0 {
+                    if p.tokens[idx].kind is .LParen { d += 1 } else if p.tokens[idx].kind is .RParen { d -= 1 }
+                    idx += 1
+                }
+            }
+        } else { break }
+    }
+    if idx >= p.tokens.len() { return false }
+    let k0 = p.tokens[idx].kind
+    if is_primitive_kind(k0) { idx += 1 }
+    else if k0 is .Ident {
+        idx += 1
+        while idx + 1 < p.tokens.len() && p.tokens[idx].kind is .Dot && p.tokens[idx + 1].kind is .Ident { idx += 2 }
+        if idx < p.tokens.len() && p.tokens[idx].kind is .Lt {
+            let depth: u32 = 1; idx += 1
+            while idx < p.tokens.len() && depth > 0 {
+                let tk = p.tokens[idx].kind
+                if tk is .Lt { depth += 1 }
+                else if tk is .Gt { depth -= 1 }
+                else if tk is .RShift { if depth >= 2 { depth -= 2 } else { depth = 0 } }
+                else if tk is .URShift { if depth >= 3 { depth -= 3 } else { depth = 0 } }
+                else if tk is .Semi || tk is .LBrace || tk is .RBrace || tk is .LParen || tk is .RParen { return false }
+                idx += 1
+            }
+            if depth != 0 { return false }
+        }
+    } else { return false }
+    while idx + 1 < p.tokens.len() && p.tokens[idx].kind is .LBracket && p.tokens[idx + 1].kind is .RBracket { idx += 2 }
+    if idx >= p.tokens.len() { return false }
+    let nk = p.tokens[idx].kind
+    if !(nk is .Ident || nk is .Underscore) { return false }
+    let ni = idx + 1
+    if ni >= p.tokens.len() { return false }
+    let after = p.tokens[ni].kind
+    after is .Assign || after is .Semi || after is .Comma || after is .LBracket || after is .Colon
+}
+
+priv fn looks_like_cast(p: Parser) -> bool {
+    if !(p.kind() is .LParen) { return false }
+    let idx = p.pos + 1
+    if idx >= p.tokens.len() { return false }
+    let k0 = p.tokens[idx].kind
+    if is_primitive_kind(k0) && !(k0 is .KwVoid) {
+        idx += 1
+        while idx + 1 < p.tokens.len() && p.tokens[idx].kind is .LBracket && p.tokens[idx + 1].kind is .RBracket { idx += 2 }
+        return idx < p.tokens.len() && p.tokens[idx].kind is .RParen
+    }
+    if !(k0 is .Ident) { return false }
+    idx += 1
+    while idx + 1 < p.tokens.len() && p.tokens[idx].kind is .Dot && p.tokens[idx + 1].kind is .Ident { idx += 2 }
+    if idx < p.tokens.len() && p.tokens[idx].kind is .Lt {
+        let depth: u32 = 1; idx += 1
+        while idx < p.tokens.len() && depth > 0 {
+            let tk = p.tokens[idx].kind
+            if tk is .Lt { depth += 1 }
+            else if tk is .Gt { depth -= 1 }
+            else if tk is .RShift { if depth >= 2 { depth -= 2 } else { depth = 0 } }
+            else if tk is .Semi || tk is .RParen || tk is .LBrace { return false }
+            idx += 1
+        }
+    }
+    let had_arr = false
+    while idx + 1 < p.tokens.len() && p.tokens[idx].kind is .LBracket && p.tokens[idx + 1].kind is .RBracket { had_arr = true; idx += 2 }
+    if idx >= p.tokens.len() || !(p.tokens[idx].kind is .RParen) { return false }
+    let ai = idx + 1
+    if ai >= p.tokens.len() { return false }
+    if had_arr { return true }
+    match p.tokens[ai].kind {
+        .Ident | .IntLit | .LongLit | .FloatLit | .DoubleLit | .CharLit | .StringLit | .TextBlockLit |
+        .KwTrue | .KwFalse | .KwNull | .KwThis | .KwSuper | .KwNew | .LParen | .Bang | .Tilde | .KwSwitch => true
+        _ => false
+    }
+}
+
+priv fn looks_like_paren_lambda(p: Parser) -> bool {
+    if !(p.kind() is .LParen) { return false }
+    let idx = p.pos + 1
+    let depth: u32 = 1
+    while idx < p.tokens.len() && depth > 0 {
+        if p.tokens[idx].kind is .LParen { depth += 1 } else if p.tokens[idx].kind is .RParen { depth -= 1 }
+        idx += 1
+    }
+    idx < p.tokens.len() && p.tokens[idx].kind is .Arrow
+}
+
+priv fn parse_arg_list(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> Vec<javac.tree.ExprId> {
+    let args: Vec<javac.tree.ExprId> = []
+    let _ = p.expect(.LParen, "'('", mut log)
+    while !p.eof() && !(p.kind() is .RParen) {
+        args.push(parse_expr(mut p, mut pool, mut log))
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen, "')'", mut log)
+    args
+}
+
+priv fn parse_array_init(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.ExprId {
+    let start = p.span()
+    let _ = p.expect(.LBrace, "'{'", mut log)
+    let elems: Vec<javac.tree.ExprId> = []
+    while !p.eof() && !(p.kind() is .RBrace) {
+        if p.kind() is .LBrace { elems.push(parse_array_init(mut p, mut pool, mut log)) }
+        else { elems.push(parse_expr(mut p, mut pool, mut log)) }
+        if !p.eat(.Comma) { break }
+    }
+    let end = p.expect(.RBrace, "'}'", mut log).span
+    pool.add_expr(javac.tree.ExprNode { kind: .ArrayInit { elems: move elems }, span: javac.util.Span.merge(start, end) })
+}
+
+priv fn parse_pattern(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.PatternId {
+    let start = p.span()
+    let _ = p.eat(.KwFinal)
+    let ty = parse_type(mut p, mut pool, mut log)
+    if p.eat(.LParen) {
+        let subs: Vec<javac.tree.PatternId> = []
+        while !p.eof() && !(p.kind() is .RParen) {
+            subs.push(parse_pattern(mut p, mut pool, mut log))
+            if !p.eat(.Comma) { break }
+        }
+        let end = p.expect(.RParen, "')'", mut log).span
+        pool.add_pattern(javac.tree.PatternNode { kind: .RecordPattern { ty, subpatterns: move subs }, span: javac.util.Span.merge(start, end) })
+    } else if p.kind() is .Underscore {
+        let end = p.advance().span
+        pool.add_pattern(javac.tree.PatternNode { kind: .TypePattern { ty, binding: .None, is_unnamed: true }, span: javac.util.Span.merge(start, end) })
+    } else if p.kind() is .Ident {
+        let tok = p.advance()
+        pool.add_pattern(javac.tree.PatternNode { kind: .TypePattern { ty, binding: .Some(tok.text), is_unnamed: false }, span: javac.util.Span.merge(start, tok.span) })
+    } else {
+        pool.add_pattern(javac.tree.PatternNode { kind: .TypePattern { ty, binding: .None, is_unnamed: false }, span: start })
+    }
+}
+
+priv fn looks_like_case_pattern(p: Parser) -> bool {
+    let idx = p.pos
+    if idx < p.tokens.len() && p.tokens[idx].kind is .KwFinal { return true }
+    if idx >= p.tokens.len() { return false }
+    let k0 = p.tokens[idx].kind
+    if is_primitive_kind(k0) && !(k0 is .KwVoid) { return true }
+    if !(k0 is .Ident) { return false }
+    idx += 1
+    while idx + 1 < p.tokens.len() && p.tokens[idx].kind is .Dot && p.tokens[idx + 1].kind is .Ident { idx += 2 }
+    if idx < p.tokens.len() && p.tokens[idx].kind is .Lt {
+        let depth: u32 = 1; idx += 1
+        while idx < p.tokens.len() && depth > 0 {
+            let tk = p.tokens[idx].kind
+            if tk is .Lt { depth += 1 }
+            else if tk is .Gt { depth -= 1 }
+            else if tk is .RShift { if depth >= 2 { depth -= 2 } else { depth = 0 } }
+            else if tk is .Semi || tk is .Colon || tk is .Arrow { return false }
+            idx += 1
+        }
+    }
+    while idx + 1 < p.tokens.len() && p.tokens[idx].kind is .LBracket && p.tokens[idx + 1].kind is .RBracket { idx += 2 }
+    if idx >= p.tokens.len() { return false }
+    let after = p.tokens[idx].kind
+    after is .Ident || after is .Underscore || after is .LParen
+}
+
+priv fn parse_switch_cases(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> Vec<javac.tree.SwitchCase> {
+    let cases: Vec<javac.tree.SwitchCase> = []
+    let _ = p.expect(.LBrace, "'{'", mut log)
+    while !p.eof() && !(p.kind() is .RBrace) {
+        let start = p.span()
+        let labels: Vec<javac.tree.CaseLabel> = []
+        let guard: Option<javac.tree.ExprId> = .None
+        if p.eat(.KwDefault) {
+            labels.push(.Default)
+        } else if p.eat(.KwCase) {
+            while !p.eof() {
+                if p.eat(.KwNull) { labels.push(.Null) }
+                else if p.eat(.KwDefault) { labels.push(.Default) }
+                else if looks_like_case_pattern(p) { labels.push(.Pattern { pat: parse_pattern(mut p, mut pool, mut log) }) }
+                else {
+                    let prev_cl = p.in_case_label
+                    p.in_case_label = true
+                    let e = parse_expr(mut p, mut pool, mut log)
+                    p.in_case_label = prev_cl
+                    labels.push(.Expr { expr: e })
+                }
+                if !p.eat(.Comma) { break }
+            }
+            if p.is_contextual("when") {
+                let _ = p.advance()
+                guard = .Some(parse_expr(mut p, mut pool, mut log))
+            }
+        } else {
+            log.error(p.span(), "expected 'case' or 'default' inside switch")
+            let _ = p.advance()
+            continue
+        }
+
+        if p.eat(.Arrow) {
+            let body_stmts: Vec<javac.tree.StmtId> = []
+            let body_expr: Option<javac.tree.ExprId> = .None
+            if p.kind() is .LBrace { body_stmts.push(parse_block(mut p, mut pool, mut log)) }
+            else if p.kind() is .KwThrow { body_stmts.push(parse_stmt(mut p, mut pool, mut log)) }
+            else {
+                let e = parse_expr(mut p, mut pool, mut log)
+                let _ = p.eat(.Semi)
+                body_expr = .Some(e)
+            }
+            cases.push(javac.tree.SwitchCase { labels: move labels, guard, is_arrow: true, body_stmts: move body_stmts, body_expr, span: javac.util.Span.merge(start, p.span()) })
+        } else {
+            let _ = p.expect(.Colon, "':' or '->'", mut log)
+            let body_stmts: Vec<javac.tree.StmtId> = []
+            while !p.eof() && !(p.kind() is .RBrace) && !(p.kind() is .KwCase) && !(p.kind() is .KwDefault) {
+                body_stmts.push(parse_stmt(mut p, mut pool, mut log))
+            }
+            cases.push(javac.tree.SwitchCase { labels: move labels, guard, is_arrow: false, body_stmts: move body_stmts, body_expr: .None, span: javac.util.Span.merge(start, p.span()) })
+        }
+    }
+    let _ = p.expect(.RBrace, "'}'", mut log)
+    cases
+}
+
+priv fn parse_lambda_body(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log, move params: Vec<javac.tree.LambdaParam>, start: javac.util.Span) -> javac.tree.ExprId {
+    let _ = p.expect(.Arrow, "'->'", mut log)
+    if p.kind() is .LBrace {
+        let blk = parse_block(mut p, mut pool, mut log)
+        pool.add_expr(javac.tree.ExprNode { kind: .Lambda { params: move params, body_expr: .None, body_stmt: .Some(blk) }, span: javac.util.Span.merge(start, p.span()) })
+    } else {
+        let e = parse_expr(mut p, mut pool, mut log)
+        pool.add_expr(javac.tree.ExprNode { kind: .Lambda { params: move params, body_expr: .Some(e), body_stmt: .None }, span: javac.util.Span.merge(start, p.span()) })
+    }
+}
+
+priv fn parse_primary(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.ExprId {
+    let tok = p.cur()
+    match tok.kind {
+        .IntLit => {
+            let _ = p.advance()
+            pool.add_expr(javac.tree.ExprNode { kind: .IntLit { value: parse_int_bits(tok.text, tok.span, mut log) }, span: tok.span })
+        }
+        .LongLit => {
+            let _ = p.advance()
+            pool.add_expr(javac.tree.ExprNode { kind: .LongLit { value: parse_int_bits(tok.text, tok.span, mut log) }, span: tok.span })
+        }
+        .FloatLit => {
+            let _ = p.advance()
+            let val = std.num.parse_f32(strip_underscores_and_suffix(tok.text)) catch {
+                Malformed { .. } => { log.error(tok.span, "invalid float literal '${tok.text}'"); 0.0f32 }
+            }
+            pool.add_expr(javac.tree.ExprNode { kind: .FloatLit { value: val }, span: tok.span })
+        }
+        .DoubleLit => {
+            let _ = p.advance()
+            let val = std.num.parse_f64(strip_underscores_and_suffix(tok.text)) catch {
+                Malformed { .. } => { log.error(tok.span, "invalid double literal '${tok.text}'"); 0.0f64 }
+            }
+            pool.add_expr(javac.tree.ExprNode { kind: .DoubleLit { value: val }, span: tok.span })
+        }
+        .CharLit => {
+            let _ = p.advance()
+            let cp: u32 = if !tok.text.is_empty() { std.text.decode_char(tok.text, 0).c } else { 0 }
+            pool.add_expr(javac.tree.ExprNode { kind: .CharLit { value: cp }, span: tok.span })
+        }
+        .StringLit | .TextBlockLit => {
+            let _ = p.advance()
+            pool.add_expr(javac.tree.ExprNode { kind: .StringLit { value: tok.text }, span: tok.span })
+        }
+        .KwTrue => { let _ = p.advance(); pool.add_expr(javac.tree.ExprNode { kind: .BoolLit { value: true }, span: tok.span }) }
+        .KwFalse => { let _ = p.advance(); pool.add_expr(javac.tree.ExprNode { kind: .BoolLit { value: false }, span: tok.span }) }
+        .KwNull => { let _ = p.advance(); pool.add_expr(javac.tree.ExprNode { kind: .NullLit, span: tok.span }) }
+        .KwThis => { let _ = p.advance(); pool.add_expr(javac.tree.ExprNode { kind: .This, span: tok.span }) }
+        .KwSuper => { let _ = p.advance(); pool.add_expr(javac.tree.ExprNode { kind: .Super, span: tok.span }) }
+        .KwSwitch => {
+            let start = p.advance().span
+            let _ = p.expect(.LParen, "'('", mut log)
+            let sel = parse_expr(mut p, mut pool, mut log)
+            let _ = p.expect(.RParen, "')'", mut log)
+            let cases = parse_switch_cases(mut p, mut pool, mut log)
+            pool.add_expr(javac.tree.ExprNode { kind: .SwitchExpr { selector: sel, cases: move cases }, span: javac.util.Span.merge(start, p.span()) })
+        }
+        .KwNew => {
+            let start = p.advance().span
+            let base = parse_base_type(mut p, mut pool, mut log)
+            if p.kind() is .LBracket {
+                let dims: Vec<javac.tree.ExprId> = []
+                while p.eat(.LBracket) {
+                    if !p.eat(.RBracket) {
+                        dims.push(parse_expr(mut p, mut pool, mut log))
+                        let _ = p.expect(.RBracket, "']'", mut log)
+                    }
+                }
+                let init: Vec<javac.tree.ExprId> = []
+                if p.kind() is .LBrace {
+                    let _ = p.advance()
+                    while !p.eof() && !(p.kind() is .RBrace) {
+                        if p.kind() is .LBrace { init.push(parse_array_init(mut p, mut pool, mut log)) }
+                        else { init.push(parse_expr(mut p, mut pool, mut log)) }
+                        if !p.eat(.Comma) { break }
+                    }
+                    let _ = p.expect(.RBrace, "'}'", mut log)
+                }
+                pool.add_expr(javac.tree.ExprNode { kind: .NewArray { elem_ty: base, dims: move dims, init: move init }, span: javac.util.Span.merge(start, p.span()) })
+            } else {
+                let args = parse_arg_list(mut p, mut pool, mut log)
+                pool.add_expr(javac.tree.ExprNode { kind: .NewObject { ty: base, args: move args }, span: javac.util.Span.merge(start, p.span()) })
+            }
+        }
+        .LParen => {
+            if !p.in_case_label && looks_like_paren_lambda(p) {
+                let start = p.advance().span
+                let params: Vec<javac.tree.LambdaParam> = []
+                while !p.eof() && !(p.kind() is .RParen) {
+                    let pstart = p.span()
+                    if (p.kind() is .Ident || p.kind() is .Underscore) && (p.peek_kind(1) is .Comma || p.peek_kind(1) is .RParen) {
+                        params.push(javac.tree.LambdaParam { ty: .None, name: p.advance().text, span: pstart })
+                    } else {
+                        let _ = p.eat(.KwFinal)
+                        let ty = parse_type(mut p, mut pool, mut log)
+                        let nt = if p.kind() is .Underscore { p.advance() } else { p.expect(.Ident, "parameter name", mut log) }
+                        params.push(javac.tree.LambdaParam { ty: .Some(ty), name: nt.text, span: pstart })
+                    }
+                    if !p.eat(.Comma) { break }
+                }
+                let _ = p.expect(.RParen, "')'", mut log)
+                parse_lambda_body(mut p, mut pool, mut log, move params, start)
+            } else {
+                let start = p.advance().span
+                let inner = parse_expr(mut p, mut pool, mut log)
+                let end = p.expect(.RParen, "')'", mut log).span
+                pool.add_expr(javac.tree.ExprNode { kind: .Paren { inner }, span: javac.util.Span.merge(start, end) })
+            }
+        }
+        .Ident | .Underscore => {
+            if !p.in_case_label && p.peek_kind(1) is .Arrow {
+                let id_tok = p.advance()
+                parse_lambda_body(mut p, mut pool, mut log, [javac.tree.LambdaParam { ty: .None, name: id_tok.text, span: id_tok.span }], id_tok.span)
+            } else {
+                let id_tok = p.advance()
+                if p.kind() is .LParen {
+                    let args = parse_arg_list(mut p, mut pool, mut log)
+                    pool.add_expr(javac.tree.ExprNode { kind: .Call { callee: .None, name: id_tok.text, args: move args }, span: javac.util.Span.merge(id_tok.span, p.span()) })
+                } else {
+                    pool.add_expr(javac.tree.ExprNode { kind: .Ident { name: id_tok.text }, span: id_tok.span })
+                }
+            }
+        }
+        _ => {
+            log.error(tok.span, "unexpected token '${tok.text}' in expression")
+            let _ = p.advance()
+            pool.add_expr(javac.tree.ExprNode { kind: .IntLit { value: 0 }, span: tok.span })
+        }
+    }
+}
+
+priv fn parse_postfix(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.ExprId {
+    let expr = parse_primary(mut p, mut pool, mut log)
+    while !p.eof() {
+        let start = pool.exprs[expr.raw.to_u64()].span
+        if p.eat(.Dot) {
+            if p.kind() is .Lt { let _ = parse_type_args(mut p, mut pool, mut log) }
+            let nt = if p.kind() is .KwClass { p.advance() } else { p.expect(.Ident, "member name", mut log) }
+            if p.kind() is .LParen {
+                let args = parse_arg_list(mut p, mut pool, mut log)
+                expr = pool.add_expr(javac.tree.ExprNode { kind: .Call { callee: .Some(expr), name: nt.text, args: move args }, span: javac.util.Span.merge(start, p.span()) })
+            } else {
+                expr = pool.add_expr(javac.tree.ExprNode { kind: .FieldAccess { target: expr, name: nt.text }, span: javac.util.Span.merge(start, nt.span) })
+            }
+        } else if p.eat(.LBracket) {
+            let idx = parse_expr(mut p, mut pool, mut log)
+            let end = p.expect(.RBracket, "']'", mut log).span
+            expr = pool.add_expr(javac.tree.ExprNode { kind: .ArrayAccess { target: expr, index: idx }, span: javac.util.Span.merge(start, end) })
+        } else if p.eat(.ColonColon) {
+            let mname = if p.eat(.KwNew) { "new" } else { p.expect(.Ident, "method reference name", mut log).text }
+            expr = pool.add_expr(javac.tree.ExprNode { kind: .MethodRef { target: expr, name: move mname }, span: javac.util.Span.merge(start, p.span()) })
+        } else if p.eat(.PlusPlus) {
+            expr = pool.add_expr(javac.tree.ExprNode { kind: .Unary { op: .PostInc, expr }, span: javac.util.Span.merge(start, p.span()) })
+        } else if p.eat(.MinusMinus) {
+            expr = pool.add_expr(javac.tree.ExprNode { kind: .Unary { op: .PostDec, expr }, span: javac.util.Span.merge(start, p.span()) })
+        } else { break }
+    }
+    expr
+}
+
+priv fn parse_unary(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.ExprId {
+    let start = p.span()
+    if p.eat(.Plus) { let e = parse_unary(mut p, mut pool, mut log); return pool.add_expr(javac.tree.ExprNode { kind: .Unary { op: .Pos, expr: e }, span: javac.util.Span.merge(start, p.span()) }) }
+    if p.eat(.Minus) { let e = parse_unary(mut p, mut pool, mut log); return pool.add_expr(javac.tree.ExprNode { kind: .Unary { op: .Neg, expr: e }, span: javac.util.Span.merge(start, p.span()) }) }
+    if p.eat(.Tilde) { let e = parse_unary(mut p, mut pool, mut log); return pool.add_expr(javac.tree.ExprNode { kind: .Unary { op: .BitNot, expr: e }, span: javac.util.Span.merge(start, p.span()) }) }
+    if p.eat(.Bang) { let e = parse_unary(mut p, mut pool, mut log); return pool.add_expr(javac.tree.ExprNode { kind: .Unary { op: .LogNot, expr: e }, span: javac.util.Span.merge(start, p.span()) }) }
+    if p.eat(.PlusPlus) { let e = parse_unary(mut p, mut pool, mut log); return pool.add_expr(javac.tree.ExprNode { kind: .Unary { op: .PreInc, expr: e }, span: javac.util.Span.merge(start, p.span()) }) }
+    if p.eat(.MinusMinus) { let e = parse_unary(mut p, mut pool, mut log); return pool.add_expr(javac.tree.ExprNode { kind: .Unary { op: .PreDec, expr: e }, span: javac.util.Span.merge(start, p.span()) }) }
+    if looks_like_cast(p) {
+        let _ = p.advance()
+        let ty = parse_type(mut p, mut pool, mut log)
+        let _ = p.expect(.RParen, "')'", mut log)
+        let e = parse_unary(mut p, mut pool, mut log)
+        return pool.add_expr(javac.tree.ExprNode { kind: .Cast { ty, expr: e }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    parse_postfix(mut p, mut pool, mut log)
+}
+
+priv fn binary_prec(k: TokenKind) -> u32 {
+    match k {
+        .Star | .Slash | .Percent => 12
+        .Plus | .Minus => 11
+        .LShift | .RShift | .URShift => 10
+        .Lt | .LtEq | .Gt | .GtEq | .KwInstanceof => 9
+        .EqEq | .BangEq => 8
+        .Amp => 7
+        .Caret => 6
+        .Pipe => 5
+        .AmpAmp => 4
+        .PipePipe => 3
+        _ => 0
+    }
+}
+
+priv fn binary_op_from_token(k: TokenKind) -> javac.tree.BinaryOp {
+    match k {
+        .Star => .Mul
+        .Slash => .Div
+        .Percent => .Mod
+        .Plus => .Add
+        .Minus => .Sub
+        .LShift => .Shl
+        .RShift => .Shr
+        .URShift => .UShr
+        .Lt => .Lt
+        .LtEq => .Le
+        .Gt => .Gt
+        .GtEq => .Ge
+        .EqEq => .Eq
+        .BangEq => .Ne
+        .Amp => .BitAnd
+        .Caret => .BitXor
+        .Pipe => .BitOr
+        .AmpAmp => .LogAnd
+        _ => .LogOr
+    }
+}
+
+priv fn parse_binary(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log, min_prec: u32) -> javac.tree.ExprId {
+    let left = parse_unary(mut p, mut pool, mut log)
+    while !p.eof() {
+        let k = p.kind()
+        let prec = binary_prec(k)
+        if prec == 0 || prec < min_prec { break }
+        let start = pool.exprs[left.raw.to_u64()].span
+        if k is .KwInstanceof {
+            let _ = p.advance()
+            let _ = p.eat(.KwFinal)
+            let ty = parse_type(mut p, mut pool, mut log)
+            let binding: Option<str> = .None
+            let is_unnamed = false
+            if p.kind() is .Underscore { let _ = p.advance(); is_unnamed = true }
+            else if p.kind() is .Ident { binding = .Some(p.advance().text) }
+            left = pool.add_expr(javac.tree.ExprNode { kind: .InstanceOf { expr: left, ty, binding, is_unnamed }, span: javac.util.Span.merge(start, p.span()) })
+        } else {
+            let _ = p.advance()
+            let right = parse_binary(mut p, mut pool, mut log, prec + 1)
+            left = pool.add_expr(javac.tree.ExprNode {
+                kind: .Binary { op: binary_op_from_token(k), left, right },
+                span: javac.util.Span.merge(start, pool.exprs[right.raw.to_u64()].span),
+            })
+        }
+    }
+    left
+}
+
+priv fn parse_ternary(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.ExprId {
+    let cond = parse_binary(mut p, mut pool, mut log, 1)
+    if p.eat(.Question) {
+        let start = pool.exprs[cond.raw.to_u64()].span
+        let then_e = parse_expr(mut p, mut pool, mut log)
+        let _ = p.expect(.Colon, "':'", mut log)
+        let else_e = parse_ternary(mut p, mut pool, mut log)
+        return pool.add_expr(javac.tree.ExprNode {
+            kind: .Ternary { cond, then_expr: then_e, else_expr: else_e },
+            span: javac.util.Span.merge(start, pool.exprs[else_e.raw.to_u64()].span),
+        })
+    }
+    cond
+}
+
+priv fn assign_op_opt(k: TokenKind) -> Option<javac.tree.AssignOp> {
+    match k {
+        .Assign => .Some(.Assign)
+        .PlusEq => .Some(.AddAssign)
+        .MinusEq => .Some(.SubAssign)
+        .StarEq => .Some(.MulAssign)
+        .SlashEq => .Some(.DivAssign)
+        .PercentEq => .Some(.ModAssign)
+        .AmpEq => .Some(.BitAndAssign)
+        .PipeEq => .Some(.BitOrAssign)
+        .CaretEq => .Some(.BitXorAssign)
+        .LShiftEq => .Some(.ShlAssign)
+        .RShiftEq => .Some(.ShrAssign)
+        .URShiftEq => .Some(.UShrAssign)
+        _ => .None
+    }
+}
+
+priv fn parse_expr(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.ExprId {
+    let left = parse_ternary(mut p, mut pool, mut log)
+    if assign_op_opt(p.kind()) is .Some(op) {
+        let _ = p.advance()
+        let right = parse_expr(mut p, mut pool, mut log)
+        let start = pool.exprs[left.raw.to_u64()].span
+        let end = pool.exprs[right.raw.to_u64()].span
+        return pool.add_expr(javac.tree.ExprNode { kind: .Assign { op, target: left, value: right }, span: javac.util.Span.merge(start, end) })
+    }
+    left
+}
+
+priv fn parse_var_declarators(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> Vec<javac.tree.VarDeclarator> {
+    let decls: Vec<javac.tree.VarDeclarator> = []
+    while !p.eof() {
+        let start = p.span()
+        let is_unnamed = p.kind() is .Underscore
+        let name = if is_unnamed { let _ = p.advance(); "_" } else { p.expect(.Ident, "variable name", mut log).text }
+        let extra_dims: u32 = 0
+        while p.kind() is .LBracket && p.peek_kind(1) is .RBracket { let _ = p.advance(); let _ = p.advance(); extra_dims += 1 }
+        let init: Option<javac.tree.ExprId> = if p.eat(.Assign) {
+            if p.kind() is .LBrace { .Some(parse_array_init(mut p, mut pool, mut log)) }
+            else { .Some(parse_expr(mut p, mut pool, mut log)) }
+        } else { .None }
+        decls.push(javac.tree.VarDeclarator { name: move name, is_unnamed, extra_dims, init, span: javac.util.Span.merge(start, p.span()) })
+        if !p.eat(.Comma) { break }
+    }
+    decls
+}
+
+priv fn parse_local_var_stmt(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log, expect_semi: bool) -> javac.tree.StmtId {
+    let start = p.span()
+    let (flags, _) = parse_modifiers(mut p, mut log)
+    let ty = parse_type(mut p, mut pool, mut log)
+    let decls = parse_var_declarators(mut p, mut pool, mut log)
+    if expect_semi { let _ = p.expect(.Semi, "';'", mut log) }
+    pool.add_stmt(javac.tree.StmtNode { kind: .LocalVar { flags, ty, decls: move decls }, span: javac.util.Span.merge(start, p.span()) })
+}
+
+priv fn parse_block(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.StmtId {
+    let start = p.span()
+    let _ = p.expect(.LBrace, "'{'", mut log)
+    let stmts: Vec<javac.tree.StmtId> = []
+    while !p.eof() && !(p.kind() is .RBrace) { stmts.push(parse_stmt(mut p, mut pool, mut log)) }
+    let end = p.expect(.RBrace, "'}'", mut log).span
+    pool.add_stmt(javac.tree.StmtNode { kind: .Block { stmts: move stmts }, span: javac.util.Span.merge(start, end) })
+}
+
+priv fn parse_stmt(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> javac.tree.StmtId {
+    let start = p.span()
+    let k = p.kind()
+    if k is .LBrace { return parse_block(mut p, mut pool, mut log) }
+    if p.eat(.Semi) { return pool.add_stmt(javac.tree.StmtNode { kind: .Empty, span: start }) }
+    if p.eat(.KwIf) {
+        let _ = p.expect(.LParen, "'('", mut log)
+        let cond = parse_expr(mut p, mut pool, mut log)
+        let _ = p.expect(.RParen, "')'", mut log)
+        let tb = parse_stmt(mut p, mut pool, mut log)
+        let eb: Option<javac.tree.StmtId> = if p.eat(.KwElse) { .Some(parse_stmt(mut p, mut pool, mut log)) } else { .None }
+        return pool.add_stmt(javac.tree.StmtNode { kind: .If { cond, then_branch: tb, else_branch: eb }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwWhile) {
+        let _ = p.expect(.LParen, "'('", mut log)
+        let cond = parse_expr(mut p, mut pool, mut log)
+        let _ = p.expect(.RParen, "')'", mut log)
+        let body = parse_stmt(mut p, mut pool, mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .While { cond, body }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwDo) {
+        let body = parse_stmt(mut p, mut pool, mut log)
+        let _ = p.expect(.KwWhile, "'while'", mut log)
+        let _ = p.expect(.LParen, "'('", mut log)
+        let cond = parse_expr(mut p, mut pool, mut log)
+        let _ = p.expect(.RParen, "')'", mut log)
+        let _ = p.expect(.Semi, "';'", mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .DoWhile { body, cond }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwFor) {
+        let _ = p.expect(.LParen, "'('", mut log)
+        if looks_like_local_var(p) {
+            let save_pos = p.pos
+            let (flags, _) = parse_modifiers(mut p, mut log)
+            let ty = parse_type(mut p, mut pool, mut log)
+            let is_unnamed = p.kind() is .Underscore
+            let vname = if is_unnamed { let _ = p.advance(); "_" } else { p.expect(.Ident, "loop variable name", mut log).text }
+            if p.eat(.Colon) {
+                let iter_expr = parse_expr(mut p, mut pool, mut log)
+                let _ = p.expect(.RParen, "')'", mut log)
+                let body = parse_stmt(mut p, mut pool, mut log)
+                return pool.add_stmt(javac.tree.StmtNode {
+                    kind: .ForEach { flags, ty, name: move vname, is_unnamed, iterable: iter_expr, body },
+                    span: javac.util.Span.merge(start, p.span()),
+                })
+            }
+            p.pos = save_pos
+        }
+        let init_var: Option<javac.tree.StmtId> = .None
+        let init_exprs: Vec<javac.tree.ExprId> = []
+        if !(p.kind() is .Semi) {
+            if looks_like_local_var(p) { init_var = .Some(parse_local_var_stmt(mut p, mut pool, mut log, false)) }
+            else {
+                init_exprs.push(parse_expr(mut p, mut pool, mut log))
+                while p.eat(.Comma) { init_exprs.push(parse_expr(mut p, mut pool, mut log)) }
+            }
+        }
+        let _ = p.expect(.Semi, "';'", mut log)
+        let cond: Option<javac.tree.ExprId> = if !(p.kind() is .Semi) { .Some(parse_expr(mut p, mut pool, mut log)) } else { .None }
+        let _ = p.expect(.Semi, "';'", mut log)
+        let update: Vec<javac.tree.ExprId> = []
+        if !(p.kind() is .RParen) {
+            update.push(parse_expr(mut p, mut pool, mut log))
+            while p.eat(.Comma) { update.push(parse_expr(mut p, mut pool, mut log)) }
+        }
+        let _ = p.expect(.RParen, "')'", mut log)
+        let body = parse_stmt(mut p, mut pool, mut log)
+        return pool.add_stmt(javac.tree.StmtNode {
+            kind: .For { init_var, init_exprs: move init_exprs, cond, update: move update, body },
+            span: javac.util.Span.merge(start, p.span()),
+        })
+    }
+    if p.eat(.KwSwitch) {
+        let _ = p.expect(.LParen, "'('", mut log)
+        let sel = parse_expr(mut p, mut pool, mut log)
+        let _ = p.expect(.RParen, "')'", mut log)
+        let cases = parse_switch_cases(mut p, mut pool, mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Switch { selector: sel, cases: move cases }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwReturn) {
+        let val: Option<javac.tree.ExprId> = if !(p.kind() is .Semi) { .Some(parse_expr(mut p, mut pool, mut log)) } else { .None }
+        let _ = p.expect(.Semi, "';'", mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Return { value: val }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.is_contextual("yield") && !(p.peek_kind(1) is .LParen) && !(p.peek_kind(1) is .Assign) && !(p.peek_kind(1) is .Dot) {
+        let _ = p.advance()
+        let val = parse_expr(mut p, mut pool, mut log)
+        let _ = p.expect(.Semi, "';'", mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Yield { value: val }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwBreak) {
+        let label: Option<str> = if p.kind() is .Ident { .Some(p.advance().text) } else { .None }
+        let _ = p.expect(.Semi, "';'", mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Break { label }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwContinue) {
+        let label: Option<str> = if p.kind() is .Ident { .Some(p.advance().text) } else { .None }
+        let _ = p.expect(.Semi, "';'", mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Continue { label }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwThrow) {
+        let e = parse_expr(mut p, mut pool, mut log)
+        let _ = p.expect(.Semi, "';'", mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Throw { expr: e }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwAssert) {
+        let cond = parse_expr(mut p, mut pool, mut log)
+        let msg: Option<javac.tree.ExprId> = if p.eat(.Colon) { .Some(parse_expr(mut p, mut pool, mut log)) } else { .None }
+        let _ = p.expect(.Semi, "';'", mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Assert { cond, message: msg }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if p.eat(.KwTry) {
+        let resources: Vec<javac.tree.StmtId> = []
+        if p.eat(.LParen) {
+            while !p.eof() && !(p.kind() is .RParen) {
+                if looks_like_local_var(p) { resources.push(parse_local_var_stmt(mut p, mut pool, mut log, false)) }
+                else {
+                    let e = parse_expr(mut p, mut pool, mut log)
+                    resources.push(pool.add_stmt(javac.tree.StmtNode { kind: .Expr { expr: e }, span: start }))
+                }
+                let _ = p.eat(.Semi)
+            }
+            let _ = p.expect(.RParen, "')'", mut log)
+        }
+        let body = parse_block(mut p, mut pool, mut log)
+        let catches: Vec<javac.tree.CatchClause> = []
+        while p.eat(.KwCatch) {
+            let cstart = p.span()
+            let _ = p.expect(.LParen, "'('", mut log)
+            let _ = p.eat(.KwFinal)
+            let ctys: Vec<javac.tree.TypeId> = [parse_type(mut p, mut pool, mut log)]
+            while p.eat(.Pipe) { ctys.push(parse_type(mut p, mut pool, mut log)) }
+            let is_unnamed = p.kind() is .Underscore
+            let cname = if is_unnamed { let _ = p.advance(); "_" } else { p.expect(.Ident, "exception parameter name", mut log).text }
+            let _ = p.expect(.RParen, "')'", mut log)
+            let cbody = parse_block(mut p, mut pool, mut log)
+            catches.push(javac.tree.CatchClause { types: move ctys, name: move cname, is_unnamed, body: cbody, span: javac.util.Span.merge(cstart, p.span()) })
+        }
+        let fb: Option<javac.tree.StmtId> = if p.eat(.KwFinally) { .Some(parse_block(mut p, mut pool, mut log)) } else { .None }
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Try { resources: move resources, body, catches: move catches, finally_block: fb }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if (k is .KwSuper || k is .KwThis) && p.peek_kind(1) is .LParen {
+        let is_this = k is .KwThis
+        let _ = p.advance()
+        let args = parse_arg_list(mut p, mut pool, mut log)
+        let _ = p.expect(.Semi, "';'", mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .ExplicitCtorCall { is_this, args: move args }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if k is .Ident && p.peek_kind(1) is .Colon {
+        let lbl = p.advance().text
+        let _ = p.advance()
+        let body = parse_stmt(mut p, mut pool, mut log)
+        return pool.add_stmt(javac.tree.StmtNode { kind: .Labeled { label: move lbl, body }, span: javac.util.Span.merge(start, p.span()) })
+    }
+    if looks_like_local_var(p) {
+        return parse_local_var_stmt(mut p, mut pool, mut log, true)
+    }
+    let e = parse_expr(mut p, mut pool, mut log)
+    let _ = p.expect(.Semi, "';'", mut log)
+    pool.add_stmt(javac.tree.StmtNode { kind: .Expr { expr: e }, span: javac.util.Span.merge(start, p.span()) })
+}
+
+priv fn parse_type_list(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> Vec<javac.tree.TypeId> {
+    let list: Vec<javac.tree.TypeId> = [parse_type(mut p, mut pool, mut log)]
+    while p.eat(.Comma) { list.push(parse_type(mut p, mut pool, mut log)) }
+    list
+}
+
+priv fn parse_member(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log, owner_name: str, is_record: bool) -> Option<javac.tree.Member> {
+    while p.eat(.Semi) {}
+    if p.eof() || p.kind() is .RBrace { return .None }
+    let start = p.span()
+    if p.kind() is .KwStatic && p.peek_kind(1) is .LBrace {
+        let _ = p.advance()
+        let body = parse_block(mut p, mut pool, mut log)
+        return .Some(.InitBlock { decl: javac.tree.InitBlock { is_static: true, body, span: javac.util.Span.merge(start, p.span()) } })
+    }
+    if p.kind() is .LBrace {
+        let body = parse_block(mut p, mut pool, mut log)
+        return .Some(.InitBlock { decl: javac.tree.InitBlock { is_static: false, body, span: javac.util.Span.merge(start, p.span()) } })
+    }
+
+    let (flags, anns) = parse_modifiers(mut p, mut log)
+    let type_params: Vec<str> = if p.kind() is .Lt { parse_type_params(mut p, mut pool, mut log) } else { [] }
+
+    if is_record && p.kind() is .Ident && p.peek_text(0) == owner_name && p.peek_kind(1) is .LBrace {
+        let cname = p.advance().text
+        let body = parse_block(mut p, mut pool, mut log)
+        return .Some(.Constructor {
+            decl: javac.tree.ConstructorDecl { flags, annotations: move anns, name: move cname, params: [], throws_types: [], body, span: javac.util.Span.merge(start, p.span()) }
+        })
+    }
+
+    if p.kind() is .Ident && p.peek_text(0) == owner_name && p.peek_kind(1) is .LParen {
+        let cname = p.advance().text
+        let params = parse_param_list(mut p, mut pool, mut log)
+        let throws_types: Vec<javac.tree.TypeId> = if p.eat(.KwThrows) { parse_type_list(mut p, mut pool, mut log) } else { [] }
+        let body = parse_block(mut p, mut pool, mut log)
+        return .Some(.Constructor {
+            decl: javac.tree.ConstructorDecl { flags, annotations: move anns, name: move cname, params: move params, throws_types: move throws_types, body, span: javac.util.Span.merge(start, p.span()) }
+        })
+    }
+
+    let ty = parse_type(mut p, mut pool, mut log)
+    let name_tok = p.expect(.Ident, "member name", mut log)
+    if p.kind() is .LParen {
+        let params = parse_param_list(mut p, mut pool, mut log)
+        let throws_types: Vec<javac.tree.TypeId> = if p.eat(.KwThrows) { parse_type_list(mut p, mut pool, mut log) } else { [] }
+        let body: Option<javac.tree.StmtId> = if p.kind() is .LBrace { .Some(parse_block(mut p, mut pool, mut log)) } else { let _ = p.expect(.Semi, "';' or method body", mut log); .None }
+        .Some(.Method {
+            decl: javac.tree.MethodDecl { flags, annotations: move anns, type_params: move type_params, return_ty: ty, name: name_tok.text, params: move params, throws_types: move throws_types, body, span: javac.util.Span.merge(start, p.span()) }
+        })
+    } else {
+        let extra_dims: u32 = 0
+        while p.kind() is .LBracket && p.peek_kind(1) is .RBracket { let _ = p.advance(); let _ = p.advance(); extra_dims += 1 }
+        let first_init: Option<javac.tree.ExprId> = if p.eat(.Assign) {
+            if p.kind() is .LBrace { .Some(parse_array_init(mut p, mut pool, mut log)) }
+            else { .Some(parse_expr(mut p, mut pool, mut log)) }
+        } else { .None }
+        let decls: Vec<javac.tree.VarDeclarator> = [javac.tree.VarDeclarator { name: name_tok.text, is_unnamed: false, extra_dims, init: first_init, span: name_tok.span }]
+        while p.eat(.Comma) {
+            let dstart = p.span()
+            let dname = p.expect(.Ident, "field name", mut log).text
+            let ed: u32 = 0
+            while p.kind() is .LBracket && p.peek_kind(1) is .RBracket { let _ = p.advance(); let _ = p.advance(); ed += 1 }
+            let dinit: Option<javac.tree.ExprId> = if p.eat(.Assign) {
+                if p.kind() is .LBrace { .Some(parse_array_init(mut p, mut pool, mut log)) }
+                else { .Some(parse_expr(mut p, mut pool, mut log)) }
+            } else { .None }
+            decls.push(javac.tree.VarDeclarator { name: move dname, is_unnamed: false, extra_dims: ed, init: dinit, span: javac.util.Span.merge(dstart, p.span()) })
+        }
+        let _ = p.expect(.Semi, "';'", mut log)
+        .Some(.Field { decl: javac.tree.FieldDecl { flags, annotations: move anns, ty, decls: move decls, span: javac.util.Span.merge(start, p.span()) } })
+    }
+}
+
+priv fn is_type_decl_head(p: Parser) -> bool {
+    let idx = p.pos
+    while idx < p.tokens.len() {
+        let k = p.tokens[idx].kind
+        let w = p.tokens[idx].text
+        if k is .KwPublic || k is .KwProtected || k is .KwPrivate || k is .KwAbstract || k is .KwFinal || k is .KwStatic || k is .KwStrictfp { idx += 1 }
+        else if k is .Ident && w == "sealed" { idx += 1 }
+        else if k is .Ident && w == "non" && idx + 2 < p.tokens.len() && p.tokens[idx + 1].kind is .Minus && p.tokens[idx + 2].text == "sealed" { idx += 3 }
+        else if k is .At {
+            if idx + 1 < p.tokens.len() && p.tokens[idx + 1].kind is .KwInterface { return true }
+            idx += 1
+            if idx < p.tokens.len() && p.tokens[idx].kind is .Ident { idx += 1 }
+            if idx < p.tokens.len() && p.tokens[idx].kind is .LParen {
+                let d: u32 = 1; idx += 1
+                while idx < p.tokens.len() && d > 0 {
+                    if p.tokens[idx].kind is .LParen { d += 1 } else if p.tokens[idx].kind is .RParen { d -= 1 }
+                    idx += 1
+                }
+            }
+        } else { break }
+    }
+    if idx >= p.tokens.len() { return false }
+    let tk = p.tokens[idx].kind
+    tk is .KwClass || tk is .KwInterface || tk is .KwEnum || (tk is .Ident && p.tokens[idx].text == "record")
+}
+
+priv fn parse_type_decl(mut p: Parser, mut pool: javac.tree.AstPool, mut log: javac.util.Log) -> u32 {
+    let start = p.span()
+    let (flags, anns) = parse_modifiers(mut p, mut log)
+    let kind: javac.code.TypeDeclKind = if p.eat(.KwClass) { .Class }
+    else if p.eat(.KwInterface) { .Interface }
+    else if p.eat(.KwEnum) { .Enum }
+    else if p.is_contextual("record") { let _ = p.advance(); flags |= javac.code.FLAG_RECORD; .Record }
+    else if p.kind() is .At && p.peek_kind(1) is .KwInterface { let _ = p.advance(); let _ = p.advance(); .Annotation }
+    else { log.error(p.span(), "expected class, interface, record, or enum declaration"); .Class }
+
+    let name = p.expect(.Ident, "type name", mut log).text
+    let type_params: Vec<str> = if p.kind() is .Lt { parse_type_params(mut p, mut pool, mut log) } else { [] }
+    let record_components: Vec<javac.tree.Param> = if kind is .Record { parse_param_list(mut p, mut pool, mut log) } else { [] }
+    let extends_types: Vec<javac.tree.TypeId> = if p.eat(.KwExtends) { parse_type_list(mut p, mut pool, mut log) } else { [] }
+    let implements_types: Vec<javac.tree.TypeId> = if p.eat(.KwImplements) { parse_type_list(mut p, mut pool, mut log) } else { [] }
+    let permits_types: Vec<javac.tree.TypeId> = if p.is_contextual("permits") { let _ = p.advance(); parse_type_list(mut p, mut pool, mut log) } else { [] }
+
+    let _ = p.expect(.LBrace, "'{'", mut log)
+    let enum_constants: Vec<javac.tree.EnumConst> = []
+    if kind is .Enum {
+        while !p.eof() && !(p.kind() is .RBrace) && !(p.kind() is .Semi) {
+            let estart = p.span()
+            let ename = p.expect(.Ident, "enum constant name", mut log).text
+            let eargs: Vec<javac.tree.ExprId> = if p.kind() is .LParen { parse_arg_list(mut p, mut pool, mut log) } else { [] }
+            enum_constants.push(javac.tree.EnumConst { name: move ename, args: move eargs, span: javac.util.Span.merge(estart, p.span()) })
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.eat(.Semi)
+    }
+
+    let members: Vec<javac.tree.Member> = []
+    let nested_types: Vec<u32> = []
+    while !p.eof() && !(p.kind() is .RBrace) {
+        if p.eat(.Semi) { continue }
+        if is_type_decl_head(p) {
+            nested_types.push(parse_type_decl(mut p, mut pool, mut log))
+        } else {
+            let prev = p.pos
+            if parse_member(mut p, mut pool, mut log, name, kind is .Record) is .Some(m) { members.push(move m) }
+            else if p.pos == prev { let _ = p.advance() }
+        }
+    }
+    let end = p.expect(.RBrace, "'}'", mut log).span
+
+    pool.add_type_decl(javac.tree.TypeDecl {
+        kind,
+        flags: flags | javac.code.FLAG_FROM_SOURCE,
+        annotations: move anns,
+        name: move name,
+        is_compact: false,
+        type_params: move type_params,
+        record_components: move record_components,
+        extends_types: move extends_types,
+        implements_types: move implements_types,
+        permits_types: move permits_types,
+        enum_constants: move enum_constants,
+        members: move members,
+        nested_types: move nested_types,
+        span: javac.util.Span.merge(start, end),
+    })
+}
+
+/// Parse a tokenized `.java` file into a `CompilationUnit` (`com.sun.tools.javac.parser.JavacParser`).
+pub fn parse_unit(
+    file_id: u32,
+    file_name: str,
+    move tokens: Vec<Token>,
+    mut pool: javac.tree.AstPool,
+    mut log: javac.util.Log,
+) -> javac.tree.CompilationUnit {
+    let p = Parser { file_id, file_name: file_name.clone(), tokens: move tokens, pos: 0, in_case_label: false }
+    let package_name: Option<str> = .None
+    if p.eat(.KwPackage) {
+        package_name = .Some(parse_qualified_name(mut p, mut log))
+        let _ = p.expect(.Semi, "';'", mut log)
+    }
+
+    let imports: Vec<javac.tree.ImportDecl> = []
+    while p.eat(.KwImport) {
+        let istart = p.span()
+        let is_module = false
+        let is_static = false
+        if p.is_contextual("module") { is_module = true; let _ = p.advance() }
+        else if p.eat(.KwStatic) { is_static = true }
+        let path = parse_qualified_name(mut p, mut log)
+        let is_wildcard = false
+        if !is_module && p.kind() is .Dot && p.peek_kind(1) is .Star {
+            let _ = p.advance(); let _ = p.advance(); is_wildcard = true
+        }
+        let end = p.expect(.Semi, "';'", mut log).span
+        imports.push(javac.tree.ImportDecl { is_static, is_module, is_wildcard, path: move path, span: javac.util.Span.merge(istart, end) })
+    }
+
+    let type_indices: Vec<u32> = []
+    let compact_members: Vec<javac.tree.Member> = []
+    let is_compact_source = false
+    let compact_name = compact_class_name(file_name)
+
+    while !p.eof() {
+        if p.eat(.Semi) { continue }
+        if is_type_decl_head(p) {
+            type_indices.push(parse_type_decl(mut p, mut pool, mut log))
+        } else {
+            is_compact_source = true
+            let prev = p.pos
+            if parse_member(mut p, mut pool, mut log, compact_name, false) is .Some(m) {
+                compact_members.push(move m)
+            } else if p.pos == prev {
+                log.error(p.span(), "unexpected top-level token '${p.cur().text}'")
+                let _ = p.advance()
+            }
+        }
+    }
+
+    if is_compact_source {
+        if package_name is .Some(_) {
+            log.error(javac.util.Span.new(file_id, 0, 0), "compact source file cannot declare a package statement")
+        }
+        imports.push(javac.tree.ImportDecl {
+            is_static: false,
+            is_module: true,
+            is_wildcard: false,
+            path: "java.base",
+            span: javac.util.Span.new(file_id, 0, 0),
+        })
+        let synth_idx = pool.add_type_decl(javac.tree.TypeDecl {
+            kind: .Class,
+            flags: javac.code.FLAG_PUBLIC | javac.code.FLAG_FINAL | javac.code.FLAG_IMPLICIT_CLASS | javac.code.FLAG_FROM_SOURCE,
+            annotations: [],
+            name: move compact_name,
+            is_compact: true,
+            type_params: [],
+            record_components: [],
+            extends_types: [],
+            implements_types: [],
+            permits_types: [],
+            enum_constants: [],
+            members: move compact_members,
+            nested_types: [],
+            span: javac.util.Span.new(file_id, 0, 0),
+        })
+        type_indices.push(synth_idx)
+    }
+
+    javac.tree.CompilationUnit {
+        file_id,
+        file_name: file_name.clone(),
+        package_name,
+        imports: move imports,
+        type_indices: move type_indices,
+        is_compact_source,
+    }
+}

@@ -1,0 +1,208 @@
+namespace javac.main
+
+/// In-memory Java source unit passed to `compile_sources` / `compile_sources_with_fm`.
+pub struct SourceInput {
+    pub file_name: str
+    pub source: str
+}
+
+/// Output of a `javac.main` compilation pass (`JavaCompiler.java`).
+pub struct CompileResult {
+    pub log: javac.util.Log
+    pub line_maps: Vec<javac.util.LineMap>
+    pub classes: Vec<javac.jvm.EmittedClass>
+    pub ast_dump: str
+    pub bytecode_dump: str
+}
+
+pub fn CompileResult.ok(res: CompileResult) -> bool {
+    !res.log.has_errors()
+}
+
+pub fn CompileResult.diagnostics_text(res: CompileResult) -> str {
+    res.log.format_all(res.line_maps)
+}
+
+/// Full compilation pipeline (`parse -> enter -> memberEnter -> attr -> check -> gen`)
+/// backed by an explicit `JavacFileManager` (`ct.sym` + `-classpath` JARs/dirs).
+pub fn compile_sources_with_fm(
+    inputs: Vec<SourceInput>,
+    fm: javac.file.JavacFileManager,
+    options: javac.util.Options,
+) -> CompileResult needs { std.sys.Fs } {
+    let log = javac.util.Log.new()
+    let maps: Vec<javac.util.LineMap> = []
+    if !javac.util.Options.is_supported_release(options.release) {
+        log.error(
+            javac.util.Span.empty(),
+            "unsupported release version ${options.release} (supported: 8..26)",
+        )
+        return CompileResult {
+            log: move log,
+            line_maps: move maps,
+            classes: [],
+            ast_dump: "",
+            bytecode_dump: "",
+        }
+    }
+
+    let pool = javac.tree.AstPool.new()
+    let units: Vec<javac.tree.CompilationUnit> = []
+    units.reserve(inputs.len())
+    maps.reserve(inputs.len())
+
+    for i in 0..inputs.len() {
+        let inp = inputs[i]
+        maps.push(javac.util.LineMap.new(inp.file_name, inp.source))
+        let toks = javac.parser.tokenize(i.to_u32(), inp.source, mut log)
+        let unit = javac.parser.parse_unit(i.to_u32(), inp.file_name, move toks, mut pool, mut log)
+        units.push(move unit)
+    }
+
+    let ast_dump = ""
+    if options.emit_ast {
+        let out = std.bytes.Bytes.new()
+        for unit in units {
+            out.push_str(javac.tree.dump_unit(pool, unit))
+        }
+        ast_dump = out.to_str() ?? ""
+    }
+
+    if log.has_errors() {
+        return CompileResult {
+            log: move log,
+            line_maps: move maps,
+            classes: [],
+            ast_dump: move ast_dump,
+            bytecode_dump: "",
+        }
+    }
+
+    let prog = javac.comp.analyze(pool, units, fm, options, mut log)
+    if log.has_errors() {
+        return CompileResult {
+            log: move log,
+            line_maps: move maps,
+            classes: [],
+            ast_dump: move ast_dump,
+            bytecode_dump: "",
+        }
+    }
+
+    let classes = javac.jvm.emit_program(pool, prog, units, maps, options)
+    let bytecode_dump = ""
+    if options.dump_bytecode {
+        let out = std.bytes.Bytes.new()
+        for c in classes {
+            let dumped = try {
+                let parsed = javac.jvm.read_binary_class(c.bytes)?
+                javac.jvm.format_classfile_dump(parsed)
+            } catch {
+                javac.jvm.ClassReadError { message } => "error decoding ${c.internal_name}: $message\n"
+            }
+            out.push_str(dumped)
+        }
+        bytecode_dump = out.to_str() ?? ""
+    }
+
+    CompileResult {
+        log: move log,
+        line_maps: move maps,
+        classes: move classes,
+        ast_dump: move ast_dump,
+        bytecode_dump: move bytecode_dump,
+    }
+}
+
+/// Self-contained compilation using an empty file manager (fast in-memory compilation).
+pub fn compile_sources(
+    inputs: Vec<SourceInput>,
+    options: javac.util.Options,
+) -> CompileResult needs { std.sys.Fs } {
+    compile_sources_with_fm(inputs, javac.file.JavacFileManager.empty(), options)
+}
+
+/// Read `.java` source files from `std.sys.Fs`, open `JavacFileManager` (`ct.sym` + `-classpath`),
+/// compile all units together, and write `.class` files under `options.output_dir`.
+pub fn compile_files_to_disk(
+    paths: Vec<str>,
+    options: javac.util.Options,
+) -> CompileResult needs { std.sys.Env, std.sys.Fs } {
+    let log = javac.util.Log.new()
+    let inputs: Vec<SourceInput> = []
+    inputs.reserve(paths.len())
+
+    for p in paths {
+        let read_res: Option<str> = try {
+            let text = std.sys.Fs.read_text(p)?
+            .Some(move text)
+        } catch {
+            std.sys.IoError { .. } => {
+                log.error(javac.util.Span.empty(), "cannot read source file '$p'")
+                .None
+            }
+            std.Malformed { .. } => {
+                log.error(javac.util.Span.empty(), "source file '$p' is not valid UTF-8")
+                .None
+            }
+        }
+        if read_res is .Some(src) {
+            inputs.push(SourceInput { file_name: p.clone(), source: move src })
+        }
+    }
+
+    if log.has_errors() {
+        return CompileResult {
+            log: move log,
+            line_maps: [],
+            classes: [],
+            ast_dump: "",
+            bytecode_dump: "",
+        }
+    }
+
+    let fm = javac.file.JavacFileManager.open(options)
+    let res = compile_sources_with_fm(inputs, fm, options)
+    if !res.ok() {
+        return res
+    }
+
+    for c in res.classes {
+        let rel = "${c.internal_name}.class"
+        let out_path = if options.output_dir.is_empty() || options.output_dir == "." {
+            rel
+        } else {
+            std.path.join(options.output_dir, rel)
+        }
+        let parent_dir: Option<str> = try {
+            let p = std.path.parent(out_path)?
+            .Some(move p)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if parent_dir is .Some(dir) {
+            if !dir.is_empty() && dir != "." {
+                let _ = try {
+                    std.sys.Fs.make_dir_all(dir)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        res.log.error(javac.util.Span.empty(), "cannot create output directory '$dir'")
+                        false
+                    }
+                }
+            }
+        }
+        if !res.ok() { break }
+        let _ = try {
+            std.sys.Fs.write(out_path, c.bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                res.log.error(javac.util.Span.empty(), "cannot write classfile '$out_path'")
+                false
+            }
+        }
+    }
+    res
+}

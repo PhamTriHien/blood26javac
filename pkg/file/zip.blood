@@ -1,0 +1,132 @@
+namespace javac.file
+
+@derive(Copy, Eq, Show)
+pub struct ZipEntry {
+    pub comp_method: u16
+    pub comp_size: u32
+    pub uncomp_size: u32
+    pub local_header_offset: u32
+}
+
+pub struct ZipError {
+    pub message: str
+}
+
+/// Pure-Blood ZIP/JAR/`ct.sym` archive reader backed by `std.compress.deflate.inflate_raw`.
+pub struct ZipArchive {
+    pub data: Vec<u8>
+    pub entries: Map<str, ZipEntry>
+    pub entry_names: Vec<str>
+}
+
+priv fn u16_le(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | (d[at + 1].to_u16() << 8)
+}
+
+priv fn u32_le(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() |
+        (d[at + 1].to_u32() << 8) |
+        (d[at + 2].to_u32() << 16) |
+        (d[at + 3].to_u32() << 24)
+}
+
+/// Parse a ZIP/JAR/ct.sym archive from raw bytes by scanning EOCD and Central Directory.
+pub fn ZipArchive.parse(move data: Vec<u8>) -> ZipArchive fails { ZipError } {
+    let n = data.len()
+    if n < 22 {
+        fail ZipError { message: "archive too small for ZIP EOCD" }
+    }
+    // Locate End-Of-Central-Directory signature 0x06054B50 backwards.
+    let min_pos: u64 = if n > 65557 { n - 65557 } else { 0 }
+    let eocd: Option<u64> = .None
+    let scan = n - 22
+    loop {
+        if u32_le(data, scan) == 0x06054B50u32 {
+            eocd = .Some(scan)
+            break
+        }
+        if scan == min_pos {
+            break
+        }
+        scan -= 1
+    }
+    let Some(eocd_pos) = eocd else {
+        fail ZipError { message: "missing ZIP End-Of-Central-Directory signature" }
+    }
+    let cd_count = u16_le(data, eocd_pos + 10).to_u64()
+    let cd_offset = u32_le(data, eocd_pos + 16).to_u64()
+
+    let entries: Map<str, ZipEntry> = Map.new()
+    let names: Vec<str> = Vec.with_capacity<str>(cd_count)
+    let pos = cd_offset
+    let parsed: u64 = 0
+    while parsed < cd_count && pos + 46 <= n {
+        if u32_le(data, pos) != 0x02014B50u32 {
+            break
+        }
+        let comp_method = u16_le(data, pos + 10)
+        let comp_size = u32_le(data, pos + 20)
+        let uncomp_size = u32_le(data, pos + 24)
+        let name_len = u16_le(data, pos + 28).to_u64()
+        let extra_len = u16_le(data, pos + 30).to_u64()
+        let comment_len = u16_le(data, pos + 32).to_u64()
+        let local_off = u32_le(data, pos + 42)
+        if pos + 46 + name_len > n {
+            break
+        }
+        let name = std.text.from_utf8_lossy(data[pos + 46 .. pos + 46 + name_len])
+        names.push(name.clone())
+        entries.insert(move name, ZipEntry {
+            comp_method,
+            comp_size,
+            uncomp_size,
+            local_header_offset: local_off,
+        })
+        pos += 46 + name_len + extra_len + comment_len
+        parsed += 1
+    }
+
+    ZipArchive {
+        data: move data,
+        entries: move entries,
+        entry_names: move names,
+    }
+}
+
+/// Extract and decompress one entry from a parsed `ZipArchive` (Stored=0 or Deflate=8).
+pub fn ZipArchive.read_entry(z: ZipArchive, name: str) -> Option<Vec<u8>> {
+    let Some(ent) = z.entries.lookup(name) else { return .None }
+    let lfh = ent.local_header_offset.to_u64()
+    if lfh + 30 > z.data.len() {
+        return .None
+    }
+    if u32_le(z.data, lfh) != 0x04034B50u32 {
+        return .None
+    }
+    let name_len = u16_le(z.data, lfh + 26).to_u64()
+    let extra_len = u16_le(z.data, lfh + 28).to_u64()
+    let payload_start = lfh + 30 + name_len + extra_len
+    let comp_len = ent.comp_size.to_u64()
+    if payload_start + comp_len > z.data.len() {
+        return .None
+    }
+    let slice = z.data[payload_start .. payload_start + comp_len]
+    if ent.comp_method == 0 {
+        .Some(slice.to_vec())
+    } else if ent.comp_method == 8 {
+        let cap = ent.uncomp_size.to_u64() + 64
+        try {
+            let inflated = std.compress.deflate.inflate_raw(slice, cap)?
+            .Some(move inflated)
+        } catch {
+            std.compress.deflate.Error.Malformed
+                | std.compress.deflate.Error.Truncated
+                | std.compress.deflate.Error.OutputTooLarge
+                | std.compress.deflate.Error.ChecksumMismatch
+                | std.compress.deflate.Error.BlockLimit
+                | std.compress.deflate.Error.UnsupportedDictionary => .None
+        }
+    } else {
+        .None
+    }
+}

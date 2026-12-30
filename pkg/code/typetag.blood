@@ -1,0 +1,41 @@
+namespace javac.code
+
+/// Port of `com.sun.tools.javac.code.TypeTag` from OpenJDK 26.
+@derive(Copy, Eq, Hash, Show)
+pub enum TypeTag {
+    Byte
+    Char
+    Short
+    Long
+    Float
+    Int
+    Double
+    Boolean
+    Void
+    Class
+    Array
+    Method
+    Package
+    Module
+    TypeVar
+    Wildcard
+    ForAll
+    Bot
+    None
+    Error
+    Unknown
+}
+
+/// Port of `com.sun.tools.javac.code.Kinds.Kind` from OpenJDK 26.
+@derive(Copy, Eq, Show)
+pub enum SymKind {
+    Nil
+    Pck
+    Typ
+    Var
+    Val
+    Mth
+    Poly
+    Mdl
+    Err
+}
