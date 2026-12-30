@@ -1514,6 +1514,10 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
                         if pm.gen_sig is .Some(msig) {
                             if ai < msig.param_types.len() {
                                 let pg = javac.code.subst_gen_type(msig.param_types[ai], recv_bindings)
+                                let pg_erased = javac.code.erase_gen_type(pg, Map.new())
+                                if pg_erased != pm.param_types[ai] && !(pg_erased is .Class { internal_name: "java/lang/Object" }) {
+                                    ctx.expected_type = .Some(move pg_erased)
+                                }
                                 ctx.expected_gen_type = .Some(move pg)
                             }
                         }
@@ -1554,6 +1558,9 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
                     }
                 }
                 prog.call_targets.insert(eid.raw, move rc)
+                if rty is .Class { internal_name: rn } {
+                    ensure_class_loaded(rn, fm, mut prog.symbols, 0)
+                }
                 rty
             } else {
                 log.error(node.span, "cannot find method '$name' on '$recv_owner'")
@@ -1701,6 +1708,7 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
             let sam_sym = sam_info.0
             let spec_params = sam_info.1
             let spec_ret = sam_info.2
+            let spec_param_gens = sam_info.3
 
             if params.len() != spec_params.len() {
                 log.error(node.span, "lambda parameter count (${params.len()}) does not match SAM '${sam_sym.name}' (${spec_params.len()})")
@@ -1721,27 +1729,35 @@ priv fn check_expr(eid: javac.tree.ExprId, pool: javac.tree.AstPool, units: Vec<
             // Build concrete param types (explicit overrides inferred)
             let pnames: Vec<str> = []
             let ptypes: Vec<javac.code.SemType> = []
+            let pgens: Vec<Option<javac.code.GenType>> = []
             for i in 0..params.len() {
                 let lp = params[i]
-                let pty = if lp.ty is .Some(ptid) {
-                    resolve_ast_type_full(pool, ptid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types).0
+                let pty_pair: (javac.code.SemType, Option<javac.code.GenType>) = if lp.ty is .Some(ptid) {
+                    let r = resolve_ast_type_full(pool, ptid, ctx.owner_internal, pkg, unit.imports, fm, mut prog.symbols, ctx.type_params, ctx.type_param_bounds, ctx.local_type_map, mut prog.resolved_types)
+                    (r.0, .Some(r.1))
                 } else if i < spec_params.len() {
-                    spec_params[i].clone()
+                    let gopt: Option<javac.code.GenType> = if i < spec_param_gens.len() { .Some(spec_param_gens[i].clone()) } else { .None }
+                    (spec_params[i].clone(), move gopt)
                 } else {
-                    javac.code.SemType.object()
+                    (javac.code.SemType.object(), .None)
                 }
                 pnames.push(lp.name.clone())
-                ptypes.push(move pty)
+                ptypes.push(move pty_pair.0)
+                pgens.push(move pty_pair.1)
             }
 
             // Type-check lambda body in an isolated CheckCtx with SAM return type!
             let lctx = make_check_ctx(ctx.unit_idx, ctx.class_idx, ctx.owner_internal, ctx.super_internal, spec_ret.clone(), impl_is_static, false, false, ctx.type_params, ctx.type_param_bounds, Set.new())
             lctx.push_scope()
             for ci_v in 0..cap.names.len() {
-                lctx.declare(cap.names[ci_v], cap.types[ci_v], true, false, node.span, mut log)
+                let cap_gen: Option<javac.code.GenType> = match ctx.lookup_local(cap.names[ci_v]) {
+                    .Some(lb) => lb.gen_ty.clone()
+                    .None => .None
+                }
+                lctx.declare_full(cap.names[ci_v], cap.types[ci_v], cap_gen, true, false, false, node.span, mut log)
             }
             for i in 0..params.len() {
-                lctx.declare(pnames[i], ptypes[i], false, params[i].is_unnamed, params[i].span, mut log)
+                lctx.declare_full(pnames[i], ptypes[i], pgens[i].clone(), false, false, params[i].is_unnamed, params[i].span, mut log)
             }
             if body_expr is .Some(be) {
                 let bt = check_expr(be, pool, units, fm, opts, mut lctx, mut prog, mut log)

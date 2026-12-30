@@ -1,6 +1,6 @@
 Package {
     name: "javac.code"
-    version: "26.0.0"
+    version: "26.0.1"
     deps: [
         Dep { name: "javac.util" }
     ]

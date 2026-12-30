@@ -1,6 +1,6 @@
 namespace javac.main
 
-pub const VERSION_STRING: str = "javac26 26.0.0 (OpenJDK 26 port / Blood 0.0.26)"
+pub const VERSION_STRING: str = "javac26 26.0.1 (OpenJDK 26 port / Blood 0.0.26)"
 
 pub struct CliArgs {
     pub options: javac.util.Options

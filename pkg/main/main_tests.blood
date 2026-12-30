@@ -141,3 +141,39 @@ test "compiles multi-file project to disk under MemFs and reads back valid class
         }
     }
 }
+
+test "infers generic receiver SAM target and lambda parameter generic types" {
+    provide { std.sys.MemFs } {
+        let src = """
+            package demo;
+            public interface BaseResult { String text(); }
+            public final class SubResult implements BaseResult {
+                private final String s;
+                public SubResult(String s) { this.s = s; }
+                @Override public String text() { return s; }
+            }
+            public interface Source { String name(); }
+            public final class Context<S> {
+                private final S src;
+                public Context(S src) { this.src = src; }
+                public S getSource() { return src; }
+            }
+            public interface Handler<S> { BaseResult run(Context<S> ctx); }
+            public final class Bus<T> {
+                public void register(T listener) {}
+            }
+            public final class Reg {
+                public static final Bus<Handler<Source>> ON_RUN = new Bus<>();
+                public static void init() {
+                    ON_RUN.register(ctx -> new SubResult(ctx.getSource().name()));
+                }
+            }
+            """
+        let res = compile_sources(
+            [SourceInput { file_name: "Reg.java", source: src }],
+            javac.util.Options.default(),
+        )
+        assert res.ok()
+        assert res.classes.len() == 7
+    }
+}

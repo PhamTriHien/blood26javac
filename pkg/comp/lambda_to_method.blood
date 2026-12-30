@@ -10,13 +10,13 @@ priv fn is_object_public_method(m: javac.code.MethodSymbol) -> bool {
 }
 
 /// Find the Single Abstract Method (SAM) of a functional interface (loaded from source or `ct.sym`),
-/// returning `(sam_method, specialized_param_types, specialized_return_type)`.
+/// returning `(sam_method, specialized_param_types, specialized_return_type, specialized_param_gen_types)`.
 pub fn find_functional_sam(
     iface_internal: str,
     target_gen: Option<javac.code.GenType>,
     fm: javac.file.JavacFileManager,
     mut st: javac.code.SymbolTable,
-) -> Option<(javac.code.MethodSymbol, Vec<javac.code.SemType>, javac.code.SemType)> needs { std.sys.Fs } {
+) -> Option<(javac.code.MethodSymbol, Vec<javac.code.SemType>, javac.code.SemType, Vec<javac.code.GenType>)> needs { std.sys.Fs } {
     ensure_class_loaded(iface_internal, fm, mut st, 0)
     let Some(cidx) = st.find_class(iface_internal) else { return .None }
     let sym = st.classes[cidx.to_u64()]
@@ -50,12 +50,17 @@ pub fn find_functional_sam(
     let sam = candidates[0].clone()
 
     let spec_params = sam.param_types.clone()
+    let spec_param_gens: Vec<javac.code.GenType> = []
+    for sp_ty in sam.param_types {
+        spec_param_gens.push(javac.code.GenType.from_sem(sp_ty))
+    }
     let spec_ret = sam.return_type.clone()
     if target_gen is .Some(tg) {
         if sam.gen_sig is .Some(msig) {
             let bindings = build_type_arg_map(st, tg)
             let empty_bounds: Map<str, javac.code.SemType> = Map.new()
             let sp: Vec<javac.code.SemType> = []
+            let spg: Vec<javac.code.GenType> = []
             for pt in msig.param_types {
                 let sub = javac.code.subst_gen_type(pt, bindings)
                 // For functional-interface parameters like `Consumer<? super String>` or `Comparator<? super String>`,
@@ -65,9 +70,11 @@ pub fn find_functional_sam(
                     _ => sub
                 }
                 sp.push(javac.code.erase_gen_type(unwrapped, empty_bounds))
+                spg.push(move unwrapped)
             }
             if sp.len() == sam.param_types.len() {
                 spec_params = move sp
+                spec_param_gens = move spg
             }
             let rsub = javac.code.subst_gen_type(msig.return_type, bindings)
             let runwrapped = match rsub {
@@ -77,7 +84,7 @@ pub fn find_functional_sam(
             spec_ret = javac.code.erase_gen_type(runwrapped, empty_bounds)
         }
     }
-    .Some((move sam, move spec_params, move spec_ret))
+    .Some((move sam, move spec_params, move spec_ret, move spec_param_gens))
 }
 
 /// Scan an expression/statement subtree for free outer local variable captures and `this` capture.
