@@ -27,5 +27,10 @@ test "JavacFileManager indexes real JDK lib/ct.sym and inflates .sig classfiles"
         }
         assert io_bytes.len() > 32
         assert io_bytes[0] == 0xCA && io_bytes[1] == 0xFE && io_bytes[2] == 0xBA && io_bytes[3] == 0xBE
+        assert fm.ctsym is .Some(_)
+        if fm.ctsym is .Some(ct) {
+            assert ct.archive.file_path is .Some(_)
+            assert ct.archive.data.is_empty()
+        }
     }
 }

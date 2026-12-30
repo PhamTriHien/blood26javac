@@ -126,11 +126,9 @@ pub fn JavacFileManager.open(options: javac.util.Options) -> JavacFileManager ne
     let ctsym: Option<CtSymIndex> = .None
     if find_ct_sym_path(options.system_jdk, options.release) is .Some(ct_path) {
         ctsym = try {
-            let raw = std.sys.Fs.read(ct_path)?
-            let idx = CtSymIndex.from_bytes(move raw, options.release)?
+            let idx = CtSymIndex.open_file(ct_path, options.release)?
             .Some(move idx)
         } catch {
-            std.sys.IoError { .. } => .None
             ZipError { .. } => .None
         }
     }
@@ -140,11 +138,9 @@ pub fn JavacFileManager.open(options: javac.util.Options) -> JavacFileManager ne
     for entry in options.classpath {
         if entry.ends_with(".jar") || entry.ends_with(".zip") {
             let parsed: Option<ZipArchive> = try {
-                let raw = std.sys.Fs.read(entry)?
-                let z = ZipArchive.parse(move raw)?
+                let z = ZipArchive.open_file_filtered(entry, ".class")?
                 .Some(move z)
             } catch {
-                std.sys.IoError { .. } => .None
                 ZipError { .. } => .None
             }
             if parsed is .Some(z) {
@@ -180,7 +176,7 @@ pub fn JavacFileManager.read_class_bytes(fm: JavacFileManager, internal_name: st
     }
     // 2. User classpath JAR archives
     for jar in fm.jar_archives {
-        if jar.read_entry(rel_class) is .Some(b) {
+        if jar.read_entry_fs(rel_class) is .Some(b) {
             return .Some(move b)
         }
     }

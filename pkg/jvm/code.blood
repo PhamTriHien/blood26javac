@@ -1,8 +1,15 @@
 namespace javac.jvm
 
+@derive(Copy)
+pub struct Patch32 {
+    pub base_pc: u16
+    pub patch_offset: u16
+}
+
 pub struct Label {
     pub pc: Option<u16>
     pub patches: Vec<u16>
+    pub patches32: Vec<Patch32> = []
     pub incoming_locals: Option<Vec<VType>>
     pub incoming_stack: Option<Vec<VType>>
     pub is_targeted: bool
@@ -213,6 +220,10 @@ pub fn Code.mark_label(mut cb: Code, lbl: u32) {
     for patch_pc in cb.labels[li].patches {
         let rel: i32 = pc.to_i32() - patch_pc.to_i32()
         cb.code.put_u16_be((patch_pc + 1).to_u64(), rel.to_u16())
+    }
+    for p32 in cb.labels[li].patches32 {
+        let rel: i32 = pc.to_i32() - p32.base_pc.to_i32()
+        cb.code.put_u32_be(p32.patch_offset.to_u64(), rel.to_u32())
     }
     if cb.labels[li].is_targeted {
         if !cb.reachable {
@@ -441,6 +452,53 @@ pub fn Code.emit_invokedynamic(
     cb.code.push_u16_be(indy_cp_idx)
     cb.code.push_u16_be(0)
     if !ret_ty.is_void() { cb.push_vtype(vtype_of_sem(ret_ty, mut cp)) }
+}
+
+priv fn Code.emit_rel32(mut cb: Code, base_pc: u16, lbl: u32) {
+    let li = lbl.to_u64()
+    if cb.labels[li].pc is .Some(target_pc) {
+        let rel: i32 = target_pc.to_i32() - base_pc.to_i32()
+        cb.code.push_u32_be(rel.to_u32())
+    } else {
+        cb.record_incoming(lbl)
+        let patch_offset = cb.cur_pc()
+        cb.labels[li].patches32.push(Patch32 { base_pc, patch_offset })
+        cb.code.push_u32_be(0)
+    }
+}
+
+pub fn Code.emit_tableswitch(mut cb: Code, low: i32, high: i32, default_lbl: u32, target_lbls: Vec<u32>) {
+    let _ = cb.pop_vtype()
+    let sw_pc = cb.cur_pc()
+    cb.code.push_byte(OP_TABLESWITCH)
+    let pad = (4 - ((sw_pc.to_u64() + 1) % 4)) % 4
+    for _ in 0..pad {
+        cb.code.push_byte(0)
+    }
+    cb.emit_rel32(sw_pc, default_lbl)
+    cb.code.push_u32_be(low.to_u32())
+    cb.code.push_u32_be(high.to_u32())
+    for tl in target_lbls {
+        cb.emit_rel32(sw_pc, tl)
+    }
+    cb.reachable = false
+}
+
+pub fn Code.emit_lookupswitch(mut cb: Code, default_lbl: u32, pairs: Vec<(i32, u32)>) {
+    let _ = cb.pop_vtype()
+    let sw_pc = cb.cur_pc()
+    cb.code.push_byte(OP_LOOKUPSWITCH)
+    let pad = (4 - ((sw_pc.to_u64() + 1) % 4)) % 4
+    for _ in 0..pad {
+        cb.code.push_byte(0)
+    }
+    cb.emit_rel32(sw_pc, default_lbl)
+    cb.code.push_u32_be(pairs.len().to_u32())
+    for pair in pairs {
+        cb.code.push_u32_be(pair.0.to_u32())
+        cb.emit_rel32(sw_pc, pair.1)
+    }
+    cb.reachable = false
 }
 
 pub fn Code.finish(move cb: Code) -> CodeInfo {

@@ -45,9 +45,7 @@ priv fn simple_name_of(internal_name: str) -> str {
     internal_name[start..internal_name.len()].clone()
 }
 
-/// Index a JDK `lib/ct.sym` archive for `target_release` (e.g. 21, 25, or 26).
-pub fn CtSymIndex.from_bytes(move raw: Vec<u8>, target_release: u16) -> CtSymIndex fails { ZipError } {
-    let archive = ZipArchive.parse(move raw)?
+priv fn index_ctsym_archive(move archive: ZipArchive, target_release: u16) -> CtSymIndex {
     let target_ch = javac.code.ct_sym_release_char(target_release)
     let class_to_entry: Map<str, str> = Map.new()
     let class_to_rank: Map<str, u16> = Map.new()
@@ -103,9 +101,21 @@ pub fn CtSymIndex.from_bytes(move raw: Vec<u8>, target_release: u16) -> CtSymInd
     }
 }
 
-pub fn CtSymIndex.read_class_bytes(idx: CtSymIndex, internal_name: str) -> Option<Vec<u8>> {
+/// Index a JDK `lib/ct.sym` archive from raw bytes for `target_release` (e.g. 21, 25, or 26).
+pub fn CtSymIndex.from_bytes(move raw: Vec<u8>, target_release: u16) -> CtSymIndex fails { ZipError } {
+    let archive = ZipArchive.parse(move raw)?
+    index_ctsym_archive(move archive, target_release)
+}
+
+/// Index a JDK `lib/ct.sym` file lazily on disk (reading only EOCD + Central Directory).
+pub fn CtSymIndex.open_file(path: str, target_release: u16) -> CtSymIndex needs { std.sys.Fs } fails { ZipError } {
+    let archive = ZipArchive.open_file_filtered(path, ".sig")?
+    index_ctsym_archive(move archive, target_release)
+}
+
+pub fn CtSymIndex.read_class_bytes(idx: CtSymIndex, internal_name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let Some(entry_name) = idx.class_to_entry.lookup(internal_name) else { return .None }
-    idx.archive.read_entry(entry_name)
+    idx.archive.read_entry_fs(entry_name)
 }
 
 pub fn CtSymIndex.has_class(idx: CtSymIndex, internal_name: str) -> bool {

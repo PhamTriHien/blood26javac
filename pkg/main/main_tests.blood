@@ -177,3 +177,58 @@ test "infers generic receiver SAM target and lambda parameter generic types" {
         assert res.classes.len() == 7
     }
 }
+
+test "emits StringConcatFactory, ObjectMethods, tableswitch, lookupswitch, and constant folding" {
+    provide { std.sys.MemFs } {
+        let src = """
+            package demo;
+            public record Pair(String name, int value) {
+                public String label() {
+                    return "name=" + name + ",val=" + value + ",fold=" + (2 + 3 * 4);
+                }
+                public int denseSwitch(int x) {
+                    return switch (x) {
+                        case 0 -> 10;
+                        case 1 -> 20;
+                        case 2 -> 30;
+                        default -> 99;
+                    };
+                }
+                public int sparseSwitch(int x) {
+                    return switch (x) {
+                        case 1 -> 11;
+                        case 1000 -> 22;
+                        case 100000 -> 33;
+                        default -> 0;
+                    };
+                }
+            }
+            """
+        let res = compile_sources(
+            [SourceInput { file_name: "Pair.java", source: src }],
+            javac.util.Options.default(),
+        )
+        assert res.ok()
+        assert res.classes.len() == 1
+        let parsed = javac.jvm.read_binary_class(res.classes[0].bytes)?
+        assert parsed.this_class == "demo/Pair"
+        assert parsed.class_attributes.contains("BootstrapMethods")
+        assert parsed.class_attributes.contains("InnerClasses")
+        let saw_table = false
+        let saw_lookup = false
+        for m in parsed.methods {
+            if m.name == "denseSwitch" {
+                if m.code_bytes.contains(javac.jvm.OP_TABLESWITCH) {
+                    saw_table = true
+                }
+            }
+            if m.name == "sparseSwitch" {
+                if m.code_bytes.contains(javac.jvm.OP_LOOKUPSWITCH) {
+                    saw_lookup = true
+                }
+            }
+        }
+        assert saw_table
+        assert saw_lookup
+    }
+}
