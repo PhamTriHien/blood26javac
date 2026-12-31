@@ -27,6 +27,7 @@ pub struct VmThread {
     pub frames: Vec<VmFrame>
     pub active_exception: Option<vm.runtime.JvmVal>
     pub thread_locals: Map<u32, vm.runtime.JvmVal>
+    pub is_daemon: bool = false
 }
 
 pub struct VmRunResult {
@@ -61,6 +62,8 @@ pub struct Vm {
     pub ps_obj_id: u32
     pub err_obj_id: u32
     pub sys_loader_id: u32
+    pub gc_inhibit_depth: u32 = 0
+    pub native_roots: Vec<u32> = []
 }
 
 @overflow(wrap)
@@ -164,6 +167,14 @@ pub fn Vm.new(move classpath: Vec<javac.file.ClasspathEntry>, release: u16, stre
     let sys_loader_id = heap.alloc_object(cl_cls_id, [])
     let main_thr_obj = heap.alloc_object(thr_cls_id, [])
     heap.set_thread_id(main_thr_obj, 1)
+    if loader.by_name.lookup("sun/misc/Unsafe") is .Some(ucid) {
+        let uoid = heap.alloc_object(ucid, [])
+        loader.classes[ucid.to_u64()].static_vals[0] = .Ref { id: uoid }
+    }
+    if loader.by_name.lookup("jdk/internal/misc/Unsafe") is .Some(iucid) {
+        let iuoid = heap.alloc_object(iucid, [])
+        loader.classes[iucid.to_u64()].static_vals[0] = .Ref { id: iuoid }
+    }
     let main_thread = VmThread {
         id: 1,
         name: "main",
@@ -174,9 +185,9 @@ pub fn Vm.new(move classpath: Vec<javac.file.ClasspathEntry>, release: u16, stre
         thread_locals: Map.new(),
     }
     let props: Map<str, str> = Map.new()
-    props.insert("java.version", "26.5.0")
+    props.insert("java.version", "26.6.0")
     props.insert("java.specification.version", "26")
-    props.insert("java.runtime.version", "26.5.0+blood")
+    props.insert("java.runtime.version", "26.6.0+blood")
     props.insert("java.vm.name", "blood26java Pure-Blood JVM")
     props.insert("java.vendor", "blood26javac")
     props.insert("os.name", "Windows 11")
@@ -256,11 +267,14 @@ pub fn Vm.collect_roots(vm: Vm) -> Vec<u32> {
     for cls in vm.loader.classes {
         for sv in cls.static_vals { if sv is .Ref { id } { roots.push(id) } }
     }
+    for nr in vm.native_roots {
+        roots.push(nr)
+    }
     roots
 }
 
 priv fn Vm.maybe_gc(mut vm: Vm) {
-    if vm.heap.needs_gc() {
+    if vm.gc_inhibit_depth == 0 && vm.heap.needs_gc() {
         let roots = vm.collect_roots()
         vm.heap.collect(roots)
     }
@@ -322,12 +336,12 @@ pub fn Vm.val_to_str_for_tag(vm: Vm, val: vm.runtime.JvmVal, tag: u8) -> str {
 }
 
 pub fn Vm.box_if_needed(mut vm: Vm, val: vm.runtime.JvmVal, tag: u8) -> vm.runtime.JvmVal {
-    if tag == 'I' { let cid = vm.loader.by_name.lookup("java/lang/Integer") ?? 0; .Ref { id: vm.heap.alloc_object(cid, [.Int { v: val.as_int() }]) } }
-    else if tag == 'Z' { let cid = vm.loader.by_name.lookup("java/lang/Boolean") ?? 0; .Ref { id: vm.heap.alloc_object(cid, [.Int { v: val.as_int() }]) } }
-    else if tag == 'B' { let cid = vm.loader.by_name.lookup("java/lang/Byte") ?? 0; .Ref { id: vm.heap.alloc_object(cid, [.Int { v: val.as_int() }]) } }
-    else if tag == 'S' { let cid = vm.loader.by_name.lookup("java/lang/Short") ?? 0; .Ref { id: vm.heap.alloc_object(cid, [.Int { v: val.as_int() }]) } }
-    else if tag == 'C' { let cid = vm.loader.by_name.lookup("java/lang/Character") ?? 0; .Ref { id: vm.heap.alloc_object(cid, [.Int { v: val.as_int() }]) } }
-    else if tag == 'J' { let cid = vm.loader.by_name.lookup("java/lang/Long") ?? 0; .Ref { id: vm.heap.alloc_object(cid, [.Long { v: val.as_long() }]) } }
+    if tag == 'I' { let cid = vm.loader.by_name.lookup("java/lang/Integer") ?? 0; .Ref { id: vm.heap.alloc_boxed_int("java/lang/Integer", cid, val.as_int()) } }
+    else if tag == 'Z' { let cid = vm.loader.by_name.lookup("java/lang/Boolean") ?? 0; .Ref { id: vm.heap.alloc_boxed_int("java/lang/Boolean", cid, val.as_int()) } }
+    else if tag == 'B' { let cid = vm.loader.by_name.lookup("java/lang/Byte") ?? 0; .Ref { id: vm.heap.alloc_boxed_int("java/lang/Byte", cid, val.as_int()) } }
+    else if tag == 'S' { let cid = vm.loader.by_name.lookup("java/lang/Short") ?? 0; .Ref { id: vm.heap.alloc_boxed_int("java/lang/Short", cid, val.as_int()) } }
+    else if tag == 'C' { let cid = vm.loader.by_name.lookup("java/lang/Character") ?? 0; .Ref { id: vm.heap.alloc_boxed_int("java/lang/Character", cid, val.as_int()) } }
+    else if tag == 'J' { let cid = vm.loader.by_name.lookup("java/lang/Long") ?? 0; .Ref { id: vm.heap.alloc_boxed_long(cid, val.as_long()) } }
     else if tag == 'F' { let cid = vm.loader.by_name.lookup("java/lang/Float") ?? 0; .Ref { id: vm.heap.alloc_object(cid, [.Float { v: val.as_float() }]) } }
     else if tag == 'D' { let cid = vm.loader.by_name.lookup("java/lang/Double") ?? 0; .Ref { id: vm.heap.alloc_object(cid, [.Double { v: val.as_double() }]) } }
     else { val }
@@ -684,7 +698,8 @@ pub fn Vm.resolve_lambda_dispatch(mut vm: Vm, lc: vm.runtime.LambdaClosure, call
 }
 
 pub fn Vm.invoke_functional(mut vm: Vm, fn_obj: vm.runtime.JvmVal, fallback_name: str, args: Vec<vm.runtime.JvmVal>) -> vm.runtime.JvmVal needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
-    if fn_obj is .Ref { id: rid } {
+    vm.gc_inhibit_depth += 1
+    let res: vm.runtime.JvmVal = if fn_obj is .Ref { id: rid } {
         let lc_opt: Option<vm.runtime.LambdaClosure> = if vm.heap.slots[rid.to_u64()] is .Obj { obj } { obj.lambda_target.clone() } else { .None }
         if lc_opt is .Some(lc) {
             if lc.ref_kind == 8 {
@@ -698,41 +713,48 @@ pub fn Vm.invoke_functional(mut vm: Vm, fn_obj: vm.runtime.JvmVal, fallback_name
                     } else {
                         let _ = vm.exec_native(lc.owner, "<init>", lc.desc, cargs, 'V')
                     }
-                    return .Ref { id: oid }
-                }
-            }
-            let (fcid, fmid, cargs) = vm.resolve_lambda_dispatch(lc, args)
-            let is_builtin = vm.loader.classes[fcid.to_u64()].is_builtin
-            let (_, rtag) = parse_desc_arg_count(lc.desc)
-            let (_, sam_rtag) = parse_desc_arg_count(lc.sam_desc)
-            let raw_res = if is_builtin || (fcid == 0 && fmid == 0) {
-                vm.exec_native(lc.owner, lc.name, lc.desc, cargs, rtag) ?? .Null
+                    .Ref { id: oid }
+                } else { .Null }
             } else {
-                vm.invoke_method_nested(fcid, fmid, cargs)
+                let (fcid, fmid, cargs) = vm.resolve_lambda_dispatch(lc, args)
+                let is_builtin = vm.loader.classes[fcid.to_u64()].is_builtin
+                let (_, rtag) = parse_desc_arg_count(lc.desc)
+                let (_, sam_rtag) = parse_desc_arg_count(lc.sam_desc)
+                let raw_res = if is_builtin || (fcid == 0 && fmid == 0) {
+                    vm.exec_native(lc.owner, lc.name, lc.desc, cargs, rtag) ?? .Null
+                } else {
+                    vm.invoke_method_nested(fcid, fmid, cargs)
+                }
+                if sam_rtag == 'L' && rtag != 'L' && rtag != 'V' { vm.box_if_needed(raw_res, rtag) } else { raw_res }
             }
-            return if sam_rtag == 'L' && rtag != 'L' && rtag != 'V' { vm.box_if_needed(raw_res, rtag) } else { raw_res }
-        }
-        let cid = if vm.heap.slots[rid.to_u64()] is .Obj { obj } { obj.class_id } else { 0 }
-        let ms = vm.loader.classes[cid.to_u64()].methods.clone()
-        for mi in 0..ms.len() {
-            if ms[mi].name == fallback_name {
+        } else {
+            let cid = if vm.heap.slots[rid.to_u64()] is .Obj { obj } { obj.class_id } else { 0 }
+            let ms = vm.loader.classes[cid.to_u64()].methods.clone()
+            let found_m: Option<u64> = for mi in 0..ms.len() {
+                if ms[mi].name == fallback_name { break .Some(mi) }
+            } else { .None }
+            if found_m is .Some(mi) {
                 let cargs: Vec<vm.runtime.JvmVal> = [fn_obj]
                 for a in args { cargs.push(a) }
-                return vm.invoke_method_nested(cid, mi, cargs)
+                vm.invoke_method_nested(cid, mi, cargs)
+            } else if vm.loader.classes[cid.to_u64()].is_builtin {
+                let cargs: Vec<vm.runtime.JvmVal> = [fn_obj]
+                for a in args { cargs.push(a) }
+                let cname = vm.loader.classes[cid.to_u64()].name.clone()
+                let rtag: u8 = if fallback_name == "compare" || fallback_name == "test" || fallback_name == "applyAsInt" { 'I' }
+                    else if fallback_name == "applyAsLong" { 'J' }
+                    else if fallback_name == "accept" || fallback_name == "run" { 'V' }
+                    else { 'L' }
+                vm.exec_native(cname, fallback_name, "", cargs, rtag) ?? .Null
+            } else {
+                .Null
             }
         }
-        if vm.loader.classes[cid.to_u64()].is_builtin {
-            let cargs: Vec<vm.runtime.JvmVal> = [fn_obj]
-            for a in args { cargs.push(a) }
-            let cname = vm.loader.classes[cid.to_u64()].name.clone()
-            let rtag: u8 = if fallback_name == "compare" || fallback_name == "test" || fallback_name == "applyAsInt" { 'I' }
-                else if fallback_name == "applyAsLong" { 'J' }
-                else if fallback_name == "accept" || fallback_name == "run" { 'V' }
-                else { 'L' }
-            return vm.exec_native(cname, fallback_name, "", cargs, rtag) ?? .Null
-        }
+    } else {
+        .Null
     }
-    .Null
+    if vm.gc_inhibit_depth > 0 { vm.gc_inhibit_depth -= 1 }
+    res
 }
 
 priv fn default_for_ret_tag(ret_tag: u8) -> Option<vm.runtime.JvmVal> {
@@ -752,15 +774,26 @@ priv fn Vm.guard_native_ret(vm: Vm, res: Option<vm.runtime.JvmVal>, ret_tag: u8)
 }
 
 pub fn Vm.exec_native(mut vm: Vm, owner: str, name: str, desc: str, args: Vec<vm.runtime.JvmVal>, ret_tag: u8) -> Option<vm.runtime.JvmVal> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
-    let (h0, r0) = vm.exec_native_regex(owner, name, desc, args, ret_tag)
-    if h0 { return vm.guard_native_ret(r0, ret_tag) }
-    let (hm, rm) = vm.exec_native_math(owner, name, desc, args, ret_tag)
-    if hm { return vm.guard_native_ret(rm, ret_tag) }
-    let (h1, r1) = vm.exec_native_lang(owner, name, desc, args, ret_tag)
-    if h1 { return vm.guard_native_ret(r1, ret_tag) }
-    let (h2, r2) = vm.exec_native_util(owner, name, desc, args, ret_tag)
-    if h2 { return vm.guard_native_ret(r2, ret_tag) }
-    default_for_ret_tag(ret_tag)
+    vm.gc_inhibit_depth += 1
+    let out_res: Option<vm.runtime.JvmVal> = {
+        let (h0, r0) = vm.exec_native_regex(owner, name, desc, args, ret_tag)
+        if h0 { vm.guard_native_ret(r0, ret_tag) }
+        else {
+            let (hm, rm) = vm.exec_native_math(owner, name, desc, args, ret_tag)
+            if hm { vm.guard_native_ret(rm, ret_tag) }
+            else {
+                let (h1, r1) = vm.exec_native_lang(owner, name, desc, args, ret_tag)
+                if h1 { vm.guard_native_ret(r1, ret_tag) }
+                else {
+                    let (h2, r2) = vm.exec_native_util(owner, name, desc, args, ret_tag)
+                    if h2 { vm.guard_native_ret(r2, ret_tag) }
+                    else { default_for_ret_tag(ret_tag) }
+                }
+            }
+        }
+    }
+    if vm.gc_inhibit_depth > 0 { vm.gc_inhibit_depth -= 1 }
+    out_res
 }
 
 priv fn Vm.exec_indy(mut vm: Vm, class_id: u32, bsm_idx: u16, indy_name: str, indy_desc: str, args: Vec<vm.runtime.JvmVal>) -> Option<vm.runtime.JvmVal> needs { std.sys.Fs } {
@@ -1351,7 +1384,7 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                 vm.threads[ti].frames[fi].stack.push(.Int { v: c })
             } else if fo == "java/lang/Boolean" && (fn_ == "TRUE" || fn_ == "FALSE") {
                 let bcid = vm.loader.by_name.lookup("java/lang/Boolean") ?? 0
-                vm.threads[ti].frames[fi].stack.push(.Ref { id: vm.heap.alloc_object(bcid, [.Int { v: if fn_ == "TRUE" { 1 } else { 0 } }]) })
+                vm.threads[ti].frames[fi].stack.push(.Ref { id: vm.heap.alloc_boxed_int("java/lang/Boolean", bcid, if fn_ == "TRUE" { 1 } else { 0 }) })
             } else if fo == "java/math/BigInteger" && (fn_ == "ZERO" || fn_ == "ONE" || fn_ == "TWO" || fn_ == "TEN") {
                 let dec = match fn_ {
                     "ONE" => "1",
@@ -1400,7 +1433,10 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                 vm.ensure_clinit(ocid)
                 if vm.threads[ti].active_exception is .None {
                     if vm.loader.find_static_field(ocid, fn_, fd) is .Some((fcid, fslot)) {
-                        vm.threads[ti].frames[fi].stack.push(vm.loader.classes[fcid.to_u64()].static_vals[fslot])
+                        if fcid != ocid { vm.ensure_clinit(fcid) }
+                        if vm.threads[ti].active_exception is .None {
+                            vm.threads[ti].frames[fi].stack.push(vm.loader.classes[fcid.to_u64()].static_vals[fslot])
+                        }
                     } else if fn_ == "$$assertionsDisabled" {
                         vm.threads[ti].frames[fi].stack.push(.Int { v: if vm.assertions_enabled { 0 } else { 1 } })
                     } else { vm.throw_named("java/lang/NoSuchFieldError", "$fo.$fn_") }
@@ -1417,7 +1453,10 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                 vm.ensure_clinit(ocid)
                 if vm.threads[ti].active_exception is .None {
                     if vm.loader.find_static_field(ocid, fn_, fd) is .Some((fcid, fslot)) {
-                        vm.loader.classes[fcid.to_u64()].static_vals[fslot] = val
+                        if fcid != ocid { vm.ensure_clinit(fcid) }
+                        if vm.threads[ti].active_exception is .None {
+                            vm.loader.classes[fcid.to_u64()].static_vals[fslot] = val
+                        }
                     } else { vm.throw_named("java/lang/NoSuchFieldError", "$fo.$fn_") }
                 }
             }
@@ -1508,7 +1547,10 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                 }
             }
             if !dispatched && op == 184 {
+                let prev_roots = vm.native_roots.len()
+                for ca in call_args { if ca is .Ref { id } { vm.native_roots.push(id) } }
                 if vm.loader.load_class(target_owner) is .Some(scid) { vm.ensure_clinit(scid) }
+                while vm.native_roots.len() > prev_roots { let _ = vm.native_roots.pop() ?? 0u32 }
                 if vm.threads[ti].active_exception is .Some(_) { dispatched = true }
             }
             if !dispatched && target_owner == "java/lang/Object" && mname == "clone" && !call_args.is_empty() {
@@ -1542,7 +1584,7 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                     "java/lang/Throwable"
                 } else if vm.loader.is_assignable_to(target_owner, "java/lang/Enum") && (mname == "name" || mname == "ordinal" || mname == "toString" || mname == "compareTo") {
                     "java/lang/Enum"
-                } else if vm.loader.is_assignable_to(target_owner, "java/lang/Thread") && (mname == "start" || mname == "join" || mname == "getName" || mname == "getStackTrace" || mname == "interrupt" || mname == "isInterrupted" || mname == "getId" || mname == "threadId" || mname == "getContextClassLoader" || mname == "setContextClassLoader" || mname == "setDaemon" || mname == "setName" || mname == "setPriority") {
+                } else if vm.loader.is_assignable_to(target_owner, "java/lang/Thread") && (mname == "start" || mname == "join" || mname == "getName" || mname == "getStackTrace" || mname == "interrupt" || mname == "isInterrupted" || mname == "getId" || mname == "threadId" || mname == "getContextClassLoader" || mname == "setContextClassLoader" || mname == "setDaemon" || mname == "isDaemon" || mname == "isAlive" || mname == "getPriority" || mname == "setName" || mname == "setPriority") {
                     "java/lang/Thread"
                 } else if vm.loader.is_assignable_to(target_owner, "java/lang/ThreadLocal") && (mname == "get" || mname == "set" || mname == "remove") {
                     "java/lang/ThreadLocal"
@@ -1558,6 +1600,7 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                     "java/util/AbstractMap$$SimpleEntry"
                 } else if !target_owner.starts_with("java/") && (
                     (!rec_has_list && vm.loader.is_assignable_to(target_owner, "java/lang/Iterable") && (mname == "iterator" || mname == "listIterator" || mname == "isEmpty" || mname == "contains" || mname == "containsAll" || mname == "indexOf" || mname == "lastIndexOf" || mname == "subList" || mname == "equals" || mname == "hashCode" || mname == "toString" || mname == "getFirst" || mname == "getLast" || mname == "addFirst" || mname == "addLast" || mname == "removeFirst" || mname == "removeLast" || mname == "reversed" || mname == "forEach" || mname == "stream" || mname == "parallelStream" || mname == "spliterator" || mname == "toArray")) ||
+                    (!rec_has_list && vm.loader.is_assignable_to(target_owner, "java/util/AbstractQueue") && (mname == "add" || mname == "remove" || mname == "element" || mname == "clear")) ||
                     (!rec_has_map && vm.loader.is_assignable_to(target_owner, "java/util/Map") && (mname == "size" || mname == "isEmpty" || mname == "containsKey" || mname == "containsValue" || mname == "get" || mname == "keySet" || mname == "values" || mname == "forEach" || mname == "getOrDefault" || mname == "putIfAbsent" || mname == "computeIfAbsent" || mname == "equals" || mname == "hashCode" || mname == "toString")) ||
                     (vm.loader.is_assignable_to(target_owner, "java/util/Iterator") && mname == "forEachRemaining")
                 ) {
@@ -1809,12 +1852,16 @@ pub fn Vm.run_main(mut vm: Vm, main_internal: str, prog_args: Vec<str>) -> VmRun
 
     while vm.halt_exit_code is .None {
         vm.wake_ready_threads()
+        let has_non_daemon = for t in vm.threads {
+            if !t.is_daemon && !(t.state is .Terminated) { break true }
+        } else { false }
+        if !has_non_daemon { break }
         if !(vm.threads[vm.cur_thread_idx].state is .Runnable) || vm.threads[vm.cur_thread_idx].frames.is_empty() {
             match vm.pick_next_runnable() {
                 .Some(next_i) => { vm.cur_thread_idx = next_i }
                 .None => {
                     let has_waiting = for t in vm.threads {
-                        if t.state is .Sleeping { .. } { break true }
+                        if !t.is_daemon && t.state is .Sleeping { .. } { break true }
                     } else { false }
                     if !has_waiting { break }
                     continue

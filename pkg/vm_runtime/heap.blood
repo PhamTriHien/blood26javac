@@ -98,6 +98,9 @@ pub struct VmHeap {
     pub gc_runs: u64
     pub interned_strings: Map<str, u32>
     pub interned_classes: Map<str, u32>
+    pub interned_boxes: Map<str, u32>
+    pub native_mem: Map<u64, Vec<u8>>
+    pub next_native_addr: u64
 }
 
 pub fn VmHeap.new(gc_threshold: u64) -> VmHeap {
@@ -111,6 +114,9 @@ pub fn VmHeap.new(gc_threshold: u64) -> VmHeap {
         gc_runs: 0,
         interned_strings: Map.new(),
         interned_classes: Map.new(),
+        interned_boxes: Map.new(),
+        native_mem: Map.new(),
+        next_native_addr: 0x1000_0000u64,
     }
 }
 
@@ -140,6 +146,33 @@ pub fn VmHeap.alloc_object(mut heap: VmHeap, class_id: u32, fields: Vec<JvmVal>)
         monitor_depth: 0,
     }
     heap.insert_slot(.Obj { obj: move obj })
+}
+
+pub fn VmHeap.alloc_boxed_int(mut heap: VmHeap, class_name: str, class_id: u32, val: i32) -> u32 {
+    let cacheable = class_name == "java/lang/Boolean"
+        || class_name == "java/lang/Byte"
+        || (class_name == "java/lang/Character" && val >= 0 && val <= 127)
+        || ((class_name == "java/lang/Short" || class_name == "java/lang/Integer") && val >= -128 && val <= 127)
+    let norm = if class_name == "java/lang/Boolean" { if val != 0 { 1 } else { 0 } } else { val }
+    if cacheable {
+        let key = "$class_name:$norm"
+        if heap.interned_boxes.lookup(key) is .Some(id) { return id }
+        let id = heap.alloc_object(class_id, [.Int { v: norm }])
+        heap.interned_boxes.insert(move key, id)
+        return id
+    }
+    heap.alloc_object(class_id, [.Int { v: norm }])
+}
+
+pub fn VmHeap.alloc_boxed_long(mut heap: VmHeap, class_id: u32, val: i64) -> u32 {
+    if val >= -128i64 && val <= 127i64 {
+        let key = "java/lang/Long:$val"
+        if heap.interned_boxes.lookup(key) is .Some(id) { return id }
+        let id = heap.alloc_object(class_id, [.Long { v: val }])
+        heap.interned_boxes.insert(move key, id)
+        return id
+    }
+    heap.alloc_object(class_id, [.Long { v: val }])
 }
 
 pub fn VmHeap.alloc_string(mut heap: VmHeap, str_class_id: u32, text: str, intern: bool) -> u32 {
@@ -290,6 +323,11 @@ pub fn VmHeap.collect(mut heap: VmHeap, roots: Vec<u32>) {
         }
     })
     heap.interned_classes.for_each(|_k, id| {
+        if id.to_u64() < heap.slots.len() {
+            work.push(id)
+        }
+    })
+    heap.interned_boxes.for_each(|_k, id| {
         if id.to_u64() < heap.slots.len() {
             work.push(id)
         }
@@ -841,6 +879,24 @@ pub fn VmHeap.update_monitor(mut heap: VmHeap, oid: u32, enter: bool) {
     }
 }
 
+pub fn VmHeap.arr_load(heap: VmHeap, aid: u32, idx: u64) -> Option<JvmVal> {
+    let i = aid.to_u64()
+    if i >= heap.slots.len() { return .None }
+    match heap.slots[i] {
+        .Arr { arr } => match arr.data {
+            .IntArr { items } => if idx < items.len() { .Some(.Int { v: items[idx] }) } else { .None }
+            .LongArr { items } => if idx < items.len() { .Some(.Long { v: items[idx] }) } else { .None }
+            .FloatArr { items } => if idx < items.len() { .Some(.Float { v: items[idx] }) } else { .None }
+            .DoubleArr { items } => if idx < items.len() { .Some(.Double { v: items[idx] }) } else { .None }
+            .ByteArr { items } => if idx < items.len() { .Some(.Int { v: items[idx].to_i32() }) } else { .None }
+            .ShortArr { items } => if idx < items.len() { .Some(.Int { v: items[idx].to_i32() }) } else { .None }
+            .CharArr { items } => if idx < items.len() { .Some(.Int { v: items[idx].to_i32() }) } else { .None }
+            .RefArr { items } => if idx < items.len() { .Some(items[idx]) } else { .None }
+        }
+        _ => .None
+    }
+}
+
 pub fn VmHeap.arr_store(mut heap: VmHeap, aid: u32, idx: u64, val: JvmVal) -> bool {
     let i = aid.to_u64()
     if i >= heap.slots.len() { return false }
@@ -917,6 +973,70 @@ pub fn VmHeap.copy_array_range(mut heap: VmHeap, src_id: u32, sp: u64, dst_id: u
             .ShortArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Int { v: tmp[k].to_i32() }) } }
             .CharArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, .Int { v: tmp[k].to_i32() }) } }
             .RefArr { items: tmp } => { for k in 0..tmp.len() { let _ = heap.arr_store(dst_id, dp + k, tmp[k]) } }
+        }
+    }
+}
+
+pub fn VmHeap.alloc_native_mem(mut heap: VmHeap, size: u64) -> u64 {
+    let alloc_len = if size == 0 { 1u64 } else { size }
+    let base = heap.next_native_addr
+    let step = ((alloc_len + 65535u64) / 65536u64) * 65536u64
+    heap.next_native_addr = base + (if step < 65536u64 { 65536u64 } else { step })
+    let buf: Vec<u8> = Vec.filled<u8>(alloc_len, 0u8)
+    heap.native_mem.insert(base, move buf)
+    base
+}
+
+pub fn VmHeap.free_native_mem(mut heap: VmHeap, addr: u64) {
+    if addr != 0 {
+        let _ = heap.native_mem.remove(addr)
+    }
+}
+
+pub fn VmHeap.realloc_native_mem(mut heap: VmHeap, addr: u64, new_size: u64) -> u64 {
+    if addr == 0 { return heap.alloc_native_mem(new_size) }
+    let old_opt: Option<Vec<u8>> = heap.native_mem.remove(addr)
+    let nbase = heap.alloc_native_mem(new_size)
+    if old_opt is .Some(old_b) {
+        let copy_len = if old_b.len() < new_size { old_b.len() } else { new_size }
+        if copy_len > 0 {
+            heap.write_native_bytes(nbase, old_b[0..copy_len])
+        }
+    }
+    nbase
+}
+
+pub fn VmHeap.read_native_bytes(heap: VmHeap, addr: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    if addr == 0 || len == 0 { return out }
+    for kv in heap.native_mem.entries() {
+        let base = kv.0
+        let buf = kv.1
+        if addr >= base && addr + len <= base + buf.len() {
+            let off = addr - base
+            for i in 0..len { out[i] = buf[off + i] }
+            return out
+        }
+    }
+    out
+}
+
+pub fn VmHeap.write_native_bytes(mut heap: VmHeap, addr: u64, data: [u8]) {
+    if addr == 0 || data.is_empty() { return }
+    let len = data.len()
+    let found_base: Option<u64> = for kv in heap.native_mem.entries() {
+        let base = kv.0
+        let buf = kv.1
+        if addr >= base && addr + len <= base + buf.len() {
+            break .Some(base)
+        }
+    } else { .None }
+    if found_base is .Some(base) {
+        if heap.native_mem.remove(base) is .Some(buf) {
+            let nbuf = buf
+            let off = addr - base
+            for i in 0..len { nbuf[off + i] = data[i] }
+            heap.native_mem.insert(base, move nbuf)
         }
     }
 }

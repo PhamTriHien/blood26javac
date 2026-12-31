@@ -71,6 +71,32 @@ priv fn make_builtin_class(name: str, super_name: str, interfaces: Vec<str>, acc
     make_builtin_class_fields(name, super_name, interfaces, access_flags, [])
 }
 
+priv fn make_builtin_class_static_fields(
+    name: str,
+    super_name: str,
+    interfaces: Vec<str>,
+    access_flags: u16,
+    move static_fields: Vec<LoadedField>,
+    move static_vals: Vec<JvmVal>,
+) -> LoadedClass {
+    LoadedClass {
+        name: name.clone(),
+        super_name: super_name.clone(),
+        interfaces: interfaces.clone(),
+        access_flags,
+        source_file: .None,
+        is_builtin: true,
+        clinit_done: true,
+        cp: [],
+        bootstrap_methods: [],
+        instance_fields: [],
+        static_fields: move static_fields,
+        static_vals: move static_vals,
+        methods: [],
+        runtime_annotations: [],
+    }
+}
+
 priv fn register_builtin(mut loader: VmClassLoader, move cls: LoadedClass) {
     let c = move cls
     if c.instance_fields.is_empty() && !c.super_name.is_empty() {
@@ -246,6 +272,7 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     register_builtin(mut loader, make_builtin_class("java/util/AbstractCollection", "java/lang/Object", ["java/util/Collection", "java/lang/Iterable"], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/util/AbstractList", "java/util/AbstractCollection", ["java/util/List", "java/util/Collection", "java/lang/Iterable"], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/util/AbstractSet", "java/util/AbstractCollection", ["java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/util/AbstractQueue", "java/util/AbstractCollection", ["java/util/Queue", "java/util/Collection", "java/lang/Iterable"], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/util/SortedSet", "java/lang/Object", ["java/util/SequencedSet", "java/util/SequencedCollection", "java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/util/NavigableSet", "java/lang/Object", ["java/util/SortedSet", "java/util/SequencedSet", "java/util/SequencedCollection", "java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/util/TreeSet", "java/util/AbstractSet", ["java/util/NavigableSet", "java/util/SortedSet", "java/util/SequencedSet", "java/util/SequencedCollection", "java/util/Set", "java/util/Collection", "java/lang/Iterable"], 0x0021))
@@ -517,6 +544,47 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     register_builtin(mut loader, make_builtin_class("java/util/function/LongBinaryOperator", "java/lang/Object", [], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/util/function/DoubleBinaryOperator", "java/lang/Object", [], 0x0601))
     register_builtin(mut loader, make_builtin_class("java/util/stream/Collector$$Characteristics", "java/lang/Enum", [], 0x4031))
+    register_builtin(mut loader, make_builtin_class_static_fields(
+        "sun/misc/Unsafe",
+        "java/lang/Object",
+        [],
+        0x0031,
+        [LoadedField { name: "theUnsafe", descriptor: "Lsun/misc/Unsafe;", access_flags: 0x001A, is_static: true, slot_idx: 0, constant_value: .None }],
+        [.Null],
+    ))
+    register_builtin(mut loader, make_builtin_class_static_fields(
+        "jdk/internal/misc/Unsafe",
+        "java/lang/Object",
+        [],
+        0x0031,
+        [LoadedField { name: "theUnsafe", descriptor: "Ljdk/internal/misc/Unsafe;", access_flags: 0x001A, is_static: true, slot_idx: 0, constant_value: .None }],
+        [.Null],
+    ))
+    register_builtin(mut loader, make_builtin_class("java/lang/invoke/VarHandle", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/lang/ScopedValue", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/lang/ScopedValue$$Carrier", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/locks/LockSupport", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/CountDownLatch", "java/lang/Object", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/Semaphore", "java/lang/Object", ["java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ConcurrentLinkedDeque", "java/util/AbstractCollection", ["java/util/Deque", "java/util/Queue", "java/util/SequencedCollection", "java/util/Collection", "java/lang/Iterable", "java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/LinkedBlockingDeque", "java/util/AbstractQueue", ["java/util/concurrent/BlockingQueue", "java/util/Deque", "java/util/Queue", "java/util/SequencedCollection", "java/util/Collection", "java/lang/Iterable", "java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/CopyOnWriteArraySet", "java/util/AbstractSet", ["java/util/Set", "java/util/Collection", "java/lang/Iterable", "java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ScheduledExecutorService", "java/lang/Object", ["java/util/concurrent/ExecutorService", "java/util/concurrent/Executor"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ScheduledThreadPoolExecutor", "java/lang/Object", ["java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ExecutorService", "java/util/concurrent/Executor"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ScheduledFuture", "java/lang/Object", ["java/util/concurrent/Future", "java/lang/Comparable"], 0x0601))
+    register_builtin(mut loader, make_builtin_class("java/util/concurrent/ThreadPoolExecutor", "java/lang/Object", ["java/util/concurrent/ExecutorService", "java/util/concurrent/Executor"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/IntSummaryStatistics", "java/lang/Object", ["java/util/function/IntConsumer"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/LongSummaryStatistics", "java/lang/Object", ["java/util/function/LongConsumer", "java/util/function/IntConsumer"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/util/DoubleSummaryStatistics", "java/lang/Object", ["java/util/function/DoubleConsumer"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/SelectableChannel", "java/lang/Object", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/FileChannel", "java/lang/Object", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/FileLock", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/Selector", "java/lang/Object", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/SelectionKey", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/ServerSocketChannel", "java/nio/channels/SelectableChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/SocketChannel", "java/nio/channels/SelectableChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/net/SocketAddress", "java/lang/Object", ["java/io/Serializable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/net/InetSocketAddress", "java/net/SocketAddress", ["java/io/Serializable"], 0x0021))
     // Give boxed wrapper classes a single `value` instance field at slot 0
     let boxes: Vec<(str, str)> = [
         ("java/lang/Integer", "I"),
@@ -843,6 +911,24 @@ pub fn VmClassLoader.find_instance_field_slot(loader: VmClassLoader, class_id: u
     .None
 }
 
+priv fn find_static_field_in_ifaces(loader: VmClassLoader, ifaces: Vec<str>, name: str, desc: str, depth: u32) -> Option<(u32, u64)> {
+    if depth >= 32 { return .None }
+    for iname in ifaces {
+        if loader.by_name.lookup(iname) is .Some(icid) {
+            let icls = loader.classes[icid.to_u64()]
+            for i in 0..icls.static_fields.len() {
+                if icls.static_fields[i].name == name && icls.static_fields[i].descriptor == desc {
+                    return .Some((icid, icls.static_fields[i].slot_idx))
+                }
+            }
+            if find_static_field_in_ifaces(loader, icls.interfaces, name, desc, depth + 1) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
 pub fn VmClassLoader.find_static_field(loader: VmClassLoader, class_id: u32, name: str, desc: str) -> Option<(u32, u64)> {
     let cur = class_id
     let d: u32 = 0
@@ -852,6 +938,9 @@ pub fn VmClassLoader.find_static_field(loader: VmClassLoader, class_id: u32, nam
             if cls.static_fields[i].name == name && cls.static_fields[i].descriptor == desc {
                 return .Some((cur, cls.static_fields[i].slot_idx))
             }
+        }
+        if find_static_field_in_ifaces(loader, cls.interfaces, name, desc, 0) is .Some(found) {
+            return .Some(found)
         }
         if cls.super_name.is_empty() { break }
         let Some(next) = loader.by_name.lookup(cls.super_name) else { break }

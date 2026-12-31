@@ -210,16 +210,34 @@ pub fn compute_bridge_methods(
     }
 
     let ancestors: Vec<str> = []
-    if !sym.super_name.is_empty() && sym.super_name != "java/lang/Object" {
+    let seen_anc: Set<str> = Set.new()
+    if !sym.super_name.is_empty() && sym.super_name != "java/lang/Object" && !seen_anc.contains(sym.super_name) {
+        let _ = seen_anc.insert(sym.super_name.clone())
         ancestors.push(sym.super_name.clone())
     }
     for ifc in sym.interfaces {
-        ancestors.push(ifc.clone())
+        if !seen_anc.contains(ifc) {
+            let _ = seen_anc.insert(ifc.clone())
+            ancestors.push(ifc.clone())
+        }
     }
 
-    for anc in ancestors {
+    let ai: u64 = 0
+    while ai < ancestors.len() {
+        let anc = ancestors[ai].clone()
+        ai += 1
         let Some(aidx) = st.find_class(anc) else { continue }
         let asym = st.classes[aidx.to_u64()]
+        if !asym.super_name.is_empty() && asym.super_name != "java/lang/Object" && !seen_anc.contains(asym.super_name) {
+            let _ = seen_anc.insert(asym.super_name.clone())
+            ancestors.push(asym.super_name.clone())
+        }
+        for aifc in asym.interfaces {
+            if !seen_anc.contains(aifc) {
+                let _ = seen_anc.insert(aifc.clone())
+                ancestors.push(aifc.clone())
+            }
+        }
         for am in asym.methods {
             if javac.code.has_flag(am.flags, javac.code.FLAG_STATIC)
                 || javac.code.has_flag(am.flags, javac.code.FLAG_PRIVATE)

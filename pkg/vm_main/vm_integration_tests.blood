@@ -650,3 +650,178 @@ test "blood26java executes Wave 13: HexFormat, bit-ops, primitive/mapMulti strea
         }
     }
 }
+
+test "blood26java executes Wave 14: Math.*Exact, BitSet, sun.misc.Unsafe, VarHandle, ScopedValue, JLS 5.1.7 box cache, JVMS 5.4.3.2 interface statics, AbstractQueue, GC-safe Stream.collect, daemon exit, Writer chaining, and InetSocketAddress" {
+    provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } {
+            let src = """
+                import java.io.BufferedWriter;
+                import java.io.ByteArrayOutputStream;
+                import java.io.OutputStreamWriter;
+                import java.lang.ScopedValue;
+                import java.lang.invoke.MethodHandles;
+                import java.lang.invoke.VarHandle;
+                import java.lang.reflect.Field;
+                import java.net.InetSocketAddress;
+                import java.util.AbstractQueue;
+                import java.util.ArrayDeque;
+                import java.util.Arrays;
+                import java.util.BitSet;
+                import java.util.HashMap;
+                import java.util.Iterator;
+                import java.util.Map;
+                import java.util.Properties;
+                import java.util.concurrent.CountDownLatch;
+                import java.util.concurrent.Semaphore;
+                import java.util.stream.Collector;
+                import sun.misc.Unsafe;
+
+                interface IRegHolder {
+                    Map<String, String> REG = new HashMap<>();
+                }
+
+                class RegImpl implements IRegHolder {
+                    void putEntry(String k, String v) { REG.put(k, v); }
+                }
+
+                class UnsafeBox {
+                    int n = 10;
+                    String label = "init";
+                }
+
+                class TinyQueue extends AbstractQueue<String> {
+                    final ArrayDeque<String> backing = new ArrayDeque<>();
+                    public boolean offer(String s) { return backing.offer(s); }
+                    public String poll() { return (String) backing.poll(); }
+                    public String peek() { return (String) backing.peek(); }
+                    public int size() { return backing.size(); }
+                    public Iterator<String> iterator() { return backing.iterator(); }
+                }
+
+                public class Wave14MathUnsafeVarHandleDaemonVm {
+                    public static void main(String[] args) throws Exception {
+                        boolean ov = false;
+                        try {
+                            Math.addExact(Integer.MAX_VALUE, 1);
+                        } catch (ArithmeticException ex) {
+                            ov = true;
+                        }
+                        boolean mathOk = ov
+                            && Math.multiplyExact(6, 7) == 42
+                            && Math.subtractExact(50L, 8L) == 42L
+                            && Math.toIntExact(99L) == 99
+                            && Math.floorDiv(-7, 3) == -3
+                            && Math.floorMod(-7, 3) == 2
+                            && Math.ceilDiv(7, 3) == 3
+                            && Math.ceilMod(7, 3) == -2
+                            && Math.multiplyFull(100000, 100000) == 10000000000L
+                            && Math.signum(-3.5) == -1.0;
+
+                        BitSet bs1 = new BitSet(16);
+                        bs1.set(1);
+                        bs1.set(5);
+                        BitSet bs2 = (BitSet) bs1.clone();
+                        bs2.set(9);
+                        bs1.and(bs2);
+                        BitSet bsXor = (BitSet) bs2.clone();
+                        bsXor.xor(bs1);
+                        boolean bsOk = bs1.cardinality() == 2 && bs2.cardinality() == 3
+                            && bsXor.nextSetBit(0) == 9 && !bs1.equals(bs2);
+
+                        Field uf = Unsafe.class.getDeclaredField("theUnsafe");
+                        Unsafe unsafe = (Unsafe) uf.get(null);
+                        UnsafeBox box = (UnsafeBox) unsafe.allocateInstance(UnsafeBox.class);
+                        long nOff = unsafe.objectFieldOffset(UnsafeBox.class.getDeclaredField("n"));
+                        long lOff = unsafe.objectFieldOffset(UnsafeBox.class.getDeclaredField("label"));
+                        unsafe.putInt(box, nOff, 11);
+                        boolean cas1 = unsafe.compareAndSwapInt(box, nOff, 11, 77);
+                        unsafe.putObject(box, lOff, "unsafeOK");
+                        long mem = unsafe.allocateMemory(64L);
+                        unsafe.putLong(mem, 0x0102030405060708L);
+                        long memVal = unsafe.getLong(mem);
+                        unsafe.freeMemory(mem);
+                        boolean unsafeOk = cas1 && unsafe.getInt(box, nOff) == 77
+                            && "unsafeOK".equals(unsafe.getObject(box, lOff))
+                            && memVal == 0x0102030405060708L;
+
+                        VarHandle vh = MethodHandles.lookup().findVarHandle(UnsafeBox.class, "n", int.class);
+                        int prevN = ((Integer) vh.getAndAdd(box, 3)).intValue();
+                        boolean vhCas = vh.compareAndSet(box, 80, 100);
+                        String[] arr = new String[]{"a", "b"};
+                        VarHandle avh = MethodHandles.arrayElementVarHandle(String[].class);
+                        avh.set(arr, 1, "Z");
+                        boolean vhOk = prevN == 77 && vhCas && box.n == 100 && "Z".equals(arr[1]);
+
+                        ScopedValue<String> sv = ScopedValue.newInstance();
+                        boolean before = sv.isBound();
+                        String inside = (String) ScopedValue.where(sv, "scoped26").call(() -> sv.isBound() ? sv.get() : "missing");
+                        boolean after = sv.isBound();
+                        boolean svOk = !before && "scoped26".equals(inside) && !after;
+
+                        boolean cacheOk = (Integer.valueOf(0) == Integer.valueOf(0))
+                            && (Integer.valueOf(127) == Integer.valueOf(127))
+                            && (Boolean.valueOf(true) == Boolean.TRUE)
+                            && (Long.valueOf(42L) == Long.valueOf(42L));
+
+                        new RegImpl().putEntry("skull", "ok");
+                        boolean ifaceStaticOk = "ok".equals(IRegHolder.REG.get("skull"));
+
+                        TinyQueue tq = new TinyQueue();
+                        tq.add("first");
+                        tq.add("second");
+                        boolean qOk = "first".equals(tq.element()) && "first".equals(tq.poll()) && tq.size() == 1;
+
+                        Collector<String, StringBuilder, String> col = Collector.of(
+                            () -> new StringBuilder(),
+                            (StringBuilder b, String s) -> {
+                                String pad = new String(s + "-" + b.length());
+                                if (b.length() > 0) b.append(',');
+                                b.append(pad);
+                            },
+                            (StringBuilder a, StringBuilder b) -> a.append(b.toString()),
+                            (StringBuilder b) -> b.toString(),
+                            new Collector.Characteristics[0]
+                        );
+                        String collected = (String) Arrays.stream(new String[]{"x", "y", "z", "w"}).collect(col);
+                        boolean gcColOk = collected.startsWith("x-0,y-");
+
+                        CountDownLatch latch = new CountDownLatch(2);
+                        latch.countDown();
+                        latch.countDown();
+                        Semaphore sem = new Semaphore(1);
+                        boolean semOk = sem.tryAcquire() && !sem.tryAcquire();
+                        sem.release();
+                        Thread daemon = new Thread(() -> {
+                            try { Thread.sleep(60000L); } catch (Exception ignored) {}
+                        });
+                        daemon.setDaemon(true);
+                        daemon.start();
+                        boolean concOk = latch.getCount() == 0L && semOk && sem.availablePermits() == 1 && daemon.isDaemon();
+
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                        BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(baos));
+                        bw.write("hdr");
+                        bw.newLine();
+                        bw.flush();
+                        Properties p = new Properties();
+                        p.setProperty("port", "25565");
+                        p.store(baos, "cfg");
+                        String dumped = baos.toString();
+                        InetSocketAddress isa = new InetSocketAddress("127.0.0.1", 25565);
+                        boolean ioNetOk = dumped.contains("hdr") && dumped.contains("port=25565")
+                            && isa.getPort() == 25565 && "127.0.0.1".equals(isa.getHostName());
+
+                        System.out.println(
+                            mathOk + ":" + bsOk + ":" + unsafeOk + ":" + vhOk + ":" + svOk
+                            + ":" + cacheOk + ":" + ifaceStaticOk + ":" + qOk + ":" + gcColOk
+                            + ":" + concOk + ":" + ioNetOk
+                        );
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "Wave14MathUnsafeVarHandleDaemonVm", 512, true)
+            assert res.exit_code == 0
+            assert res.stdout == "true:true:true:true:true:true:true:true:true:true:true\n"
+        }
+    }
+}

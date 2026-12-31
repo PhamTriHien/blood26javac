@@ -944,11 +944,14 @@ priv fn populate_single_class(
                 let base_ty = r.0
                 let base_gen = r.1
                 let fsig: Option<str> = if has_generic_type_syntax(base_gen) { .Some(javac.code.encode_gen_type(base_gen)) } else { .None }
+                let eff_fflags = if td.kind is .Interface || td.kind is .Annotation {
+                    decl.flags | javac.code.FLAG_PUBLIC | javac.code.FLAG_STATIC | javac.code.FLAG_FINAL
+                } else { decl.flags }
                 for d in decl.decls {
                     fields.push(javac.code.FieldSymbol {
                         name: d.name.clone(),
                         ty: base_ty.with_array_dims(d.extra_dims),
-                        flags: decl.flags,
+                        flags: eff_fflags,
                         signature: fsig.clone(),
                         gen_type: .Some(base_gen.clone()),
                     })
@@ -1166,7 +1169,7 @@ priv fn check_class_body(
     for m in td.members {
         match m {
             .Field { decl } => {
-                let fctx = make_check_ctx(sym_unit_idx, ci.to_u32(), owner_internal, super_internal, javac.code.SemType.void(), javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC), false, false, td.type_params, cls_bounds, Set.new())
+                let fctx = make_check_ctx(sym_unit_idx, ci.to_u32(), owner_internal, super_internal, javac.code.SemType.void(), javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC) || td.kind is .Interface || td.kind is .Annotation, false, false, td.type_params, cls_bounds, Set.new())
                 let r = resolve_ast_type_full(pool, decl.ty, owner_internal, pkg, unit.imports, fm, mut prog.symbols, td.type_params, cls_bounds, Map.new(), mut prog.resolved_types)
                 for d in decl.decls {
                     if d.init is .Some(ie) {

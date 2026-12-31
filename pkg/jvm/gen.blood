@@ -2729,10 +2729,10 @@ priv fn emit_single_class(sym: javac.code.ClassSymbol, pool: javac.tree.AstPool,
             .Field { decl } => {
                 let base_ty = prog.resolved_types.lookup(decl.ty.raw) ?? javac.code.SemType.int()
                 let is_static = javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC)
-                let eff_acc = if td.kind is .Interface { flags_to_jvm(decl.flags, false, td.kind) | ACC_PUBLIC | ACC_STATIC | ACC_FINAL } else { flags_to_jvm(decl.flags, false, td.kind) }
+                let eff_acc = if td.kind is .Interface || td.kind is .Annotation { flags_to_jvm(decl.flags, false, td.kind) | ACC_PUBLIC | ACC_STATIC | ACC_FINAL } else { flags_to_jvm(decl.flags, false, td.kind) }
                 for d in decl.decls {
                     let fty = base_ty.with_array_dims(d.extra_dims)
-                    if (is_static || (td.kind is .Interface)) && (d.init is .Some(_)) { has_static_init = true }
+                    if (is_static || td.kind is .Interface || td.kind is .Annotation) && (d.init is .Some(_)) { has_static_init = true }
                     let fsig: Option<u16> = .None
                     for sf in sym.fields {
                         if sf.name == d.name {
@@ -2766,7 +2766,7 @@ priv fn emit_single_class(sym: javac.code.ClassSymbol, pool: javac.tree.AstPool,
         for m in td.members {
             match m {
                 .Field { decl } => {
-                    if javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC) || (td.kind is .Interface) {
+                    if javac.code.has_flag(decl.flags, javac.code.FLAG_STATIC) || td.kind is .Interface || td.kind is .Annotation {
                         let base_ty = prog.resolved_types.lookup(decl.ty.raw) ?? javac.code.SemType.int()
                         for d in decl.decls {
                             if d.init is .Some(ie) {

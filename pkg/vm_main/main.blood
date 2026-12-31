@@ -1,6 +1,6 @@
 namespace vm.main
 
-pub const VM_VERSION_STRING: str = "blood26java 26.5.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
+pub const VM_VERSION_STRING: str = "blood26java 26.6.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
 
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
@@ -148,7 +148,7 @@ pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
             if mb > 0 {
                 let scaled = mb * 64
                 if scaled > gc_threshold { gc_threshold = scaled }
-                let sl = mb * 1_000_000u64
+                let sl = mb * 4_000_000u64
                 step_limit = if sl > 500_000_000u64 { sl } else { 500_000_000u64 }
             }
             i += 1
