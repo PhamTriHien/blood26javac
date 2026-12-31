@@ -2134,6 +2134,42 @@ priv fn find_yield_type(sid: javac.tree.StmtId, pool: javac.tree.AstPool, prog: 
     }
 }
 
+priv fn stmt_terminates_abruptly(sid: javac.tree.StmtId, pool: javac.tree.AstPool) -> bool {
+    match pool.stmts[sid.raw.to_u64()].kind {
+        .Return { .. } | .Throw { .. } | .Break { .. } | .Continue { .. } => true
+        .Block { stmts } => !stmts.is_empty() && stmt_terminates_abruptly(stmts[stmts.len() - 1], pool)
+        .If { then_branch, else_branch: .Some(eb), .. } => stmt_terminates_abruptly(then_branch, pool) && stmt_terminates_abruptly(eb, pool)
+        _ => false
+    }
+}
+
+priv fn collect_true_pattern_names(eid: javac.tree.ExprId, pool: javac.tree.AstPool, mut out: Vec<str>) {
+    match pool.exprs[eid.raw.to_u64()].kind {
+        .Paren { inner } => collect_true_pattern_names(inner, pool, mut out)
+        .InstanceOf { binding: .Some(bn), is_unnamed, .. } => {
+            if !is_unnamed { out.push(bn.clone()) }
+        }
+        .Unary { op: .LogNot, expr } => collect_false_pattern_names(expr, pool, mut out)
+        .Binary { op: .LogAnd, left, right } => {
+            collect_true_pattern_names(left, pool, mut out)
+            collect_true_pattern_names(right, pool, mut out)
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_false_pattern_names(eid: javac.tree.ExprId, pool: javac.tree.AstPool, mut out: Vec<str>) {
+    match pool.exprs[eid.raw.to_u64()].kind {
+        .Paren { inner } => collect_false_pattern_names(inner, pool, mut out)
+        .Unary { op: .LogNot, expr } => collect_true_pattern_names(expr, pool, mut out)
+        .Binary { op: .LogOr, left, right } => {
+            collect_false_pattern_names(left, pool, mut out)
+            collect_false_pattern_names(right, pool, mut out)
+        }
+        _ => ()
+    }
+}
+
 priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<javac.tree.CompilationUnit>, fm: javac.file.JavacFileManager, opts: javac.util.Options, mut ctx: CheckCtx, mut prog: javac.code.TypedProgram, mut log: javac.util.Log) needs { std.sys.Fs } {
     let snode = pool.stmts[sid.raw.to_u64()]
     let unit = units[ctx.unit_idx.to_u64()]
@@ -2225,8 +2261,41 @@ priv fn check_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, units: Vec<
             let ct = check_expr(cond, pool, units, fm, opts, mut ctx, mut prog, mut log)
             if !is_boolean_or_boxed(ct) && !(ct is .Error) { log.error(snode.span, "if condition must be boolean") }
             check_stmt(then_branch, pool, units, fm, opts, mut ctx, mut prog, mut log)
+            let true_names: Vec<str> = []
+            let false_names: Vec<str> = []
+            collect_true_pattern_names(cond, pool, mut true_names)
+            collect_false_pattern_names(cond, pool, mut false_names)
+            let true_bindings: Vec<LocalBinding> = []
+            let false_bindings: Vec<LocalBinding> = []
+            if !ctx.scopes.is_empty() {
+                let top = ctx.scopes[ctx.scopes.len() - 1].clone()
+                for b in top {
+                    if !b.is_unnamed && true_names.contains(b.name) { true_bindings.push(b.clone()) }
+                    if !b.is_unnamed && false_names.contains(b.name) { false_bindings.push(b.clone()) }
+                }
+            }
             ctx.pop_scope()
-            if else_branch is .Some(eb) { check_stmt(eb, pool, units, fm, opts, mut ctx, mut prog, mut log) }
+            let then_abrupt = stmt_terminates_abruptly(then_branch, pool)
+            if else_branch is .Some(eb) {
+                ctx.push_scope()
+                if !ctx.scopes.is_empty() {
+                    let top_idx = ctx.scopes.len() - 1
+                    for fb in false_bindings { ctx.scopes[top_idx].push(fb.clone()) }
+                }
+                check_stmt(eb, pool, units, fm, opts, mut ctx, mut prog, mut log)
+                ctx.pop_scope()
+                let else_abrupt = stmt_terminates_abruptly(eb, pool)
+                if else_abrupt && !then_abrupt && !ctx.scopes.is_empty() {
+                    let parent = ctx.scopes.len() - 1
+                    for tb in true_bindings { ctx.scopes[parent].push(tb.clone()) }
+                } else if then_abrupt && !else_abrupt && !ctx.scopes.is_empty() {
+                    let parent = ctx.scopes.len() - 1
+                    for fb in false_bindings { ctx.scopes[parent].push(fb.clone()) }
+                }
+            } else if then_abrupt && !ctx.scopes.is_empty() {
+                let parent = ctx.scopes.len() - 1
+                for fb in false_bindings { ctx.scopes[parent].push(fb.clone()) }
+            }
         }
         .While { cond, body } => {
             let ct = check_expr(cond, pool, units, fm, opts, mut ctx, mut prog, mut log)

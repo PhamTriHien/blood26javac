@@ -174,9 +174,9 @@ pub fn Vm.new(move classpath: Vec<javac.file.ClasspathEntry>, release: u16, stre
         thread_locals: Map.new(),
     }
     let props: Map<str, str> = Map.new()
-    props.insert("java.version", "26.3.0")
+    props.insert("java.version", "26.4.0")
     props.insert("java.specification.version", "26")
-    props.insert("java.runtime.version", "26.3.0+blood")
+    props.insert("java.runtime.version", "26.4.0+blood")
     props.insert("java.vm.name", "blood26java Pure-Blood JVM")
     props.insert("java.vendor", "blood26javac")
     props.insert("os.name", "Windows 11")
@@ -592,19 +592,21 @@ pub fn Vm.invoke_functional(mut vm: Vm, fn_obj: vm.runtime.JvmVal, fallback_name
                 return vm.invoke_method_nested(cid, mi, cargs)
             }
         }
+        if vm.loader.classes[cid.to_u64()].is_builtin {
+            let cargs: Vec<vm.runtime.JvmVal> = [fn_obj]
+            for a in args { cargs.push(a) }
+            let cname = vm.loader.classes[cid.to_u64()].name.clone()
+            let rtag: u8 = if fallback_name == "compare" || fallback_name == "test" || fallback_name == "applyAsInt" { 'I' }
+                else if fallback_name == "applyAsLong" { 'J' }
+                else if fallback_name == "accept" || fallback_name == "run" { 'V' }
+                else { 'L' }
+            return vm.exec_native(cname, fallback_name, "", cargs, rtag) ?? .Null
+        }
     }
     .Null
 }
 
-pub fn Vm.exec_native(mut vm: Vm, owner: str, name: str, desc: str, args: Vec<vm.runtime.JvmVal>, ret_tag: u8) -> Option<vm.runtime.JvmVal> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
-    let (h0, r0) = vm.exec_native_regex(owner, name, desc, args, ret_tag)
-    if h0 { return r0 }
-    let (hm, rm) = vm.exec_native_math(owner, name, desc, args, ret_tag)
-    if hm { return rm }
-    let (h1, r1) = vm.exec_native_lang(owner, name, desc, args, ret_tag)
-    if h1 { return r1 }
-    let (h2, r2) = vm.exec_native_util(owner, name, desc, args, ret_tag)
-    if h2 { return r2 }
+priv fn default_for_ret_tag(ret_tag: u8) -> Option<vm.runtime.JvmVal> {
     if ret_tag == 'V' { .None }
     else if ret_tag == 'J' { .Some(.Long { v: 0i64 }) }
     else if ret_tag == 'F' { .Some(.Float { v: 0.0f32 }) }
@@ -613,7 +615,26 @@ pub fn Vm.exec_native(mut vm: Vm, owner: str, name: str, desc: str, args: Vec<vm
     else { .Some(.Int { v: 0 }) }
 }
 
-priv fn Vm.exec_indy(mut vm: Vm, class_id: u32, bsm_idx: u16, indy_name: str, indy_desc: str, args: Vec<vm.runtime.JvmVal>) -> Option<vm.runtime.JvmVal> {
+priv fn Vm.guard_native_ret(vm: Vm, res: Option<vm.runtime.JvmVal>, ret_tag: u8) -> Option<vm.runtime.JvmVal> {
+    if res is .Some(_) || ret_tag == 'V' { return res }
+    let ti = vm.cur_thread_idx
+    if ti < vm.threads.len() && vm.threads[ti].active_exception is .Some(_) { return .None }
+    default_for_ret_tag(ret_tag)
+}
+
+pub fn Vm.exec_native(mut vm: Vm, owner: str, name: str, desc: str, args: Vec<vm.runtime.JvmVal>, ret_tag: u8) -> Option<vm.runtime.JvmVal> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+    let (h0, r0) = vm.exec_native_regex(owner, name, desc, args, ret_tag)
+    if h0 { return vm.guard_native_ret(r0, ret_tag) }
+    let (hm, rm) = vm.exec_native_math(owner, name, desc, args, ret_tag)
+    if hm { return vm.guard_native_ret(rm, ret_tag) }
+    let (h1, r1) = vm.exec_native_lang(owner, name, desc, args, ret_tag)
+    if h1 { return vm.guard_native_ret(r1, ret_tag) }
+    let (h2, r2) = vm.exec_native_util(owner, name, desc, args, ret_tag)
+    if h2 { return vm.guard_native_ret(r2, ret_tag) }
+    default_for_ret_tag(ret_tag)
+}
+
+priv fn Vm.exec_indy(mut vm: Vm, class_id: u32, bsm_idx: u16, indy_name: str, indy_desc: str, args: Vec<vm.runtime.JvmVal>) -> Option<vm.runtime.JvmVal> needs { std.sys.Fs } {
     let cls = vm.loader.classes[class_id.to_u64()]
     if bsm_idx.to_u64() >= cls.bootstrap_methods.len() {
         vm.throw_named("java/lang/UnsupportedOperationException", "missing bootstrap method")
@@ -689,6 +710,45 @@ priv fn Vm.exec_indy(mut vm: Vm, class_id: u32, bsm_idx: u16, indy_name: str, in
             }
         }
     }
+    if bsm.owner == "java/lang/runtime/SwitchBootstraps" && (bsm.name == "typeSwitch" || bsm.name == "enumSwitch") && args.len() >= 2 {
+        if args[0] is .Null {
+            return .Some(.Int { v: -1 })
+        }
+        let start_raw = args[1].as_int()
+        let start: u64 = if start_raw < 0 { 0 } else { start_raw.to_u64() }
+        let actual_cls = if args[0] is .Ref { id: oid } {
+            match vm.heap.slots[oid.to_u64()] {
+                .Obj { obj } => vm.loader.classes[obj.class_id.to_u64()].name.clone()
+                .Arr { arr } => "[${arr.elem_desc}"
+                .Free => "java/lang/Object"
+            }
+        } else { "" }
+        let target_str = vm.val_to_str(args[0])
+        for i in start..bsm.args.len() {
+            let cpi = bsm.args[i].to_u64()
+            if cpi < cls.cp.len() {
+                match cls.cp[cpi] {
+                    .Class { name: cname } => {
+                        if vm.loader.is_assignable_to(actual_cls, cname) {
+                            return .Some(.Int { v: i.to_i32() })
+                        }
+                    }
+                    .StringConst { val: sv } => {
+                        if target_str == sv {
+                            return .Some(.Int { v: i.to_i32() })
+                        }
+                    }
+                    .Int { val: iv } => {
+                        if vm.unbox_if_needed(args[0], 'I').as_int() == iv {
+                            return .Some(.Int { v: i.to_i32() })
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        return .Some(.Int { v: bsm.args.len().to_i32() })
+    }
     if bsm.owner == "java/lang/invoke/LambdaMetafactory" && (bsm.name == "metafactory" || bsm.name == "altMetafactory") && bsm.args.len() >= 3 {
         let sam_d = ""
         let inst_d = ""
@@ -706,7 +766,14 @@ priv fn Vm.exec_indy(mut vm: Vm, class_id: u32, bsm_idx: u16, indy_name: str, in
             }
         }
         if c2 < cls.cp.len() { if cls.cp[c2] is .MethodType { desc } { inst_d = desc.clone() } }
-        let obj_cid = vm.loader.by_name.lookup("java/lang/Object") ?? 0
+        let sam_cid = vm.loader.by_name.lookup("java/lang/Object") ?? 0
+        let rparen_opt: Option<u64> = try { .Some(indy_desc.find_from(")L", 0)?) } catch { std.NotFound { .. } => .None }
+        if rparen_opt is .Some(rp) && indy_desc.ends_with(";") && rp + 2 < indy_desc.len() - 1 {
+            let sam_internal = indy_desc[rp + 2 .. indy_desc.len() - 1].clone()
+            if vm.loader.load_class(sam_internal) is .Some(scid) {
+                sam_cid = scid
+            }
+        }
         let lc = vm.runtime.LambdaClosure {
             ref_kind: r_kind,
             owner: move t_owner,
@@ -717,9 +784,8 @@ priv fn Vm.exec_indy(mut vm: Vm, class_id: u32, bsm_idx: u16, indy_name: str, in
             instantiated_desc: move inst_d,
             captures: args.clone(),
         }
-        return .Some(.Ref { id: vm.heap.alloc_lambda(obj_cid, move lc) })
+        return .Some(.Ref { id: vm.heap.alloc_lambda(sam_cid, move lc) })
     }
-    let _ = indy_desc
     vm.throw_named("java/lang/UnsupportedOperationException", "unsupported invokedynamic ${bsm.owner}.${bsm.name}")
     .None
 }
@@ -803,7 +869,7 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
     } else if op == 18 || op == 19 || op == 20 {
         let cp_idx: u64 = if op == 18 { vm.threads[ti].frames[fi].pc = pc + 2; code[pc + 1].to_u64() }
             else { vm.threads[ti].frames[fi].pc = pc + 3; read_u16_be(code, pc + 1).to_u64() }
-        let entry = vm.loader.classes[f_cid.to_u64()].cp[cp_idx]
+        let entry = vm.loader.classes[f_cid.to_u64()].cp[cp_idx].clone()
         match entry {
             .Int { val } => vm.threads[ti].frames[fi].stack.push(.Int { v: val })
             .Float { val } => vm.threads[ti].frames[fi].stack.push(.Float { v: val })
@@ -814,6 +880,7 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                 vm.threads[ti].frames[fi].stack.push(.Ref { id: sid })
             }
             .Class { name } => {
+                if !name.starts_with("[") { let _ = vm.loader.load_class(name) }
                 let mid = vm.heap.alloc_class_mirror(vm.cls_cls_id, name)
                 vm.threads[ti].frames[fi].stack.push(.Ref { id: mid })
             }
@@ -1113,11 +1180,30 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                 let oid = vm.heap.alloc_object(loc_cid, [])
                 vm.heap.set_sb_buf(oid, move ltag)
                 vm.threads[ti].frames[fi].stack.push(.Ref { id: oid })
+            } else if fo == "java/time/format/DateTimeFormatter" {
+                let dcid = vm.loader.by_name.lookup("java/time/format/DateTimeFormatter") ?? 0
+                let oid = vm.heap.alloc_object(dcid, [])
+                vm.heap.set_sb_buf(oid, fn_.clone())
+                vm.threads[ti].frames[fi].stack.push(.Ref { id: oid })
+            } else if fo == "java/time/ZoneOffset" && (fn_ == "UTC" || fn_ == "MIN" || fn_ == "MAX") {
+                let zcid = vm.loader.by_name.lookup("java/time/ZoneOffset") ?? 0
+                let zid = if fn_ == "UTC" { "Z" } else if fn_ == "MIN" { "-18:00" } else { "+18:00" }
+                let oid = vm.heap.alloc_object(zcid, [.Int { v: 0 }])
+                vm.heap.set_sb_buf(oid, zid)
+                vm.threads[ti].frames[fi].stack.push(.Ref { id: oid })
+            } else if fo == "java/net/Proxy" && fn_ == "NO_PROXY" {
+                let pcid = vm.loader.by_name.lookup("java/net/Proxy") ?? 0
+                vm.threads[ti].frames[fi].stack.push(.Ref { id: vm.heap.alloc_object(pcid, []) })
+            } else if fo == "java/time/Duration" && fn_ == "ZERO" {
+                let dcid = vm.loader.by_name.lookup("java/time/Duration") ?? 0
+                let oid = vm.heap.alloc_object(dcid, [.Long { v: 0i64 }])
+                vm.heap.set_sb_buf(oid, "PT0S")
+                vm.threads[ti].frames[fi].stack.push(.Ref { id: oid })
             } else if fo == "java/util/concurrent/TimeUnit" {
                 let tcid = vm.loader.by_name.lookup("java/util/concurrent/TimeUnit") ?? 0
                 let oid = vm.heap.alloc_object(tcid, [.Ref { id: vm.heap.alloc_string(vm.str_cls_id, fn_.clone(), true) }, .Int { v: 0 }])
                 vm.threads[ti].frames[fi].stack.push(.Ref { id: oid })
-            } else if fo == "java/nio/file/FileVisitOption" || fo == "java/nio/file/FileVisitResult" {
+            } else if fo == "java/nio/file/FileVisitOption" || fo == "java/nio/file/FileVisitResult" || fo == "java/nio/file/LinkOption" || fo == "java/nio/file/StandardOpenOption" || fo == "java/nio/file/StandardCopyOption" || fo == "java/time/temporal/ChronoUnit" || fo == "java/util/Locale$$Category" || fo == "java/lang/Thread$$State" || fo == "java/lang/StackWalker$$Option" {
                 let ecid = vm.loader.by_name.lookup(fo) ?? 0
                 let oid = vm.heap.alloc_object(ecid, [.Ref { id: vm.heap.alloc_string(vm.str_cls_id, fn_.clone(), true) }, .Int { v: 0 }])
                 vm.threads[ti].frames[fi].stack.push(.Ref { id: oid })
@@ -1302,14 +1388,26 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                 }
             }
             if !dispatched {
-                let eff_owner = if vm.loader.is_assignable_to(target_owner, "java/lang/Throwable") && (mname == "<init>" || mname == "getMessage" || mname == "getCause" || mname == "addSuppressed" || mname == "getSuppressed" || mname == "getStackTrace" || mname == "printStackTrace") {
+                let is_appendable_target = target_owner == "java/lang/StringBuilder" || target_owner == "java/lang/StringBuffer" || target_owner == "java/io/StringWriter" || target_owner == "java/io/PrintWriter" || target_owner == "java/io/PrintStream" || target_owner == "java/io/OutputStreamWriter"
+                let is_io_base = owner == "java/io/Reader" || owner == "java/io/Writer" || owner == "java/io/InputStream" || owner == "java/io/OutputStream" || owner == "java/io/Closeable" || owner == "java/lang/AutoCloseable" || owner == "java/io/Flushable"
+                let eff_owner = if (mname == "getClass" && mdesc == "()Ljava/lang/Class;") || mname == "wait" || mname == "notify" || mname == "notifyAll" {
+                    "java/lang/Object"
+                } else if vm.loader.is_assignable_to(target_owner, "java/lang/Throwable") && (mname == "<init>" || mname == "getMessage" || mname == "getCause" || mname == "initCause" || mname == "addSuppressed" || mname == "getSuppressed" || mname == "getStackTrace" || mname == "setStackTrace" || mname == "printStackTrace") {
                     "java/lang/Throwable"
-                } else if vm.loader.is_assignable_to(target_owner, "java/lang/Enum") && (mname == "name" || mname == "ordinal" || mname == "toString") {
+                } else if vm.loader.is_assignable_to(target_owner, "java/lang/Enum") && (mname == "name" || mname == "ordinal" || mname == "toString" || mname == "compareTo") {
                     "java/lang/Enum"
-                } else if vm.loader.is_assignable_to(target_owner, "java/lang/Thread") && (mname == "start" || mname == "join" || mname == "getName" || mname == "getContextClassLoader" || mname == "setContextClassLoader" || mname == "setDaemon" || mname == "setName") {
+                } else if vm.loader.is_assignable_to(target_owner, "java/lang/Thread") && (mname == "start" || mname == "join" || mname == "getName" || mname == "getStackTrace" || mname == "interrupt" || mname == "isInterrupted" || mname == "getId" || mname == "threadId" || mname == "getContextClassLoader" || mname == "setContextClassLoader" || mname == "setDaemon" || mname == "setName" || mname == "setPriority") {
                     "java/lang/Thread"
+                } else if vm.loader.is_assignable_to(target_owner, "java/lang/ThreadLocal") && (mname == "get" || mname == "set" || mname == "remove") {
+                    "java/lang/ThreadLocal"
+                } else if vm.loader.is_assignable_to(target_owner, "java/util/concurrent/locks/ReentrantLock") && (mname == "lock" || mname == "lockInterruptibly" || mname == "tryLock" || mname == "unlock" || mname == "isLocked" || mname == "isHeldByCurrentThread") {
+                    "java/util/concurrent/locks/ReentrantLock"
+                } else if vm.loader.is_assignable_to(target_owner, "java/lang/ref/Reference") && (mname == "get" || mname == "clear" || mname == "enqueue") {
+                    "java/lang/ref/Reference"
                 } else if vm.loader.is_assignable_to(target_owner, "java/lang/ClassLoader") && (mname == "registerAsParallelCapable" || mname == "getParent" || mname == "findLoadedClass" || mname == "getClassLoadingLock" || mname == "addURL" || mname == "getURLs" || mname == "defineClass" || mname == "getResource" || mname == "getResources" || mname == "getResourceAsStream" || mname == "loadClass") {
                     "java/lang/ClassLoader"
+                } else if (op == 182 || op == 185) && target_owner != owner && target_owner.starts_with("java/") && owner != "java/lang/Object" && owner != "java/lang/CharSequence" && (op == 185 || owner == "java/lang/Comparable" || owner == "java/lang/Number" || owner.starts_with("java/time/chrono/") || (owner == "java/lang/Appendable" && is_appendable_target) || is_io_base) {
+                    target_owner
                 } else if !owner.starts_with("java/") && (mname == "getClass" || (mname == "equals" && mdesc == "(Ljava/lang/Object;)Z") || (mname == "hashCode" && mdesc == "()I") || (mname == "toString" && mdesc == "()Ljava/lang/String;") || mname == "wait" || mname == "notify" || mname == "notifyAll") {
                     "java/lang/Object"
                 } else { owner }
@@ -1387,6 +1485,7 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
         let cp_idx = read_u16_be(code, pc + 1).to_u64()
         vm.threads[ti].frames[fi].pc = pc + 3
         let target = if vm.loader.classes[f_cid.to_u64()].cp[cp_idx] is .Class { name } { name.clone() } else { "java/lang/Object" }
+        if !target.starts_with("[") { let _ = vm.loader.load_class(target) }
         let val = vm.threads[ti].frames[fi].stack.pop() ?? .Null
         if op == 192 {
             if val is .Ref { id: oid } {

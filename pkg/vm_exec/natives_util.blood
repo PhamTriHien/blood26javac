@@ -1,5 +1,67 @@
 namespace vm.exec
 
+priv fn lex_cmp_str(a: str, b: str) -> i32 {
+    let mn = if a.len() < b.len() { a.len() } else { b.len() }
+    for k in 0..mn {
+        if a.byte(k) != b.byte(k) { return a.byte(k).to_i32() - b.byte(k).to_i32() }
+    }
+    a.len().to_i32() - b.len().to_i32()
+}
+
+priv fn parse_dec_slice(s: str, start: u64, end: u64) -> i64 {
+    let acc: i64 = 0
+    for i in start..end {
+        if i < s.len() {
+            let b = s.byte(i)
+            if b >= '0' && b <= '9' { acc = acc * 10i64 + (b - '0').to_i64() }
+        }
+    }
+    acc
+}
+
+priv fn parse_iso8601_epoch_sec(raw: str) -> (i64, i32) {
+    let s = raw.trim()
+    if s.len() < 19 { return (0i64, 0) }
+    let y = parse_dec_slice(s, 0, 4)
+    let m = parse_dec_slice(s, 5, 7)
+    let d = parse_dec_slice(s, 8, 10)
+    let hh = parse_dec_slice(s, 11, 13)
+    let mm = parse_dec_slice(s, 14, 16)
+    let ss = parse_dec_slice(s, 17, 19)
+    let y_adj = if m <= 2i64 { y - 1i64 } else { y }
+    let era = (if y_adj >= 0i64 { y_adj } else { y_adj - 399i64 }) / 400i64
+    let yoe = y_adj - era * 400i64
+    let doy = (153i64 * (if m > 2i64 { m - 3i64 } else { m + 9i64 }) + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    let pos: u64 = 19
+    let nano: i32 = 0
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1
+        let mul: i32 = 100_000_000
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+            if mul > 0 {
+                nano += (s.byte(pos) - '0').to_i32() * mul
+                mul /= 10
+            }
+            pos += 1
+        }
+    }
+    let tz_off: i64 = 0
+    if pos < s.len() {
+        let sign_b = s.byte(pos)
+        if sign_b == '+' || sign_b == '-' {
+            let sign: i64 = if sign_b == '-' { -1i64 } else { 1i64 }
+            let oh = parse_dec_slice(s, pos + 1, pos + 3)
+            let om_start = if pos + 3 < s.len() && s.byte(pos + 3) == ':' { pos + 4 } else { pos + 3 }
+            let om = if om_start + 2 <= s.len() { parse_dec_slice(s, om_start, om_start + 2) } else { 0i64 }
+            tz_off = sign * (oh * 3600i64 + om * 60i64)
+        }
+    }
+    let epoch_sec = days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss - tz_off
+    (epoch_sec, nano)
+}
+
 priv fn b64_encode(bytes: [u8]) -> str {
     let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     let out = std.bytes.Bytes.new()
@@ -271,6 +333,11 @@ pub fn Vm.exec_native_util(
             let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
             return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move items) }))
         }
+        if name == "stream" && !args.is_empty() {
+            let items = read_ref_array_val(vm, args[0])
+            let scid = vm.loader.by_name.lookup("java/util/stream/Stream") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move items) }))
+        }
         if name == "copyOf" && args.len() >= 2 && args[0] is .Ref { id: sid } {
             let nlen = args[1].as_int().to_u64()
             let ed = if vm.heap.slots[sid.to_u64()] is .Arr { arr } { arr.elem_desc.clone() } else { "Ljava/lang/Object;" }
@@ -446,6 +513,14 @@ pub fn Vm.exec_native_util(
             let scid = vm.loader.by_name.lookup("java/util/HashSet") ?? 0
             return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, []) }))
         }
+        if name == "addAll" && args.len() >= 2 && args[0] is .Ref { id: cid } {
+            let cur = if vm.heap.slots[cid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+            let elems = read_ref_array_val(vm, args[1])
+            let changed = !elems.is_empty()
+            for e in elems { cur.push(e) }
+            vm.heap.set_list_items(cid, move cur)
+            return (true, .Some(.Int { v: if changed { 1 } else { 0 } }))
+        }
         if name == "sort" && !args.is_empty() && args[0] is .Ref { id: lid } {
             let items = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
             let has_cmp = args.len() >= 2 && args[1] is .Ref { .. }
@@ -478,7 +553,7 @@ pub fn Vm.exec_native_util(
         return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
     }
 
-    if owner == "java/util/ArrayList" || owner == "java/util/LinkedList" || owner == "java/util/ArrayDeque" || owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/TreeSet" || owner == "java/util/SortedSet" || owner == "java/util/NavigableSet" || owner == "java/util/AbstractList" || owner == "java/util/AbstractSet" || owner == "java/util/AbstractCollection" || owner == "java/util/Queue" || owner == "java/util/Deque" || owner == "java/util/EnumSet" || owner == "java/util/List" || owner == "java/util/Set" || owner == "java/util/Collection" || owner == "java/lang/Iterable" {
+    if owner == "java/util/ArrayList" || owner == "java/util/LinkedList" || owner == "java/util/ArrayDeque" || owner == "java/util/concurrent/ConcurrentLinkedQueue" || owner == "java/util/concurrent/LinkedBlockingQueue" || owner == "java/util/concurrent/BlockingQueue" || owner == "java/util/concurrent/CopyOnWriteArrayList" || owner == "java/util/concurrent/ConcurrentHashMap$$KeySetView" || owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/TreeSet" || owner == "java/util/SortedSet" || owner == "java/util/NavigableSet" || owner == "java/util/AbstractList" || owner == "java/util/AbstractSet" || owner == "java/util/AbstractCollection" || owner == "java/util/Queue" || owner == "java/util/Deque" || owner == "java/util/SequencedCollection" || owner == "java/util/SequencedSet" || owner == "java/util/EnumSet" || owner == "java/util/List" || owner == "java/util/Set" || owner == "java/util/Collection" || owner == "java/lang/Iterable" {
         if !args.is_empty() && args[0] is .Ref { id: lid } {
             if name == "<init>" {
                 if args.len() >= 2 && args[1] is .Ref { id: src_id } {
@@ -500,7 +575,7 @@ pub fn Vm.exec_native_util(
                 vm.heap.set_list_items(lid, move cur)
                 return (true, if ret_tag == 'Z' { .Some(.Int { v: if changed { 1 } else { 0 } }) } else { .None })
             }
-            if name == "add" || name == "addLast" || name == "push" {
+            if name == "add" || name == "addLast" || name == "put" || name == "offer" || name == "offerLast" {
                 let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
                 let val: vm.runtime.JvmVal = if args.len() >= 2 { args[1] } else { .Null }
                 if owner == "java/util/HashSet" {
@@ -555,10 +630,15 @@ pub fn Vm.exec_native_util(
                 }
                 return (true, .None)
             }
-            if name == "stream" {
+            if name == "stream" || name == "parallelStream" {
                 let items = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
                 let scid = vm.loader.by_name.lookup("java/util/stream/Stream") ?? 0
                 return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move items) }))
+            }
+            if name == "spliterator" {
+                let items = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                let spcid = vm.loader.by_name.lookup("java/util/Spliterator") ?? 0
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(spcid, move items) }))
             }
             if name == "toArray" {
                 let items = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
@@ -670,7 +750,19 @@ pub fn Vm.exec_native_util(
                 vm.heap.set_list_items(lid, move next)
                 return (true, .Some(.Int { v: if changed { 1 } else { 0 } }))
             }
-            if (name == "poll" || name == "pollFirst" || name == "removeFirst" || name == "pop") {
+            if name == "remove" && args.len() == 1 {
+                let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                if cur.is_empty() {
+                    vm.throw_named("java/util/NoSuchElementException", "empty")
+                    return (true, .None)
+                }
+                let first = cur[0]
+                let rest: Vec<vm.runtime.JvmVal> = []
+                for i in 1..cur.len() { rest.push(cur[i]) }
+                vm.heap.set_list_items(lid, move rest)
+                return (true, .Some(first))
+            }
+            if name == "poll" || name == "pollFirst" || name == "take" {
                 let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
                 if cur.is_empty() { return (true, .Some(.Null)) }
                 let first = cur[0]
@@ -679,22 +771,109 @@ pub fn Vm.exec_native_util(
                 vm.heap.set_list_items(lid, move rest)
                 return (true, .Some(first))
             }
+            if name == "removeFirst" || name == "pop" {
+                let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                if cur.is_empty() {
+                    vm.throw_named("java/util/NoSuchElementException", "empty")
+                    return (true, .None)
+                }
+                let first = cur[0]
+                let rest: Vec<vm.runtime.JvmVal> = []
+                for i in 1..cur.len() { rest.push(cur[i]) }
+                vm.heap.set_list_items(lid, move rest)
+                return (true, .Some(first))
+            }
+            if name == "removeLast" || name == "pollLast" {
+                let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                if cur.is_empty() {
+                    if name == "removeLast" {
+                        vm.throw_named("java/util/NoSuchElementException", "empty")
+                        return (true, .None)
+                    }
+                    return (true, .Some(.Null))
+                }
+                let last_idx = cur.len() - 1
+                let last = cur[last_idx]
+                let rest: Vec<vm.runtime.JvmVal> = []
+                for i in 0..last_idx { rest.push(cur[i]) }
+                vm.heap.set_list_items(lid, move rest)
+                return (true, .Some(last))
+            }
             if name == "peek" || name == "peekFirst" {
                 let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
                 return (true, .Some(if cur.is_empty() { .Null } else { cur[0] }))
             }
-            if name == "offer" && args.len() >= 2 {
+            if name == "getFirst" || name == "element" {
                 let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
-                cur.push(args[1])
-                vm.heap.set_list_items(lid, move cur)
-                return (true, .Some(.Int { v: 1 }))
+                if cur.is_empty() {
+                    vm.throw_named("java/util/NoSuchElementException", "empty")
+                    return (true, .None)
+                }
+                return (true, .Some(cur[0]))
             }
-            if name == "addFirst" && args.len() >= 2 {
+            if name == "peekLast" || name == "getLast" {
+                let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                if cur.is_empty() {
+                    if name == "getLast" {
+                        vm.throw_named("java/util/NoSuchElementException", "empty")
+                        return (true, .None)
+                    }
+                    return (true, .Some(.Null))
+                }
+                return (true, .Some(cur[cur.len() - 1]))
+            }
+            if (name == "addFirst" || name == "offerFirst" || name == "push") && args.len() >= 2 {
                 let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
                 let next: Vec<vm.runtime.JvmVal> = [args[1]]
                 for it in cur { next.push(it) }
                 vm.heap.set_list_items(lid, move next)
-                return (true, .None)
+                return (true, if ret_tag == 'Z' { .Some(.Int { v: 1 }) } else if ret_tag == 'V' { .None } else { .Some(args[1]) })
+            }
+            if (name == "removeFirstOccurrence" || name == "removeLastOccurrence") && args.len() >= 2 {
+                let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                let match_idx: Option<u64> = .None
+                for i in 0..cur.len() {
+                    if vm.val_equals(cur[i], args[1]) {
+                        match_idx = .Some(i)
+                        if name == "removeFirstOccurrence" { break }
+                    }
+                }
+                if match_idx is .Some(mi) {
+                    let next: Vec<vm.runtime.JvmVal> = []
+                    for i in 0..cur.len() { if i != mi { next.push(cur[i]) } }
+                    vm.heap.set_list_items(lid, move next)
+                    return (true, .Some(.Int { v: 1 }))
+                }
+                return (true, .Some(.Int { v: 0 }))
+            }
+            if name == "descendingIterator" {
+                let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                let rev: Vec<vm.runtime.JvmVal> = []
+                let i = cur.len()
+                while i > 0 { i -= 1; rev.push(cur[i]) }
+                let icid = vm.loader.by_name.lookup("java/util/Iterator") ?? 0
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(icid, move rev) }))
+            }
+            if name == "reversed" {
+                let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                let rev: Vec<vm.runtime.JvmVal> = []
+                let i = cur.len()
+                while i > 0 { i -= 1; rev.push(cur[i]) }
+                let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move rev) }))
+            }
+            if name == "subList" && args.len() >= 3 {
+                let cur = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                let lo_i = args[1].as_int()
+                let hi_i = args[2].as_int()
+                if lo_i < 0 || hi_i < lo_i || hi_i.to_u64() > cur.len() {
+                    vm.throw_named("java/lang/IndexOutOfBoundsException", "subList($lo_i, $hi_i)")
+                    return (true, .None)
+                }
+                let sub: Vec<vm.runtime.JvmVal> = []
+                for i in lo_i.to_u64()..hi_i.to_u64() { sub.push(cur[i]) }
+                let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move sub) }))
             }
             if name == "sort" {
                 let items = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
@@ -767,7 +946,11 @@ pub fn Vm.exec_native_util(
         }
     }
 
-    if owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/TreeMap" || owner == "java/util/IdentityHashMap" || owner == "java/util/SortedMap" || owner == "java/util/NavigableMap" || owner == "java/util/AbstractMap" || owner == "java/util/EnumMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Properties" || owner == "java/util/Map" {
+    if owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/TreeMap" || owner == "java/util/concurrent/ConcurrentSkipListMap" || owner == "java/util/IdentityHashMap" || owner == "java/util/WeakHashMap" || owner == "java/util/SortedMap" || owner == "java/util/NavigableMap" || owner == "java/util/SequencedMap" || owner == "java/util/AbstractMap" || owner == "java/util/EnumMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Hashtable" || owner == "java/util/Dictionary" || owner == "java/util/Properties" || owner == "java/util/Map" {
+        if name == "newKeySet" {
+            let scid = vm.loader.by_name.lookup("java/util/concurrent/ConcurrentHashMap$$KeySetView") ?? (vm.loader.by_name.lookup("java/util/HashSet") ?? 0)
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, []) }))
+        }
         if !args.is_empty() && args[0] is .Ref { id: mid } {
             if name == "<init>" {
                 if args.len() >= 2 && args[1] is .Ref { id: src_id } {
@@ -1016,6 +1199,26 @@ pub fn Vm.exec_native_util(
                 let keep = vm.invoke_functional(args[1], "test", [inner]).as_int() != 0
                 return (true, .Some(if keep { args[0] } else { .Ref { id: vm.heap.alloc_object(ocid, [.Null]) } }))
             }
+            if name == "flatMap" && args.len() >= 2 {
+                if inner is .Null { return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Null]) })) }
+                return (true, .Some(vm.invoke_functional(args[1], "apply", [inner])))
+            }
+            if name == "ifPresent" && args.len() >= 2 {
+                if !(inner is .Null) { let _ = vm.invoke_functional(args[1], "accept", [inner]) }
+                return (true, .None)
+            }
+            if name == "orElseThrow" {
+                if inner is .Null {
+                    if args.len() >= 2 {
+                        let ex = vm.invoke_functional(args[1], "get", [])
+                        vm.threads[vm.cur_thread_idx].active_exception = .Some(ex)
+                    } else {
+                        vm.throw_named("java/util/NoSuchElementException", "No value present")
+                    }
+                    return (true, .None)
+                }
+                return (true, .Some(inner))
+            }
         }
         return (true, .Some(.Null))
     }
@@ -1061,6 +1264,9 @@ pub fn Vm.exec_native_util(
             if name == "equals" && args.len() >= 2 {
                 let eq = vm.val_to_str(args[0]) == vm.val_to_str(args[1])
                 return (true, .Some(.Int { v: if eq { 1 } else { 0 } }))
+            }
+            if name == "compareTo" && args.len() >= 2 {
+                return (true, .Some(.Int { v: lex_cmp_str(vm.val_to_str(args[0]), vm.val_to_str(args[1])) }))
             }
             if name == "hashCode" {
                 return (true, .Some(.Int { v: jvm_hash_str(vm.val_to_str(args[0])) }))
@@ -1170,9 +1376,23 @@ pub fn Vm.exec_native_util(
         if name == "close" { return (true, .None) }
     }
 
-    if owner == "java/util/concurrent/ForkJoinPool" {
+    if owner == "java/util/concurrent/Executors" {
+        let fj_cid = vm.loader.by_name.lookup("java/util/concurrent/ForkJoinPool") ?? 0
+        return (true, .Some(.Ref { id: vm.heap.alloc_object(fj_cid, []) }))
+    }
+
+    if owner == "java/util/concurrent/ForkJoinPool" || owner == "java/util/concurrent/ExecutorService" || owner == "java/util/concurrent/Executor" {
+        if name == "commonPool" {
+            let fj_cid = vm.loader.by_name.lookup("java/util/concurrent/ForkJoinPool") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(fj_cid, []) }))
+        }
         if name == "<init>" || name == "shutdown" || name == "shutdownNow" { return (true, .None) }
+        if name == "isShutdown" || name == "isTerminated" { return (true, .Some(.Int { v: 0 })) }
         if name == "awaitTermination" { return (true, .Some(.Int { v: 1 })) }
+        if name == "execute" && args.len() >= 2 {
+            let _ = vm.invoke_functional(args[1], "run", [])
+            return (true, .None)
+        }
         if name == "submit" && args.len() >= 2 && args[1] is .Ref { id: tid } {
             let tcid = if vm.heap.slots[tid.to_u64()] is .Obj { obj } { obj.class_id } else { 0 }
             let res: vm.runtime.JvmVal = if vm.loader.find_method(tcid, "compute", "()Ljava/lang/Object;") is .Some((fcid, fmid)) {
@@ -1234,6 +1454,98 @@ pub fn Vm.exec_native_util(
             }
         }
         return (true, .Some(.Int { v: 0 }))
+    }
+
+    if owner == "java/util/concurrent/atomic/AtomicReferenceArray" || owner == "java/util/concurrent/atomic/AtomicIntegerArray" || owner == "java/util/concurrent/atomic/AtomicLongArray" {
+        let def_val: vm.runtime.JvmVal = if owner.ends_with("IntegerArray") { .Int { v: 0 } } else if owner.ends_with("LongArray") { .Long { v: 0i64 } } else { .Null }
+        if !args.is_empty() && args[0] is .Ref { id: aid } {
+            if name == "<init>" && args.len() >= 2 {
+                if desc.starts_with("(I)") {
+                    let n_i = args[1].as_int()
+                    let n: u64 = if n_i > 0 { n_i.to_u64() } else { 0 }
+                    let items = Vec.filled<vm.runtime.JvmVal>(n, def_val)
+                    vm.heap.set_list_items(aid, move items)
+                } else {
+                    let items = read_ref_array_val(vm, args[1])
+                    vm.heap.set_list_items(aid, move items)
+                }
+                return (true, .None)
+            }
+            let cur = if vm.heap.slots[aid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+            if name == "length" {
+                return (true, .Some(.Int { v: cur.len().to_i32() }))
+            }
+            if name == "get" && args.len() >= 2 {
+                let idx = args[1].as_int().to_u64()
+                if idx < cur.len() { return (true, .Some(cur[idx])) }
+                vm.throw_named("java/lang/IndexOutOfBoundsException", "$idx")
+                return (true, .None)
+            }
+            if (name == "set" || name == "lazySet") && args.len() >= 3 {
+                let idx = args[1].as_int().to_u64()
+                if idx < cur.len() {
+                    cur[idx] = args[2]
+                    vm.heap.set_list_items(aid, move cur)
+                    return (true, .None)
+                }
+                vm.throw_named("java/lang/IndexOutOfBoundsException", "$idx")
+                return (true, .None)
+            }
+            if name == "getAndSet" && args.len() >= 3 {
+                let idx = args[1].as_int().to_u64()
+                if idx < cur.len() {
+                    let prev = cur[idx]
+                    cur[idx] = args[2]
+                    vm.heap.set_list_items(aid, move cur)
+                    return (true, .Some(prev))
+                }
+                vm.throw_named("java/lang/IndexOutOfBoundsException", "$idx")
+                return (true, .None)
+            }
+            if (name == "compareAndSet" || name == "weakCompareAndSet") && args.len() >= 4 {
+                let idx = args[1].as_int().to_u64()
+                if idx < cur.len() {
+                    let ok = vm.val_equals(cur[idx], args[2])
+                    if ok {
+                        cur[idx] = args[3]
+                        vm.heap.set_list_items(aid, move cur)
+                    }
+                    return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
+                }
+                vm.throw_named("java/lang/IndexOutOfBoundsException", "$idx")
+                return (true, .None)
+            }
+            if name == "toString" {
+                let parts: Vec<str> = []
+                for it in cur { parts.push(vm.val_to_str(it)) }
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, "[${std.text.join(parts, ", ")}]", false) }))
+            }
+        }
+        return (true, .Some(def_val))
+    }
+
+    if owner == "java/util/concurrent/TimeUnit" && !args.is_empty() && args[0] is .Ref { id: tuid } {
+        let uname = if vm.heap.slots[tuid.to_u64()] is .Obj { obj } && !obj.fields.is_empty() { vm.val_to_str(obj.fields[0]) } else { "MILLISECONDS" }
+        let factor_ns: i64 = match uname {
+            "NANOSECONDS" => 1i64,
+            "MICROSECONDS" => 1_000i64,
+            "MILLISECONDS" => 1_000_000i64,
+            "SECONDS" => 1_000_000_000i64,
+            "MINUTES" => 60_000_000_000i64,
+            "HOURS" => 3_600_000_000_000i64,
+            "DAYS" => 86_400_000_000_000i64,
+            _ => 1_000_000i64,
+        }
+        if args.len() >= 2 {
+            let d = args[1].as_long()
+            let ns = d * factor_ns
+            if name == "toNanos" { return (true, .Some(.Long { v: ns })) }
+            if name == "toMicros" { return (true, .Some(.Long { v: ns / 1_000i64 })) }
+            if name == "toMillis" { return (true, .Some(.Long { v: ns / 1_000_000i64 })) }
+            if name == "toSeconds" { return (true, .Some(.Long { v: ns / 1_000_000_000i64 })) }
+            if name == "sleep" { return (true, .None) }
+        }
+        return (true, .Some(.Long { v: 0i64 }))
     }
 
     if owner == "java/nio/ByteOrder" {
@@ -1663,10 +1975,44 @@ pub fn Vm.exec_native_util(
             } else {
                 std.path.join(p, seg)
             }
+            if args.len() >= 3 && args[2] is .Ref { .. } {
+                for extra in read_ref_array_val(vm, args[2]) {
+                    let es = path_arg_str(vm, extra)
+                    if !es.is_empty() { np = std.path.join(np, es) }
+                }
+            }
             let pcid = vm.loader.by_name.lookup("java/nio/file/Path") ?? 0
             let oid = vm.heap.alloc_object(pcid, [])
             vm.heap.set_file_path(oid, move np)
             return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "normalize" {
+            let np = if p.starts_with("jar:file:///") { p } else { std.path.normalize(p) }
+            let pcid = vm.loader.by_name.lookup("java/nio/file/Path") ?? 0
+            let oid = vm.heap.alloc_object(pcid, [])
+            vm.heap.set_file_path(oid, move np)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "relativize" && args.len() >= 2 {
+            let other = path_arg_str(vm, args[1])
+            let rel = if other.starts_with(p) {
+                let sub = other[p.len()..other.len()].clone()
+                if sub.starts_with("/") || sub.starts_with("\\") { sub[1..sub.len()].clone() } else { sub }
+            } else {
+                std.path.relative(p, other)
+            }
+            let pcid = vm.loader.by_name.lookup("java/nio/file/Path") ?? 0
+            let oid = vm.heap.alloc_object(pcid, [])
+            vm.heap.set_file_path(oid, move rel)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "startsWith" && args.len() >= 2 {
+            let pref = norm_win_path(path_arg_str(vm, args[1]))
+            let cur_n = norm_win_path(p)
+            return (true, .Some(.Int { v: if cur_n.starts_with(pref) { 1 } else { 0 } }))
+        }
+        if name == "compareTo" && args.len() >= 2 {
+            return (true, .Some(.Int { v: lex_cmp_str(p, path_arg_str(vm, args[1])) }))
         }
     }
 
@@ -1701,6 +2047,32 @@ pub fn Vm.exec_native_util(
             } catch { std.sys.IoError { .. } => false }
             let ok = if name == "isDirectory" { is_dir } else { is_file }
             return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
+        }
+        if (name == "isReadable" || name == "isWritable") && !args.is_empty() {
+            let p = path_arg_str(vm, args[0])
+            let ex = if p.starts_with("jar:file:///") {
+                name == "isReadable" && (read_url_bytes(vm, p) is .Some(_))
+            } else {
+                std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            }
+            return (true, .Some(.Int { v: if ex { 1 } else { 0 } }))
+        }
+        if name == "getFileStore" && !args.is_empty() {
+            let fscid = vm.loader.by_name.lookup("java/nio/file/FileStore") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(fscid, []) }))
+        }
+        if name == "copy" && args.len() >= 2 {
+            let src_p = path_arg_str(vm, args[0])
+            let dst_p = path_arg_str(vm, args[1])
+            let bytes_opt: Option<Vec<u8>> = if src_p.starts_with("jar:file:///") {
+                read_url_bytes(vm, src_p)
+            } else {
+                try { .Some(std.sys.Fs.read(src_p)?) } catch { std.sys.IoError { .. } => .None }
+            }
+            if bytes_opt is .Some(b) {
+                let _ = try { std.sys.Fs.write(dst_p, b)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            return (true, .Some(args[1]))
         }
         if (name == "newBufferedReader" || name == "newInputStream") && !args.is_empty() {
             let p = path_arg_str(vm, args[0])
@@ -2027,7 +2399,125 @@ pub fn Vm.exec_native_util(
         return (true, if is_chain { .Some(args[0]) } else { .None })
     }
 
-    if owner == "java/io/BufferedWriter" || owner == "java/io/Writer" {
+    if owner == "java/util/concurrent/CompletableFuture" || owner == "java/util/concurrent/CompletionStage" {
+        let cfcid = vm.loader.by_name.lookup("java/util/concurrent/CompletableFuture") ?? 0
+        if name == "<init>" && !args.is_empty() && args[0] is .Ref { id: cfid } {
+            vm.heap.set_atomic_val(cfid, .Null)
+            return (true, .None)
+        }
+        if name == "completedFuture" || name == "completedStage" {
+            let v: vm.runtime.JvmVal = if !args.is_empty() { args[0] } else { .Null }
+            let oid = vm.heap.alloc_object(cfcid, [])
+            vm.heap.set_atomic_val(oid, v)
+            vm.heap.set_sb_buf(oid, "done")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "supplyAsync" && !args.is_empty() {
+            let res = vm.invoke_functional(args[0], "get", [])
+            let oid = vm.heap.alloc_object(cfcid, [])
+            vm.heap.set_atomic_val(oid, res)
+            vm.heap.set_sb_buf(oid, "done")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "runAsync" && !args.is_empty() {
+            let _ = vm.invoke_functional(args[0], "run", [])
+            let oid = vm.heap.alloc_object(cfcid, [])
+            vm.heap.set_atomic_val(oid, .Null)
+            vm.heap.set_sb_buf(oid, "done")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if (name == "allOf" || name == "anyOf") {
+            let oid = vm.heap.alloc_object(cfcid, [])
+            vm.heap.set_atomic_val(oid, .Null)
+            vm.heap.set_sb_buf(oid, "done")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: cfid } {
+            let cur: vm.runtime.JvmVal = if vm.heap.slots[cfid.to_u64()] is .Obj { obj } { obj.atomic_val ?? .Null } else { .Null }
+            let is_done = if vm.heap.slots[cfid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "") == "done" } else { false }
+            if name == "join" || name == "get" || name == "getNow" {
+                return (true, .Some(if !is_done && name == "getNow" && args.len() >= 2 { args[1] } else { cur }))
+            }
+            if name == "isDone" { return (true, .Some(.Int { v: if is_done { 1 } else { 0 } })) }
+            if name == "isCompletedExceptionally" || name == "isCancelled" { return (true, .Some(.Int { v: 0 })) }
+            if name == "complete" && args.len() >= 2 {
+                vm.heap.set_atomic_val(cfid, args[1])
+                vm.heap.set_sb_buf(cfid, "done")
+                return (true, .Some(.Int { v: 1 }))
+            }
+            if (name == "thenApply" || name == "thenApplyAsync") && args.len() >= 2 {
+                let res = vm.invoke_functional(args[1], "apply", [cur])
+                let oid = vm.heap.alloc_object(cfcid, [])
+                vm.heap.set_atomic_val(oid, res)
+                vm.heap.set_sb_buf(oid, "done")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if (name == "thenCompose" || name == "thenComposeAsync") && args.len() >= 2 {
+                return (true, .Some(vm.invoke_functional(args[1], "apply", [cur])))
+            }
+            if (name == "thenAccept" || name == "thenAcceptAsync") && args.len() >= 2 {
+                let _ = vm.invoke_functional(args[1], "accept", [cur])
+                let oid = vm.heap.alloc_object(cfcid, [])
+                vm.heap.set_atomic_val(oid, .Null)
+                vm.heap.set_sb_buf(oid, "done")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if (name == "thenRun" || name == "thenRunAsync") && args.len() >= 2 {
+                let _ = vm.invoke_functional(args[1], "run", [])
+                let oid = vm.heap.alloc_object(cfcid, [])
+                vm.heap.set_atomic_val(oid, .Null)
+                vm.heap.set_sb_buf(oid, "done")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if (name == "thenCombine" || name == "thenCombineAsync") && args.len() >= 3 {
+                let other_v: vm.runtime.JvmVal = if args[1] is .Ref { id: oid2 } && vm.heap.slots[oid2.to_u64()] is .Obj { obj: o2 } { o2.atomic_val ?? .Null } else { .Null }
+                let res = vm.invoke_functional(args[2], "apply", [cur, other_v])
+                let oid = vm.heap.alloc_object(cfcid, [])
+                vm.heap.set_atomic_val(oid, res)
+                vm.heap.set_sb_buf(oid, "done")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if (name == "whenComplete" || name == "whenCompleteAsync") && args.len() >= 2 {
+                let _ = vm.invoke_functional(args[1], "accept", [cur, .Null])
+                return (true, .Some(args[0]))
+            }
+            if (name == "handle" || name == "handleAsync") && args.len() >= 2 {
+                let res = vm.invoke_functional(args[1], "apply", [cur, .Null])
+                let oid = vm.heap.alloc_object(cfcid, [])
+                vm.heap.set_atomic_val(oid, res)
+                vm.heap.set_sb_buf(oid, "done")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if name == "exceptionally" || name == "orTimeout" || name == "completeOnTimeout" || name == "toCompletableFuture" {
+                return (true, .Some(args[0]))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/awt/GraphicsEnvironment" {
+        if name == "isHeadless" { return (true, .Some(.Int { v: 1 })) }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/net/InetAddress" {
+        let iacid = vm.loader.by_name.lookup("java/net/InetAddress") ?? 0
+        if name == "getLocalHost" || name == "getLoopbackAddress" || name == "getByName" {
+            let host = if name == "getByName" && !args.is_empty() { vm.val_to_str(args[0]) } else { "127.0.0.1" }
+            let oid = vm.heap.alloc_object(iacid, [])
+            vm.heap.set_sb_buf(oid, host)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: iaid } {
+            let h = if vm.heap.slots[iaid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "127.0.0.1").clone() } else { "127.0.0.1" }
+            if name == "getHostName" || name == "getHostAddress" || name == "getCanonicalHostName" || name == "toString" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, h, false) }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/io/OutputStreamWriter" || owner == "java/io/BufferedWriter" || owner == "java/io/Writer" {
         if !args.is_empty() && args[0] is .Ref { id: wid } {
             if name == "write" && args.len() >= 2 {
                 let cur = if vm.heap.slots[wid.to_u64()] is .Obj { obj } { (obj.io_bytes ?? []).clone() } else { [] }
@@ -2181,91 +2671,825 @@ pub fn Vm.exec_native_util(
         }
     }
 
-    if owner == "java/util/stream/Collectors" {
-        if name == "joining" {
-            let delim = if !args.is_empty() { vm.val_to_str(args[0]) } else { "" }
-            let ccid = vm.loader.by_name.lookup("java/util/stream/Collector") ?? 0
-            let oid = vm.heap.alloc_object(ccid, [])
-            vm.heap.set_sb_buf(oid, "joining:$delim")
+    if owner == "java/util/Comparator" {
+        let cmp_cid = vm.loader.by_name.lookup("java/util/Comparator") ?? 0
+        if (name == "comparing" || name == "comparingInt" || name == "comparingLong" || name == "comparingDouble") && !args.is_empty() {
+            let oid = vm.heap.alloc_object(cmp_cid, [])
+            vm.heap.set_sb_buf(oid, name.clone())
+            vm.heap.set_atomic_val(oid, args[0])
+            if args.len() >= 2 { vm.heap.set_cause(oid, args[1]) }
             return (true, .Some(.Ref { id: oid }))
         }
-        if name == "toList" {
-            let ccid = vm.loader.by_name.lookup("java/util/stream/Collector") ?? 0
+        if name == "naturalOrder" || name == "reverseOrder" {
+            let oid = vm.heap.alloc_object(cmp_cid, [])
+            vm.heap.set_sb_buf(oid, name.clone())
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: cid } {
+            if name == "reversed" {
+                let tag = if vm.heap.slots[cid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "naturalOrder").clone() } else { "naturalOrder" }
+                let fn_v: Option<vm.runtime.JvmVal> = if vm.heap.slots[cid.to_u64()] is .Obj { obj } { obj.atomic_val } else { .None }
+                let oid = vm.heap.alloc_object(cmp_cid, [])
+                let new_tag = if tag.ends_with(":rev") { tag[0 .. tag.len() - 4].clone() } else { "${tag}:rev" }
+                vm.heap.set_sb_buf(oid, new_tag)
+                if fn_v is .Some(fv) { vm.heap.set_atomic_val(oid, fv) }
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if name == "thenComparing" || name == "thenComparingInt" || name == "thenComparingLong" {
+                return (true, .Some(args[0]))
+            }
+            if name == "compare" && args.len() >= 3 {
+                let tag = if vm.heap.slots[cid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "naturalOrder").clone() } else { "naturalOrder" }
+                let rev = tag.ends_with(":rev") || tag == "reverseOrder"
+                let base_tag = if tag.ends_with(":rev") { tag[0 .. tag.len() - 4].clone() } else { tag }
+                let fn_opt: Option<vm.runtime.JvmVal> = if vm.heap.slots[cid.to_u64()] is .Obj { obj } { obj.atomic_val } else { .None }
+                let raw_c: i32 = if base_tag == "comparingInt" && fn_opt is .Some(fv) {
+                    let ka = vm.unbox_if_needed(vm.invoke_functional(fv, "applyAsInt", [args[1]]), 'I').as_int()
+                    let kb = vm.unbox_if_needed(vm.invoke_functional(fv, "applyAsInt", [args[2]]), 'I').as_int()
+                    if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+                } else if base_tag == "comparingLong" && fn_opt is .Some(fv) {
+                    let ka = vm.unbox_if_needed(vm.invoke_functional(fv, "applyAsLong", [args[1]]), 'J').as_long()
+                    let kb = vm.unbox_if_needed(vm.invoke_functional(fv, "applyAsLong", [args[2]]), 'J').as_long()
+                    if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+                } else {
+                    let ka: vm.runtime.JvmVal = if base_tag == "comparing" && fn_opt is .Some(fv) {
+                        vm.invoke_functional(fv, "apply", [args[1]])
+                    } else { args[1] }
+                    let kb: vm.runtime.JvmVal = if base_tag == "comparing" && fn_opt is .Some(fv) {
+                        vm.invoke_functional(fv, "apply", [args[2]])
+                    } else { args[2] }
+                    let kcid_opt: Option<u32> = if ka is .Ref { id: ka_id } && vm.heap.slots[ka_id.to_u64()] is .Obj { obj: ko } {
+                        .Some(ko.class_id)
+                    } else { .None }
+                    let c_res: i32 = if kcid_opt is .Some(kcid) {
+                        if vm.loader.classes[kcid.to_u64()].is_builtin {
+                            let kname = vm.loader.classes[kcid.to_u64()].name.clone()
+                            if kname == "java/lang/Integer" || kname == "java/lang/Short" || kname == "java/lang/Byte" {
+                                let ia = vm.unbox_if_needed(ka, 'I').as_int()
+                                let ib = vm.unbox_if_needed(kb, 'I').as_int()
+                                if ia < ib { -1 } else if ia > ib { 1 } else { 0 }
+                            } else if kname == "java/lang/Long" {
+                                let la = vm.unbox_if_needed(ka, 'J').as_long()
+                                let lb = vm.unbox_if_needed(kb, 'J').as_long()
+                                if la < lb { -1 } else if la > lb { 1 } else { 0 }
+                            } else {
+                                let sa = vm.val_to_str(ka); let sb = vm.val_to_str(kb)
+                                if sa < sb { -1 } else if sa > sb { 1 } else { 0 }
+                            }
+                        } else if vm.loader.find_method(kcid, "compareTo", "(Ljava/lang/Object;)I") is .Some((fcid, fmid)) {
+                            vm.invoke_method_nested(fcid, fmid, [ka, kb]).as_int()
+                        } else {
+                            let sa = vm.val_to_str(ka); let sb = vm.val_to_str(kb)
+                            if sa < sb { -1 } else if sa > sb { 1 } else { 0 }
+                        }
+                    } else {
+                        let sa = vm.val_to_str(ka); let sb = vm.val_to_str(kb)
+                        if sa < sb { -1 } else if sa > sb { 1 } else { 0 }
+                    }
+                    c_res
+                }
+                return (true, .Some(.Int { v: if rev { -raw_c } else { raw_c } }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/util/stream/Collectors" {
+        let ccid = vm.loader.by_name.lookup("java/util/stream/Collector") ?? 0
+        if name == "joining" {
+            let delim = if !args.is_empty() { vm.val_to_str(args[0]) } else { "" }
+            let pref = if args.len() >= 2 { vm.val_to_str(args[1]) } else { "" }
+            let suff = if args.len() >= 3 { vm.val_to_str(args[2]) } else { "" }
+            let oid = vm.heap.alloc_object(ccid, [])
+            vm.heap.set_sb_buf(oid, "joining")
+            let did = vm.heap.alloc_string(vm.str_cls_id, delim, false)
+            let pid = vm.heap.alloc_string(vm.str_cls_id, pref, false)
+            let sid = vm.heap.alloc_string(vm.str_cls_id, suff, false)
+            vm.heap.set_list_items(oid, [.Ref { id: did }, .Ref { id: pid }, .Ref { id: sid }])
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "toList" || name == "toUnmodifiableList" {
             let oid = vm.heap.alloc_object(ccid, [])
             vm.heap.set_sb_buf(oid, "toList")
             return (true, .Some(.Ref { id: oid }))
         }
+        if name == "toSet" || name == "toUnmodifiableSet" {
+            let oid = vm.heap.alloc_object(ccid, [])
+            vm.heap.set_sb_buf(oid, "toSet")
+            return (true, .Some(.Ref { id: oid }))
+        }
     }
 
-    if owner == "java/util/stream/Stream" && !args.is_empty() && args[0] is .Ref { id: sid } {
-        let items = if vm.heap.slots[sid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
-        let scid = vm.loader.by_name.lookup("java/util/stream/Stream") ?? 0
-        if name == "map" && args.len() >= 2 {
-            let out: Vec<vm.runtime.JvmVal> = []
-            for it in items { out.push(vm.invoke_functional(args[1], "apply", [it])) }
-            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
-        }
-        if name == "filter" && args.len() >= 2 {
-            let out: Vec<vm.runtime.JvmVal> = []
-            for it in items {
-                if vm.invoke_functional(args[1], "test", [it]).as_int() != 0 { out.push(it) }
-            }
-            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
-        }
-        if name == "collect" && args.len() >= 2 && args[1] is .Ref { id: cid } {
-            let tag = if vm.heap.slots[cid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "").clone() } else { "" }
-            if tag.starts_with("joining:") {
-                let delim = tag[8..tag.len()].clone()
-                let parts: Vec<str> = []
-                for it in items { parts.push(vm.val_to_str(it)) }
-                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, std.text.join(parts, delim), false) }))
-            }
-            let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
-            return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move items) }))
-        }
-        if name == "toList" {
-            let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
-            return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move items) }))
-        }
-        if name == "count" {
-            return (true, .Some(.Long { v: items.len().to_i64() }))
-        }
-        if name == "findFirst" || name == "findAny" {
-            let ocid = vm.loader.by_name.lookup("java/util/Optional") ?? 0
-            let inner: vm.runtime.JvmVal = if !items.is_empty() { items[0] } else { .Null }
-            return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [inner]) }))
-        }
-        if name == "anyMatch" && args.len() >= 2 {
-            let hit = for it in items {
-                if vm.invoke_functional(args[1], "test", [it]).as_int() != 0 { break true }
-            } else { false }
-            return (true, .Some(.Int { v: if hit { 1 } else { 0 } }))
-        }
-        if name == "allMatch" && args.len() >= 2 {
-            let ok = for it in items {
-                if vm.invoke_functional(args[1], "test", [it]).as_int() == 0 { break false }
-            } else { true }
-            return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
-        }
-        if name == "noneMatch" && args.len() >= 2 {
-            let ok = for it in items {
-                if vm.invoke_functional(args[1], "test", [it]).as_int() != 0 { break false }
-            } else { true }
-            return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
-        }
-        if name == "distinct" {
-            let out: Vec<vm.runtime.JvmVal> = []
-            for it in items {
-                let dup = for ex in out { if vm.val_equals(ex, it) { break true } } else { false }
-                if !dup { out.push(it) }
-            }
-            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
-        }
-        if name == "forEach" && args.len() >= 2 {
-            for it in items { let _ = vm.invoke_functional(args[1], "accept", [it]) }
+    if owner == "java/util/BitSet" && !args.is_empty() && args[0] is .Ref { id: bsid } {
+        if name == "<init>" {
+            vm.heap.set_list_items(bsid, [])
             return (true, .None)
         }
+        let bits = if vm.heap.slots[bsid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+        if name == "set" && args.len() >= 2 {
+            let idx = args[1].as_int().to_u64()
+            let val: i32 = if args.len() >= 3 && desc.starts_with("(IZ)") { args[2].as_int() } else { 1 }
+            if bits.len() <= idx {
+                let need = idx + 1 - bits.len()
+                for _ in 0..need { bits.push(.Int { v: 0 }) }
+            }
+            bits[idx] = .Int { v: if val != 0 { 1 } else { 0 } }
+            vm.heap.set_list_items(bsid, move bits)
+            return (true, .None)
+        }
+        if name == "clear" {
+            if args.len() >= 2 {
+                let idx = args[1].as_int().to_u64()
+                if idx < bits.len() { bits[idx] = .Int { v: 0 }; vm.heap.set_list_items(bsid, move bits) }
+            } else {
+                vm.heap.set_list_items(bsid, [])
+            }
+            return (true, .None)
+        }
+        if name == "get" && args.len() >= 2 {
+            let idx = args[1].as_int().to_u64()
+            let v = if idx < bits.len() { bits[idx].as_int() } else { 0 }
+            return (true, .Some(.Int { v }))
+        }
+        if name == "cardinality" {
+            let c: i32 = 0
+            for b in bits { if b.as_int() != 0 { c += 1 } }
+            return (true, .Some(.Int { v: c }))
+        }
+        if name == "length" || name == "size" {
+            return (true, .Some(.Int { v: bits.len().to_i32() }))
+        }
+        if name == "isEmpty" {
+            let any = for b in bits { if b.as_int() != 0 { break true } } else { false }
+            return (true, .Some(.Int { v: if any { 0 } else { 1 } }))
+        }
+    }
+
+    if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/util/stream/IntStream" || owner == "java/util/stream/LongStream" || owner == "java/util/stream/DoubleStream" || owner == "java/util/stream/Stream$$Builder" {
+        let scid = vm.loader.by_name.lookup("java/util/stream/Stream") ?? 0
+        if name == "builder" {
+            let bcid = vm.loader.by_name.lookup("java/util/stream/Stream$$Builder") ?? scid
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(bcid, []) }))
+        }
+        if (name == "range" || name == "rangeClosed") && args.len() >= 2 {
+            let is_long = owner == "java/util/stream/LongStream"
+            let st = if is_long { args[0].as_long() } else { args[0].as_int().to_i64() }
+            let en = if is_long { args[1].as_long() } else { args[1].as_int().to_i64() }
+            let stop = if name == "rangeClosed" { en + 1i64 } else { en }
+            let out: Vec<vm.runtime.JvmVal> = []
+            let cur = st
+            while cur < stop {
+                out.push(if is_long { .Long { v: cur } } else { .Int { v: cur.to_i32() } })
+                cur += 1i64
+            }
+            let rcid = vm.loader.by_name.lookup(owner) ?? scid
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(rcid, move out) }))
+        }
+        if name == "empty" {
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, []) }))
+        }
+        if name == "of" {
+            let items: Vec<vm.runtime.JvmVal> = if desc.starts_with("([") && !args.is_empty() {
+                read_ref_array_val(vm, args[0])
+            } else if !args.is_empty() {
+                [args[0]]
+            } else { [] }
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move items) }))
+        }
+        if name == "ofNullable" {
+            let items: Vec<vm.runtime.JvmVal> = if !args.is_empty() && !(args[0] is .Null) { [args[0]] } else { [] }
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move items) }))
+        }
+        if name == "concat" && args.len() >= 2 {
+            let out: Vec<vm.runtime.JvmVal> = []
+            if args[0] is .Ref { id: a_id } && vm.heap.slots[a_id.to_u64()] is .Obj { obj: oa } {
+                for it in (oa.list_items ?? []) { out.push(it) }
+            }
+            if args[1] is .Ref { id: b_id } && vm.heap.slots[b_id.to_u64()] is .Obj { obj: ob } {
+                for it in (ob.list_items ?? []) { out.push(it) }
+            }
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: sid } {
+            let items = if vm.heap.slots[sid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+            if name == "map" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items { out.push(vm.invoke_functional(args[1], "apply", [it])) }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "mapToInt" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items { out.push(.Int { v: vm.unbox_if_needed(vm.invoke_functional(args[1], "applyAsInt", [it]), 'I').as_int() }) }
+                let icid = vm.loader.by_name.lookup("java/util/stream/IntStream") ?? scid
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(icid, move out) }))
+            }
+            if name == "mapToLong" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items { out.push(.Long { v: vm.unbox_if_needed(vm.invoke_functional(args[1], "applyAsLong", [it]), 'J').as_long() }) }
+                let lcid = vm.loader.by_name.lookup("java/util/stream/LongStream") ?? scid
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move out) }))
+            }
+            if name == "mapToObj" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items { out.push(vm.invoke_functional(args[1], "apply", [it])) }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "boxed" {
+                let out: Vec<vm.runtime.JvmVal> = []
+                let tag: u8 = if owner == "java/util/stream/LongStream" { 'J' } else if owner == "java/util/stream/DoubleStream" { 'D' } else { 'I' }
+                for it in items { out.push(vm.box_if_needed(it, tag)) }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "sum" {
+                if owner == "java/util/stream/LongStream" {
+                    let s: i64 = 0i64
+                    for it in items { s += vm.unbox_if_needed(it, 'J').as_long() }
+                    return (true, .Some(.Long { v: s }))
+                }
+                let s: i32 = 0
+                for it in items { s += vm.unbox_if_needed(it, 'I').as_int() }
+                return (true, .Some(.Int { v: s }))
+            }
+            if (name == "add" || name == "accept") && args.len() >= 2 {
+                let cur = items
+                cur.push(args[1])
+                vm.heap.set_list_items(sid, move cur)
+                return (true, if name == "add" { .Some(args[0]) } else { .None })
+            }
+            if name == "build" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move items) }))
+            }
+            if name == "flatMap" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items {
+                    let sub = vm.invoke_functional(args[1], "apply", [it])
+                    if sub is .Ref { id: sub_id } && vm.heap.slots[sub_id.to_u64()] is .Obj { obj: so } {
+                        for sit in (so.list_items ?? []) { out.push(sit) }
+                    }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "filter" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items {
+                    if vm.invoke_functional(args[1], "test", [it]).as_int() != 0 { out.push(it) }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "skip" && args.len() >= 2 {
+                let n_raw = args[1].as_long()
+                let n: u64 = if n_raw <= 0i64 { 0 } else if n_raw.to_u64() > items.len() { items.len() } else { n_raw.to_u64() }
+                let out: Vec<vm.runtime.JvmVal> = []
+                for i in n..items.len() { out.push(items[i]) }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "limit" && args.len() >= 2 {
+                let n_raw = args[1].as_long()
+                let n: u64 = if n_raw <= 0i64 { 0 } else if n_raw.to_u64() > items.len() { items.len() } else { n_raw.to_u64() }
+                let out: Vec<vm.runtime.JvmVal> = []
+                for i in 0..n { out.push(items[i]) }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "dropWhile" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                let dropping = true
+                for it in items {
+                    if dropping {
+                        if vm.invoke_functional(args[1], "test", [it]).as_int() == 0 {
+                            dropping = false
+                            out.push(it)
+                        }
+                    } else {
+                        out.push(it)
+                    }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "takeWhile" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items {
+                    if vm.invoke_functional(args[1], "test", [it]).as_int() != 0 {
+                        out.push(it)
+                    } else {
+                        break
+                    }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if name == "peek" && args.len() >= 2 {
+                for it in items { let _ = vm.invoke_functional(args[1], "accept", [it]) }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move items) }))
+            }
+            if name == "sorted" {
+                let has_cmp = args.len() >= 2 && !(args[1] is .Null)
+                let sorted_items = items.clone()
+                for i in 1..sorted_items.len() {
+                    let key = sorted_items[i]
+                    let j = i
+                    while j > 0 {
+                        let prev = sorted_items[j - 1]
+                        let cmp: i32 = if has_cmp {
+                            vm.invoke_functional(args[1], "compare", [prev, key]).as_int()
+                        } else {
+                            if vm.val_to_str(prev) > vm.val_to_str(key) { 1 } else { 0 }
+                        }
+                        if cmp > 0 { sorted_items[j] = prev; j -= 1 } else { break }
+                    }
+                    sorted_items[j] = key
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move sorted_items) }))
+            }
+            if name == "collect" && args.len() >= 2 && args[1] is .Ref { id: cid } {
+                let tag = if vm.heap.slots[cid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "").clone() } else { "" }
+                if tag == "joining" {
+                    let jparts = if vm.heap.slots[cid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                    let delim = if !jparts.is_empty() { vm.val_to_str(jparts[0]) } else { "" }
+                    let pref = if jparts.len() >= 2 { vm.val_to_str(jparts[1]) } else { "" }
+                    let suff = if jparts.len() >= 3 { vm.val_to_str(jparts[2]) } else { "" }
+                    let parts: Vec<str> = []
+                    for it in items { parts.push(vm.val_to_str(it)) }
+                    let res = "${pref}${std.text.join(parts, delim)}${suff}"
+                    return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, res, false) }))
+                }
+                if tag == "toSet" {
+                    let out: Vec<vm.runtime.JvmVal> = []
+                    for it in items {
+                        let dup = for ex in out { if vm.val_equals(ex, it) { break true } } else { false }
+                        if !dup { out.push(it) }
+                    }
+                    let hscid = vm.loader.by_name.lookup("java/util/HashSet") ?? 0
+                    return (true, .Some(.Ref { id: vm.heap.alloc_list(hscid, move out) }))
+                }
+                let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move items) }))
+            }
+            if name == "toList" {
+                let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move items) }))
+            }
+            if name == "toArray" {
+                let aid = if args.len() >= 2 && !(args[1] is .Null) {
+                    let arr_v = vm.invoke_functional(args[1], "apply", [.Int { v: items.len().to_i32() }])
+                    if arr_v is .Ref { id: rid } { rid } else { vm.heap.alloc_array("Ljava/lang/Object;", items.len()) }
+                } else {
+                    vm.heap.alloc_array("Ljava/lang/Object;", items.len())
+                }
+                for i in 0..items.len() { let _ = vm.heap.arr_store(aid, i, items[i]) }
+                return (true, .Some(.Ref { id: aid }))
+            }
+            if name == "count" {
+                return (true, .Some(.Long { v: items.len().to_i64() }))
+            }
+            if name == "findFirst" || name == "findAny" {
+                let ocid = vm.loader.by_name.lookup("java/util/Optional") ?? 0
+                let inner: vm.runtime.JvmVal = if !items.is_empty() { items[0] } else { .Null }
+                return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [inner]) }))
+            }
+            if (name == "max" || name == "min") && args.len() >= 2 {
+                let ocid = vm.loader.by_name.lookup("java/util/Optional") ?? 0
+                if items.is_empty() {
+                    return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Null]) }))
+                }
+                let best = items[0]
+                for i in 1..items.len() {
+                    let c = vm.invoke_functional(args[1], "compare", [items[i], best]).as_int()
+                    if (name == "max" && c > 0) || (name == "min" && c < 0) {
+                        best = items[i]
+                    }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [best]) }))
+            }
+            if name == "reduce" {
+                if args.len() >= 3 {
+                    let acc = args[1]
+                    for it in items { acc = vm.invoke_functional(args[2], "apply", [acc, it]) }
+                    return (true, .Some(acc))
+                }
+                if args.len() == 2 {
+                    let ocid = vm.loader.by_name.lookup("java/util/Optional") ?? 0
+                    if items.is_empty() {
+                        return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Null]) }))
+                    }
+                    let acc = items[0]
+                    for i in 1..items.len() { acc = vm.invoke_functional(args[1], "apply", [acc, items[i]]) }
+                    return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [acc]) }))
+                }
+            }
+            if name == "anyMatch" && args.len() >= 2 {
+                let hit = for it in items {
+                    if vm.invoke_functional(args[1], "test", [it]).as_int() != 0 { break true }
+                } else { false }
+                return (true, .Some(.Int { v: if hit { 1 } else { 0 } }))
+            }
+            if name == "allMatch" && args.len() >= 2 {
+                let ok = for it in items {
+                    if vm.invoke_functional(args[1], "test", [it]).as_int() == 0 { break false }
+                } else { true }
+                return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
+            }
+            if name == "noneMatch" && args.len() >= 2 {
+                let ok = for it in items {
+                    if vm.invoke_functional(args[1], "test", [it]).as_int() != 0 { break false }
+                } else { true }
+                return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
+            }
+            if name == "distinct" {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items {
+                    let dup = for ex in out { if vm.val_equals(ex, it) { break true } } else { false }
+                    if !dup { out.push(it) }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            }
+            if (name == "forEach" || name == "forEachOrdered") && args.len() >= 2 {
+                for it in items { let _ = vm.invoke_functional(args[1], "accept", [it]) }
+                return (true, .None)
+            }
+            if name == "iterator" {
+                let icid = vm.loader.by_name.lookup("java/util/Iterator") ?? 0
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(icid, move items) }))
+            }
+            if name == "spliterator" {
+                let spcid = vm.loader.by_name.lookup("java/util/Spliterator") ?? 0
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(spcid, move items) }))
+            }
+            if name == "onClose" || name == "parallel" || name == "sequential" || name == "unordered" {
+                return (true, .Some(args[0]))
+            }
+            if name == "close" { return (true, .None) }
+        }
         return (true, .Some(.Null))
+    }
+
+    if owner == "java/time/format/DateTimeFormatter" {
+        if name == "ofPattern" && !args.is_empty() {
+            let pat = vm.val_to_str(args[0])
+            let dcid = vm.loader.by_name.lookup("java/time/format/DateTimeFormatter") ?? 0
+            let oid = vm.heap.alloc_object(dcid, [])
+            vm.heap.set_sb_buf(oid, pat)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: dfid } {
+            if name == "withZone" || name == "withLocale" {
+                return (true, .Some(args[0]))
+            }
+            if name == "format" && args.len() >= 2 {
+                let s = vm.val_to_str(args[1])
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, s, false) }))
+            }
+            if name == "toString" {
+                let pat = if vm.heap.slots[dfid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "").clone() } else { "" }
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, pat, false) }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/time/ZoneId" || owner == "java/time/ZoneOffset" {
+        if name == "systemDefault" {
+            let zcid = vm.loader.by_name.lookup("java/time/ZoneId") ?? 0
+            let oid = vm.heap.alloc_object(zcid, [.Int { v: 0 }])
+            vm.heap.set_sb_buf(oid, "UTC")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "of" && !args.is_empty() {
+            let zid = vm.val_to_str(args[0])
+            let zcid = vm.loader.by_name.lookup(owner) ?? 0
+            let oid = vm.heap.alloc_object(zcid, [.Int { v: 0 }])
+            vm.heap.set_sb_buf(oid, zid)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "ofTotalSeconds" && !args.is_empty() {
+            let secs = args[0].as_int()
+            let zcid = vm.loader.by_name.lookup("java/time/ZoneOffset") ?? 0
+            let oid = vm.heap.alloc_object(zcid, [.Int { v: secs }])
+            vm.heap.set_sb_buf(oid, if secs == 0 { "Z" } else { std.text.show(secs) })
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: zid } {
+            let id_str = if vm.heap.slots[zid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "UTC").clone() } else { "UTC" }
+            if name == "getId" || name == "toString" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, id_str, false) }))
+            }
+            if name == "getTotalSeconds" {
+                let s = if vm.heap.slots[zid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_int() } else { 0 } } else { 0 }
+                return (true, .Some(.Int { v: s }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/time/Duration" {
+        let dcid = vm.loader.by_name.lookup("java/time/Duration") ?? 0
+        if (name == "ofNanos" || name == "ofMillis" || name == "ofSeconds" || name == "ofMinutes" || name == "ofHours" || name == "ofDays" || name == "of") && !args.is_empty() {
+            let v = args[0].as_long()
+            let nanos: i64 = if name == "ofNanos" { v }
+                else if name == "ofMillis" { v * 1_000_000i64 }
+                else if name == "ofSeconds" {
+                    let adj = if args.len() >= 2 { args[1].as_long() } else { 0i64 }
+                    v * 1_000_000_000i64 + adj
+                }
+                else if name == "ofMinutes" { v * 60_000_000_000i64 }
+                else if name == "ofHours" { v * 3_600_000_000_000i64 }
+                else if name == "ofDays" { v * 86_400_000_000_000i64 }
+                else { v * 1_000_000i64 }
+            let oid = vm.heap.alloc_object(dcid, [.Long { v: nanos }])
+            vm.heap.set_sb_buf(oid, "PT${nanos / 1_000_000_000i64}S")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "between" && args.len() >= 2 {
+            let a_sec = if args[0] is .Ref { id: id0 } && vm.heap.slots[id0.to_u64()] is .Obj { obj: o0 } { if !o0.fields.is_empty() { o0.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+            let b_sec = if args[1] is .Ref { id: id1 } && vm.heap.slots[id1.to_u64()] is .Obj { obj: o1 } { if !o1.fields.is_empty() { o1.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+            let nanos = (b_sec - a_sec) * 1_000_000_000i64
+            let oid = vm.heap.alloc_object(dcid, [.Long { v: nanos }])
+            vm.heap.set_sb_buf(oid, "PT${b_sec - a_sec}S")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: did } {
+            let nanos = if vm.heap.slots[did.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+            if name == "toNanos" { return (true, .Some(.Long { v: nanos })) }
+            if name == "toMillis" { return (true, .Some(.Long { v: nanos / 1_000_000i64 })) }
+            if name == "toSeconds" || name == "getSeconds" { return (true, .Some(.Long { v: nanos / 1_000_000_000i64 })) }
+            if name == "toMinutes" { return (true, .Some(.Long { v: nanos / 60_000_000_000i64 })) }
+            if name == "toHours" { return (true, .Some(.Long { v: nanos / 3_600_000_000_000i64 })) }
+            if name == "toDays" { return (true, .Some(.Long { v: nanos / 86_400_000_000_000i64 })) }
+            if name == "getNano" {
+                let rem = nanos % 1_000_000_000i64
+                return (true, .Some(.Int { v: (if rem < 0i64 { rem + 1_000_000_000i64 } else { rem }).to_i32() }))
+            }
+            if name == "isZero" { return (true, .Some(.Int { v: if nanos == 0i64 { 1 } else { 0 } })) }
+            if name == "isNegative" { return (true, .Some(.Int { v: if nanos < 0i64 { 1 } else { 0 } })) }
+            if (name == "plus" || name == "minus") && args.len() >= 2 && args[1] is .Ref { id: odid } {
+                let other = if vm.heap.slots[odid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+                let res = if name == "plus" { nanos + other } else { nanos - other }
+                let oid = vm.heap.alloc_object(dcid, [.Long { v: res }])
+                vm.heap.set_sb_buf(oid, "PT${res / 1_000_000_000i64}S")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if name == "multipliedBy" && args.len() >= 2 {
+                let res = nanos * args[1].as_long()
+                let oid = vm.heap.alloc_object(dcid, [.Long { v: res }])
+                vm.heap.set_sb_buf(oid, "PT${res / 1_000_000_000i64}S")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if name == "dividedBy" && args.len() >= 2 {
+                let d = args[1].as_long()
+                if d == 0i64 { vm.throw_named("java/lang/ArithmeticException", "/ by zero"); return (true, .None) }
+                let res = nanos / d
+                let oid = vm.heap.alloc_object(dcid, [.Long { v: res }])
+                vm.heap.set_sb_buf(oid, "PT${res / 1_000_000_000i64}S")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if name == "compareTo" && args.len() >= 2 && args[1] is .Ref { id: odid } {
+                let other = if vm.heap.slots[odid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+                return (true, .Some(.Int { v: if nanos < other { -1 } else if nanos > other { 1 } else { 0 } }))
+            }
+            if name == "equals" && args.len() >= 2 {
+                let eq = if args[1] is .Ref { id: odid } && vm.heap.slots[odid.to_u64()] is .Obj { obj } && vm.loader.classes[obj.class_id.to_u64()].name == "java/time/Duration" {
+                    let other = if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 }
+                    nanos == other
+                } else { false }
+                return (true, .Some(.Int { v: if eq { 1 } else { 0 } }))
+            }
+            if name == "hashCode" {
+                return (true, .Some(.Int { v: (nanos ^ (nanos.to_u64() >> 32).to_i64()).to_i32() }))
+            }
+            if name == "toString" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, "PT${nanos / 1_000_000_000i64}S", false) }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/time/Instant" {
+        if name == "now" {
+            let ms = (std.perf.now_ns() / 1_000_000u64).to_i64()
+            let icid = vm.loader.by_name.lookup("java/time/Instant") ?? 0
+            let oid = vm.heap.alloc_object(icid, [.Long { v: ms / 1000i64 }, .Int { v: ((ms % 1000i64) * 1_000_000i64).to_i32() }])
+            vm.heap.set_sb_buf(oid, "${ms}ms")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "ofEpochMilli" && !args.is_empty() {
+            let ms = args[0].as_long()
+            let icid = vm.loader.by_name.lookup("java/time/Instant") ?? 0
+            let oid = vm.heap.alloc_object(icid, [.Long { v: ms / 1000i64 }, .Int { v: ((ms % 1000i64) * 1_000_000i64).to_i32() }])
+            vm.heap.set_sb_buf(oid, "${ms}ms")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "ofEpochSecond" && !args.is_empty() {
+            let sec = args[0].as_long()
+            let adj = if args.len() >= 2 { args[1].as_long() } else { 0i64 }
+            let icid = vm.loader.by_name.lookup("java/time/Instant") ?? 0
+            let oid = vm.heap.alloc_object(icid, [.Long { v: sec }, .Int { v: adj.to_i32() }])
+            vm.heap.set_sb_buf(oid, "${sec * 1000i64}ms")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: iid } {
+            let sec = if vm.heap.slots[iid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+            let nano = if vm.heap.slots[iid.to_u64()] is .Obj { obj } { if obj.fields.len() >= 2 { obj.fields[1].as_int() } else { 0 } } else { 0 }
+            if name == "getEpochSecond" { return (true, .Some(.Long { v: sec })) }
+            if name == "getNano" { return (true, .Some(.Int { v: nano })) }
+            if name == "toEpochMilli" { return (true, .Some(.Long { v: sec * 1000i64 + (nano.to_i64() / 1_000_000i64) })) }
+            if name == "compareTo" && args.len() >= 2 && args[1] is .Ref { id: oid } {
+                let osec = if vm.heap.slots[oid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+                let onano = if vm.heap.slots[oid.to_u64()] is .Obj { obj } { if obj.fields.len() >= 2 { obj.fields[1].as_int() } else { 0 } } else { 0 }
+                let cmp = if sec < osec { -1 } else if sec > osec { 1 } else if nano < onano { -1 } else if nano > onano { 1 } else { 0 }
+                return (true, .Some(.Int { v: cmp }))
+            }
+            if name == "toString" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, "${sec}s", false) }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/time/ZonedDateTime" || owner == "java/time/OffsetDateTime" || owner == "java/time/LocalDateTime" {
+        let zcid = vm.loader.by_name.lookup(owner) ?? 0
+        if name == "parse" && !args.is_empty() {
+            let text = vm.val_to_str(args[0])
+            let (sec, nano) = parse_iso8601_epoch_sec(text)
+            let oid = vm.heap.alloc_object(zcid, [.Long { v: sec }, .Int { v: nano }])
+            vm.heap.set_sb_buf(oid, text)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "now" {
+            let ms = (std.perf.now_ns() / 1_000_000u64).to_i64()
+            let sec = ms / 1000i64
+            let nano = ((ms % 1000i64) * 1_000_000i64).to_i32()
+            let oid = vm.heap.alloc_object(zcid, [.Long { v: sec }, .Int { v: nano }])
+            vm.heap.set_sb_buf(oid, "1970-01-01T00:00:00Z")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: zid } {
+            let sec = if vm.heap.slots[zid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+            let nano = if vm.heap.slots[zid.to_u64()] is .Obj { obj } { if obj.fields.len() >= 2 { obj.fields[1].as_int() } else { 0 } } else { 0 }
+            if name == "toInstant" {
+                let icid = vm.loader.by_name.lookup("java/time/Instant") ?? 0
+                let oid = vm.heap.alloc_object(icid, [.Long { v: sec }, .Int { v: nano }])
+                vm.heap.set_sb_buf(oid, "${sec * 1000i64 + (nano.to_i64() / 1_000_000i64)}ms")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if name == "toEpochSecond" { return (true, .Some(.Long { v: sec })) }
+            if name == "getNano" { return (true, .Some(.Int { v: nano })) }
+            if name == "compareTo" && args.len() >= 2 && args[1] is .Ref { id: oid } {
+                let osec = if vm.heap.slots[oid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+                let onano = if vm.heap.slots[oid.to_u64()] is .Obj { obj } { if obj.fields.len() >= 2 { obj.fields[1].as_int() } else { 0 } } else { 0 }
+                let cmp = if sec < osec { -1 } else if sec > osec { 1 } else if nano < onano { -1 } else if nano > onano { 1 } else { 0 }
+                return (true, .Some(.Int { v: cmp }))
+            }
+            if name == "equals" && args.len() >= 2 {
+                let eq = if args[1] is .Ref { id: oid } && vm.heap.slots[oid.to_u64()] is .Obj { obj } {
+                    let osec = if !obj.fields.is_empty() { obj.fields[0].as_long() } else { -1i64 }
+                    let onano = if obj.fields.len() >= 2 { obj.fields[1].as_int() } else { -1 }
+                    sec == osec && nano == onano
+                } else { false }
+                return (true, .Some(.Int { v: if eq { 1 } else { 0 } }))
+            }
+            if name == "hashCode" { return (true, .Some(.Int { v: (sec ^ (sec.to_u64() >> 32).to_i64()).to_i32() ^ nano })) }
+            if name == "toString" {
+                let s = if vm.heap.slots[zid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "${sec}s").clone() } else { "${sec}s" }
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, s, false) }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/util/Date" {
+        let dcid = vm.loader.by_name.lookup("java/util/Date") ?? 0
+        if name == "from" && !args.is_empty() && args[0] is .Ref { id: iid } {
+            let sec = if vm.heap.slots[iid.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { obj.fields[0].as_long() } else { 0i64 } } else { 0i64 }
+            let nano = if vm.heap.slots[iid.to_u64()] is .Obj { obj } { if obj.fields.len() >= 2 { obj.fields[1].as_int() } else { 0 } } else { 0 }
+            let ms = sec * 1000i64 + (nano.to_i64() / 1_000_000i64)
+            let oid = vm.heap.alloc_object(dcid, [.Long { v: ms }])
+            vm.heap.set_atomic_val(oid, .Long { v: ms })
+            vm.heap.set_sb_buf(oid, "${ms}ms")
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: did } {
+            if name == "<init>" {
+                let ms = if args.len() >= 2 && desc.starts_with("(J)") {
+                    args[1].as_long()
+                } else {
+                    (std.perf.now_ns() / 1_000_000u64).to_i64()
+                }
+                vm.heap.set_atomic_val(did, .Long { v: ms })
+                vm.heap.set_sb_buf(did, "${ms}ms")
+                return (true, .None)
+            }
+            let ms = if vm.heap.slots[did.to_u64()] is .Obj { obj } {
+                if obj.atomic_val is .Some(av) { av.as_long() }
+                else if !obj.fields.is_empty() { obj.fields[0].as_long() }
+                else { 0i64 }
+            } else { 0i64 }
+            if name == "getTime" { return (true, .Some(.Long { v: ms })) }
+            if name == "setTime" && args.len() >= 2 {
+                let nms = args[1].as_long()
+                vm.heap.set_atomic_val(did, .Long { v: nms })
+                vm.heap.set_sb_buf(did, "${nms}ms")
+                return (true, .None)
+            }
+            if name == "toInstant" {
+                let icid = vm.loader.by_name.lookup("java/time/Instant") ?? 0
+                let oid = vm.heap.alloc_object(icid, [.Long { v: ms / 1000i64 }, .Int { v: ((ms % 1000i64) * 1_000_000i64).to_i32() }])
+                vm.heap.set_sb_buf(oid, "${ms}ms")
+                return (true, .Some(.Ref { id: oid }))
+            }
+            if (name == "before" || name == "after" || name == "compareTo") && args.len() >= 2 && args[1] is .Ref { id: oid } {
+                let oms = if vm.heap.slots[oid.to_u64()] is .Obj { obj } {
+                    if obj.atomic_val is .Some(av) { av.as_long() }
+                    else if !obj.fields.is_empty() { obj.fields[0].as_long() }
+                    else { 0i64 }
+                } else { 0i64 }
+                if name == "before" { return (true, .Some(.Int { v: if ms < oms { 1 } else { 0 } })) }
+                if name == "after" { return (true, .Some(.Int { v: if ms > oms { 1 } else { 0 } })) }
+                return (true, .Some(.Int { v: if ms < oms { -1 } else if ms > oms { 1 } else { 0 } }))
+            }
+            if name == "equals" && args.len() >= 2 {
+                let eq = if args[1] is .Ref { id: oid } && vm.heap.slots[oid.to_u64()] is .Obj { obj } && vm.loader.classes[obj.class_id.to_u64()].name == "java/util/Date" {
+                    let oms = if obj.atomic_val is .Some(av) { av.as_long() } else if !obj.fields.is_empty() { obj.fields[0].as_long() } else { -1i64 }
+                    ms == oms
+                } else { false }
+                return (true, .Some(.Int { v: if eq { 1 } else { 0 } }))
+            }
+            if name == "hashCode" { return (true, .Some(.Int { v: (ms ^ (ms.to_u64() >> 32).to_i64()).to_i32() })) }
+            if name == "toString" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, "${ms}ms", false) }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/util/concurrent/locks/ReentrantLock" || owner == "java/util/concurrent/locks/Lock" || owner == "java/util/concurrent/locks/ReentrantReadWriteLock$$ReadLock" || owner == "java/util/concurrent/locks/ReentrantReadWriteLock$$WriteLock" {
+        if name == "<init>" { return (true, .None) }
+        if !args.is_empty() && args[0] is .Ref { id: lid } {
+            let cur_tid = vm.threads[vm.cur_thread_idx].id
+            if name == "lock" || name == "lockInterruptibly" {
+                let _ = vm.heap.try_acquire_monitor(lid, cur_tid)
+                return (true, .None)
+            }
+            if name == "tryLock" {
+                let ok = vm.heap.try_acquire_monitor(lid, cur_tid)
+                return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
+            }
+            if name == "unlock" {
+                vm.heap.release_monitor(lid, cur_tid)
+                return (true, .None)
+            }
+            if name == "isLocked" {
+                let locked = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { obj.monitor_depth > 0 } else { false }
+                return (true, .Some(.Int { v: if locked { 1 } else { 0 } }))
+            }
+            if name == "isHeldByCurrentThread" {
+                let held = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { obj.monitor_depth > 0 && obj.monitor_owner == cur_tid } else { false }
+                return (true, .Some(.Int { v: if held { 1 } else { 0 } }))
+            }
+        }
+        return (true, .None)
+    }
+
+    if owner == "java/util/concurrent/locks/ReentrantReadWriteLock" || owner == "java/util/concurrent/locks/ReadWriteLock" {
+        if name == "<init>" && !args.is_empty() && args[0] is .Ref { id: rwid } {
+            let lcid = vm.loader.by_name.lookup("java/util/concurrent/locks/ReentrantLock") ?? 0
+            let inner = vm.heap.alloc_object(lcid, [])
+            vm.heap.set_atomic_val(rwid, .Ref { id: inner })
+            return (true, .None)
+        }
+        if (name == "readLock" || name == "writeLock") && !args.is_empty() && args[0] is .Ref { id: rwid } {
+            let existing: Option<vm.runtime.JvmVal> = if vm.heap.slots[rwid.to_u64()] is .Obj { obj } { obj.atomic_val } else { .None }
+            if existing is .Some(ev) && ev is .Ref { .. } {
+                return (true, .Some(ev))
+            }
+            let lcid = vm.loader.by_name.lookup("java/util/concurrent/locks/ReentrantLock") ?? 0
+            let inner = vm.heap.alloc_object(lcid, [])
+            vm.heap.set_atomic_val(rwid, .Ref { id: inner })
+            return (true, .Some(.Ref { id: inner }))
+        }
+        return (true, .None)
+    }
+
+    if owner == "java/util/stream/StreamSupport" {
+        if name == "stream" && !args.is_empty() {
+            let items = if args[0] is .Ref { id: sid } && vm.heap.slots[sid.to_u64()] is .Obj { obj } {
+                (obj.list_items ?? []).clone()
+            } else { [] }
+            let scid = vm.loader.by_name.lookup("java/util/stream/Stream") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move items) }))
+        }
+    }
+
+    if owner == "java/util/Spliterators" {
+        let spcid = vm.loader.by_name.lookup("java/util/Spliterator") ?? 0
+        if name == "emptySpliterator" {
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(spcid, []) }))
+        }
+        if (name == "spliterator" || name == "spliteratorUnknownSize") && !args.is_empty() {
+            let items = if args[0] is .Ref { id: src_id } {
+                if vm.heap.slots[src_id.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() }
+                else if vm.heap.slots[src_id.to_u64()] is .Arr { .. } { read_ref_array_val(vm, args[0]) }
+                else { [] }
+            } else { [] }
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(spcid, move items) }))
+        }
     }
 
     if owner == "java/util/Locale" && !args.is_empty() && args[0] is .Ref { id: lid } {
@@ -2369,15 +3593,175 @@ pub fn Vm.exec_native_util(
 
     if owner == "java/io/File" && !args.is_empty() && args[0] is .Ref { id: fid } {
         if name == "<init>" && args.len() >= 2 {
-            vm.heap.set_file_path(fid, vm.val_to_str(args[1]))
+            let p = if args.len() >= 3 {
+                let parent = path_arg_str(vm, args[1])
+                let child = vm.val_to_str(args[2])
+                if parent.is_empty() { child } else { std.path.join(parent, child) }
+            } else {
+                path_arg_str(vm, args[1])
+            }
+            vm.heap.set_file_path(fid, p)
             return (true, .None)
         }
         let p = if vm.heap.slots[fid.to_u64()] is .Obj { obj } { (obj.file_path ?? "").clone() } else { "" }
+        let abs_p = if p.contains(":\\") || p.contains(":/") || p.starts_with("\\") || p.starts_with("/") {
+            norm_win_path(p)
+        } else {
+            let cwd = vm.sys_props.lookup("user.dir") ?? "."
+            norm_win_path(if p.is_empty() || p == "." { cwd } else { std.path.join(cwd, p) })
+        }
         if name == "getPath" || name == "toString" { return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, p, false) })) }
+        if name == "getAbsolutePath" || name == "getCanonicalPath" {
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, abs_p, false) }))
+        }
+        if name == "getAbsoluteFile" || name == "getCanonicalFile" {
+            let fcid = vm.loader.by_name.lookup("java/io/File") ?? 0
+            let oid = vm.heap.alloc_object(fcid, [])
+            vm.heap.set_file_path(oid, abs_p)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "getName" {
+            let np = norm_win_path(p)
+            let cut: u64 = 0
+            for k in 0..np.len() { if np.byte(k) == '\\' || np.byte(k) == '/' { cut = k + 1 } }
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, np[cut..np.len()].clone(), false) }))
+        }
+        if name == "getParent" {
+            let np = norm_win_path(p)
+            let cut: i64 = -1
+            for k in 0..np.len() { if np.byte(k) == '\\' || np.byte(k) == '/' { cut = k.to_i64() } }
+            if cut <= 0 { return (true, .Some(.Null)) }
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, np[0..cut.to_u64()].clone(), false) }))
+        }
+        if name == "getParentFile" {
+            let np = norm_win_path(p)
+            let cut: i64 = -1
+            for k in 0..np.len() { if np.byte(k) == '\\' || np.byte(k) == '/' { cut = k.to_i64() } }
+            if cut <= 0 { return (true, .Some(.Null)) }
+            let fcid = vm.loader.by_name.lookup("java/io/File") ?? 0
+            let oid = vm.heap.alloc_object(fcid, [])
+            vm.heap.set_file_path(oid, np[0..cut.to_u64()].clone())
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "toPath" {
+            let pcid = vm.loader.by_name.lookup("java/nio/file/Path") ?? 0
+            let oid = vm.heap.alloc_object(pcid, [])
+            vm.heap.set_file_path(oid, p)
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if name == "toURI" {
+            let ucid = vm.loader.by_name.lookup("java/net/URI") ?? 0
+            let oid = vm.heap.alloc_object(ucid, [])
+            vm.heap.set_file_path(oid, "file:///${abs_p.replace("\\", "/")}")
+            return (true, .Some(.Ref { id: oid }))
+        }
         if name == "exists" {
-            let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            let ex = std.sys.Fs.exists(abs_p) catch { std.sys.IoError { .. } => false }
             return (true, .Some(.Int { v: if ex { 1 } else { 0 } }))
         }
+        if name == "isDirectory" {
+            let ok = try { let m = std.sys.Fs.stat(abs_p)?; m.kind is .Dir } catch { std.sys.IoError { .. } => false }
+            return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
+        }
+        if name == "isFile" {
+            let ok = try { let m = std.sys.Fs.stat(abs_p)?; m.kind is .File } catch { std.sys.IoError { .. } => false }
+            return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
+        }
+        if name == "length" {
+            let ln = try { let m = std.sys.Fs.stat(abs_p)?; m.len.to_i64() } catch { std.sys.IoError { .. } => 0i64 }
+            return (true, .Some(.Long { v: ln }))
+        }
+        if name == "mkdir" || name == "mkdirs" {
+            let ok = try { std.sys.Fs.make_dir_all(abs_p)?; true } catch { std.sys.IoError { .. } => false }
+            return (true, .Some(.Int { v: if ok { 1 } else { 0 } }))
+        }
+        if name == "listFiles" {
+            let fcid = vm.loader.by_name.lookup("java/io/File") ?? 0
+            let ents_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(abs_p)?) } catch { std.sys.IoError { .. } => .None }
+            let items: Vec<vm.runtime.JvmVal> = []
+            if ents_opt is .Some(ents) {
+                for e in ents {
+                    let oid = vm.heap.alloc_object(fcid, [])
+                    vm.heap.set_file_path(oid, std.path.join(abs_p, e.name))
+                    items.push(.Ref { id: oid })
+                }
+            }
+            let aid = vm.heap.alloc_array("Ljava/io/File;", items.len())
+            for i in 0..items.len() { let _ = vm.heap.arr_store(aid, i, items[i]) }
+            return (true, .Some(.Ref { id: aid }))
+        }
+        if name == "compareTo" && args.len() >= 2 {
+            return (true, .Some(.Int { v: lex_cmp_str(abs_p, path_arg_str(vm, args[1])) }))
+        }
+    }
+
+    if owner == "java/nio/file/FileStore" {
+        if name == "getTotalSpace" { return (true, .Some(.Long { v: 107374182400i64 })) }
+        if name == "getUsableSpace" || name == "getUnallocatedSpace" { return (true, .Some(.Long { v: 53687091200i64 })) }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/nio/file/spi/FileSystemProvider" {
+        let p_cid = vm.loader.by_name.lookup("java/nio/file/spi/FileSystemProvider") ?? 0
+        if name == "installedProviders" {
+            let f_id = vm.heap.alloc_object(p_cid, [])
+            vm.heap.set_sb_buf(f_id, "file")
+            let j_id = vm.heap.alloc_object(p_cid, [])
+            vm.heap.set_sb_buf(j_id, "jar")
+            let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, [.Ref { id: f_id }, .Ref { id: j_id }]) }))
+        }
+        if name == "getScheme" && !args.is_empty() && args[0] is .Ref { id: pid } {
+            let sch = if vm.heap.slots[pid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "file").clone() } else { "file" }
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, sch, false) }))
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/text/BreakIterator" {
+        if name == "getLineInstance" || name == "getWordInstance" || name == "getCharacterInstance" || name == "getSentenceInstance" {
+            let bcid = vm.loader.by_name.lookup("java/text/BreakIterator") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(bcid, []) }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: bid } {
+            if name == "setText" && args.len() >= 2 {
+                let txt = vm.val_to_str(args[1])
+                let slot = std.Vec.replace(mut vm.heap.slots, bid.to_u64(), .Free) ?? .Free
+                if slot is .Obj { obj } {
+                    let mo = obj
+                    mo.sb_buf = .Some(move txt)
+                    mo.iter_idx = 0
+                    vm.heap.slots[bid.to_u64()] = .Obj { obj: move mo }
+                }
+                return (true, .None)
+            }
+            if name == "first" {
+                let slot = std.Vec.replace(mut vm.heap.slots, bid.to_u64(), .Free) ?? .Free
+                if slot is .Obj { obj } {
+                    let mo = obj
+                    mo.iter_idx = 0
+                    vm.heap.slots[bid.to_u64()] = .Obj { obj: move mo }
+                }
+                return (true, .Some(.Int { v: 0 }))
+            }
+            if name == "next" {
+                let ret_pos: i32 = -1
+                let slot = std.Vec.replace(mut vm.heap.slots, bid.to_u64(), .Free) ?? .Free
+                if slot is .Obj { obj } {
+                    let mo = obj
+                    let s = (mo.sb_buf ?? "").clone()
+                    if mo.iter_idx < s.len() {
+                        let k = mo.iter_idx + 1
+                        while k < s.len() && s.byte(k - 1) != ' ' && s.byte(k - 1) != '\n' { k += 1 }
+                        mo.iter_idx = k
+                        ret_pos = k.to_i32()
+                    }
+                    vm.heap.slots[bid.to_u64()] = .Obj { obj: move mo }
+                }
+                return (true, .Some(.Int { v: ret_pos }))
+            }
+        }
+        return (true, .Some(.Int { v: -1 }))
     }
 
     (false, .None)

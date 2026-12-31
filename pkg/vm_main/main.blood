@@ -1,6 +1,6 @@
 namespace vm.main
 
-pub const VM_VERSION_STRING: str = "blood26java 26.3.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
+pub const VM_VERSION_STRING: str = "blood26java 26.4.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
 
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')

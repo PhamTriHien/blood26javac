@@ -268,3 +268,113 @@ test "blood26java supports arbitrary-precision BigInteger, StringWriter/PrintWri
         }
     }
 }
+
+test "blood26java executes Waves 9-12: env/time/ZonedDateTime/Date, locks/ThreadLocal, StackWalker, Streams, Deque, Comparable, AtomicReferenceArray, and reflection" {
+    provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } {
+            let src = """
+                import java.time.Duration;
+                import java.time.Instant;
+                import java.time.ZonedDateTime;
+                import java.util.ArrayDeque;
+                import java.util.Arrays;
+                import java.util.Comparator;
+                import java.util.Date;
+                import java.util.List;
+                import java.util.concurrent.CompletableFuture;
+                import java.util.concurrent.atomic.AtomicReferenceArray;
+                import java.util.concurrent.locks.ReentrantLock;
+                import java.util.stream.Collectors;
+                import java.util.stream.Stream;
+
+                interface TextOp {
+                    String run(String x);
+                }
+
+                class BaseBox {
+                    int count;
+                    public String toString() { return "box#" + count; }
+                }
+
+                class SubBox extends BaseBox {}
+
+                public class Wave9EnvTimeStackStreamVm {
+                    public static void main(String[] args) throws Exception {
+                        long nanos = Duration.ofSeconds(3L).toNanos();
+                        Instant inst = ZonedDateTime.parse("2026-12-17T14:34:37+00:00").toInstant();
+                        long epochMs = Date.from(inst).getTime();
+
+                        ReentrantLock lock = new ReentrantLock();
+                        lock.lock();
+                        boolean held = lock.isHeldByCurrentThread();
+                        lock.unlock();
+                        boolean lockOk = held && !lock.isLocked();
+
+                        ThreadLocal<String> tl = ThreadLocal.withInitial(() -> "init");
+                        String tlVal = (String) tl.get();
+
+                        AtomicReferenceArray<String> ara = new AtomicReferenceArray<>(2);
+                        ara.set(0, "a");
+                        boolean casOk = ara.compareAndSet(0, "a", "Z") && "Z".equals(ara.get(0));
+
+                        String caller = (String) StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+                            .walk((Stream<StackWalker.StackFrame> s) -> {
+                                StackWalker.StackFrame f = (StackWalker.StackFrame) s.findFirst().orElse(null);
+                                return f != null ? f.getClassName() : "none";
+                            });
+
+                        String joined = (String) Arrays.stream(new String[]{"c", "a", "b", "d"})
+                            .skip(1L)
+                            .limit(2L)
+                            .collect(Collectors.joining(","));
+                        String mx = (String) Arrays.stream(new String[]{"x", "zzz", "yy"})
+                            .max(Comparator.comparingInt((String s) -> s.length()))
+                            .orElse("");
+
+                        String cf = (String) CompletableFuture.completedFuture("ok")
+                            .thenApply((String s) -> s + "!")
+                            .join();
+
+                        ArrayDeque<String> dq = new ArrayDeque<>();
+                        dq.push("1");
+                        dq.push("2");
+                        String lifo = (String) dq.pop();
+                        dq.addLast("3");
+                        String tail = dq.peekLast() + "/" + dq.removeLast() + "/" + dq.removeLast();
+
+                        Comparable<String> cs = "pack_version";
+                        boolean cmpOk = cs.compareTo("id") > 0 && Integer.valueOf(10).compareTo(Integer.valueOf(2)) > 0;
+
+                        TextOp op = (String x) -> x + "+sam";
+                        boolean samOk = (op instanceof TextOp) && "hi+sam".equals(op.run("hi"));
+
+                        boolean assignOk = BaseBox.class.isAssignableFrom(SubBox.class) && Character.isLetterOrDigit('9');
+                        int fmod = BaseBox.class.getDeclaredField("count").getType().getModifiers();
+                        int reflInt = ((Integer) Integer.class.getMethod("valueOf", new Class<?>[]{String.class}).invoke(null, new Object[]{"42"})).intValue();
+                        BaseBox bx = new BaseBox();
+                        bx.count = 7;
+                        String vo = String.valueOf((Object) bx);
+
+                        String guardHit = "no";
+                        Object[] rawItems = new Object[]{"skip", Arrays.asList(new Object[]{"FLOW26"})};
+                        for (Object rawItem : rawItems) {
+                            if (!(rawItem instanceof List<?> xs) || xs.size() != 1 || !(xs.get(0) instanceof String gs)) {
+                                continue;
+                            }
+                            guardHit = gs.toLowerCase();
+                        }
+
+                        System.out.println(
+                            nanos + ":" + epochMs + ":" + lockOk + ":" + tlVal + ":" + casOk + ":" + caller
+                            + ":" + joined + ":" + mx + ":" + cf + ":" + lifo + ":" + tail
+                            + ":" + cmpOk + ":" + samOk + ":" + assignOk + ":" + (fmod != 0) + ":" + reflInt + ":" + vo + ":" + guardHit
+                        );
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "Wave9EnvTimeStackStreamVm", 4096, true)
+            assert res.exit_code == 0
+            assert res.stdout == "3000000000:1797518077000:true:init:true:Wave9EnvTimeStackStreamVm:a,b:zzz:ok!:2:3/3/1:true:true:true:true:42:box#7:flow26\n"
+        }
+    }
+}

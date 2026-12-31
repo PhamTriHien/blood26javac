@@ -1,6 +1,6 @@
 Package {
     name: "vm.main"
-    version: "26.3.0"
+    version: "26.4.0"
     entry: "vm.main.main"
     deps: [
         Dep { name: "javac.util" }

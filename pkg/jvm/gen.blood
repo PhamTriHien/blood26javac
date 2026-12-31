@@ -51,6 +51,55 @@ priv fn MethodCtx.pop_scope(mut ctx: MethodCtx, mut cb: Code) {
     for lv in popped { cb.clear_local(lv.slot, lv.ty.slot_size() == 2) }
 }
 
+priv fn MethodCtx.pop_scope_promoting(mut ctx: MethodCtx, promote_names: Vec<str>, mut cb: Code) {
+    let popped = ctx.scopes.pop() ?? []
+    for lv in popped {
+        let keep = !lv.is_unnamed && promote_names.contains(lv.name) && !ctx.scopes.is_empty()
+        if keep {
+            let parent = ctx.scopes.len() - 1
+            ctx.scopes[parent].push(lv.clone())
+        } else {
+            cb.clear_local(lv.slot, lv.ty.slot_size() == 2)
+        }
+    }
+}
+
+priv fn stmt_terminates_abruptly_g(sid: javac.tree.StmtId, pool: javac.tree.AstPool) -> bool {
+    match pool.stmts[sid.raw.to_u64()].kind {
+        .Return { .. } | .Throw { .. } | .Break { .. } | .Continue { .. } => true
+        .Block { stmts } => !stmts.is_empty() && stmt_terminates_abruptly_g(stmts[stmts.len() - 1], pool)
+        .If { then_branch, else_branch: .Some(eb), .. } => stmt_terminates_abruptly_g(then_branch, pool) && stmt_terminates_abruptly_g(eb, pool)
+        _ => false
+    }
+}
+
+priv fn collect_true_pattern_names_g(eid: javac.tree.ExprId, pool: javac.tree.AstPool, mut out: Vec<str>) {
+    match pool.exprs[eid.raw.to_u64()].kind {
+        .Paren { inner } => collect_true_pattern_names_g(inner, pool, mut out)
+        .InstanceOf { binding: .Some(bn), is_unnamed, .. } => {
+            if !is_unnamed { out.push(bn.clone()) }
+        }
+        .Unary { op: .LogNot, expr } => collect_false_pattern_names_g(expr, pool, mut out)
+        .Binary { op: .LogAnd, left, right } => {
+            collect_true_pattern_names_g(left, pool, mut out)
+            collect_true_pattern_names_g(right, pool, mut out)
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_false_pattern_names_g(eid: javac.tree.ExprId, pool: javac.tree.AstPool, mut out: Vec<str>) {
+    match pool.exprs[eid.raw.to_u64()].kind {
+        .Paren { inner } => collect_false_pattern_names_g(inner, pool, mut out)
+        .Unary { op: .LogNot, expr } => collect_true_pattern_names_g(expr, pool, mut out)
+        .Binary { op: .LogOr, left, right } => {
+            collect_false_pattern_names_g(left, pool, mut out)
+            collect_false_pattern_names_g(right, pool, mut out)
+        }
+        _ => ()
+    }
+}
+
 priv fn MethodCtx.alloc_temp(mut ctx: MethodCtx, ty: javac.code.SemType) -> u16 {
     let s = ctx.next_slot
     ctx.next_slot += ty.slot_size()
@@ -1943,7 +1992,19 @@ priv fn emit_stmt(sid: javac.tree.StmtId, pool: javac.tree.AstPool, prog: javac.
                 emit_stmt(then_branch, pool, prog, lmap, mut ctx, mut cb, mut cp)
                 cb.mark_label(end_lbl)
             }
-            ctx.pop_scope(mut cb)
+            let promote: Vec<str> = []
+            let then_abrupt = stmt_terminates_abruptly_g(then_branch, pool)
+            if else_branch is .Some(eb) {
+                let else_abrupt = stmt_terminates_abruptly_g(eb, pool)
+                if else_abrupt && !then_abrupt {
+                    collect_true_pattern_names_g(cond, pool, mut promote)
+                } else if then_abrupt && !else_abrupt {
+                    collect_false_pattern_names_g(cond, pool, mut promote)
+                }
+            } else if then_abrupt {
+                collect_false_pattern_names_g(cond, pool, mut promote)
+            }
+            ctx.pop_scope_promoting(promote, mut cb)
         }
         .While { cond, body } => {
             let lbl_name = ctx.pending_label.clone(); ctx.pending_label = .None

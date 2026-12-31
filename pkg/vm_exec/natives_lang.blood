@@ -97,6 +97,47 @@ priv fn clz_u32(v: u32) -> i32 {
     n
 }
 
+priv fn desc_to_class_internal(d: str) -> str {
+    if d == "I" { return "int" }
+    if d == "J" { return "long" }
+    if d == "F" { return "float" }
+    if d == "D" { return "double" }
+    if d == "Z" { return "boolean" }
+    if d == "B" { return "byte" }
+    if d == "S" { return "short" }
+    if d == "C" { return "char" }
+    if d == "V" { return "void" }
+    if d.starts_with("L") && d.ends_with(";") && d.len() >= 3 {
+        return d[1 .. d.len() - 1].clone()
+    }
+    d.clone()
+}
+
+priv fn parse_method_param_internals(desc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i < desc.len() && desc.byte(i) != ')' {
+        let st = i
+        let b = desc.byte(i)
+        if b == '[' {
+            while i < desc.len() && desc.byte(i) == '[' { i += 1 }
+            if i < desc.len() && desc.byte(i) == 'L' {
+                while i < desc.len() && desc.byte(i) != ';' { i += 1 }
+            }
+            i += 1
+            out.push(desc[st..i].clone())
+        } else if b == 'L' {
+            while i < desc.len() && desc.byte(i) != ';' { i += 1 }
+            i += 1
+            out.push(desc_to_class_internal(desc[st..i].clone()))
+        } else {
+            i += 1
+            out.push(desc_to_class_internal(desc[st..i].clone()))
+        }
+    }
+    out
+}
+
 pub fn format_java_string(mut vm: Vm, fmt: str, varargs: Vec<vm.runtime.JvmVal>) -> str {
     let out = std.bytes.Bytes.new()
     let ai: u64 = 0
@@ -380,6 +421,33 @@ pub fn Vm.exec_native_lang(
                 vm.heap.set_sb_buf(oid, pkg)
                 return (true, .Some(.Ref { id: oid }))
             }
+            if (name == "getResource" || name == "getResourceAsStream") && args.len() >= 2 {
+                if args[1] is .Null {
+                    vm.throw_named("java/lang/NullPointerException", "name")
+                    return (true, .None)
+                }
+                let raw_r = vm.val_to_str(args[1])
+                let rpath = if raw_r.starts_with("/") {
+                    raw_r[1..raw_r.len()].clone()
+                } else {
+                    let slash: i64 = -1
+                    for i in 0..cn.len() { if cn.byte(i) == '/' { slash = i.to_i64() } }
+                    if slash >= 0 { "${cn[0..slash.to_u64()]}/${raw_r}" } else { raw_r }
+                }
+                let found = vm.loader.find_all_resources(rpath)
+                if !found.is_empty() {
+                    if name == "getResource" {
+                        let u_str = found[0].0.clone()
+                        return (true, .Some(.Ref { id: make_url_obj(mut vm, u_str) }))
+                    } else {
+                        let b_cid = vm.loader.by_name.lookup("java/io/ByteArrayInputStream") ?? 0
+                        let b_oid = vm.heap.alloc_object(b_cid, [])
+                        vm.heap.set_io_state(b_oid, found[0].1.clone(), 0)
+                        return (true, .Some(.Ref { id: b_oid }))
+                    }
+                }
+                return (true, .Some(.Null))
+            }
             if name == "isArray" {
                 return (true, .Some(.Int { v: if cn.starts_with("[") { 1 } else { 0 } }))
             }
@@ -388,11 +456,17 @@ pub fn Vm.exec_native_lang(
                 return (true, .Some(.Int { v: if isp { 1 } else { 0 } }))
             }
             if name == "isInterface" {
+                if !cn.starts_with("[") { let _ = vm.loader.load_class(cn) }
                 let is_i = if vm.loader.by_name.lookup(cn) is .Some(cid) { (vm.loader.classes[cid.to_u64()].access_flags & 0x0200u16) != 0 } else { false }
                 return (true, .Some(.Int { v: if is_i { 1 } else { 0 } }))
             }
             if name == "isEnum" {
+                if !cn.starts_with("[") { let _ = vm.loader.load_class(cn) }
                 return (true, .Some(.Int { v: if vm.loader.is_assignable_to(cn, "java/lang/Enum") && cn != "java/lang/Enum" { 1 } else { 0 } }))
+            }
+            if name == "isRecord" {
+                if !cn.starts_with("[") { let _ = vm.loader.load_class(cn) }
+                return (true, .Some(.Int { v: if vm.loader.is_assignable_to(cn, "java/lang/Record") && cn != "java/lang/Record" { 1 } else { 0 } }))
             }
             if name == "getEnumConstants" {
                 if vm.loader.load_class(cn) is .Some(cid) && vm.loader.is_assignable_to(cn, "java/lang/Enum") {
@@ -412,11 +486,10 @@ pub fn Vm.exec_native_lang(
                 }
                 return (true, .Some(.Null))
             }
-            if name == "isRecord" {
-                return (true, .Some(.Int { v: if vm.loader.is_assignable_to(cn, "java/lang/Record") && cn != "java/lang/Record" { 1 } else { 0 } }))
-            }
             if name == "isAssignableFrom" && args.len() >= 2 && args[1] is .Ref { id: oid } {
                 let other_cn = if vm.heap.slots[oid.to_u64()] is .Obj { obj } { (obj.class_name_val ?? "").clone() } else { "" }
+                if !cn.starts_with("[") { let _ = vm.loader.load_class(cn) }
+                if !other_cn.starts_with("[") && !other_cn.is_empty() { let _ = vm.loader.load_class(other_cn) }
                 return (true, .Some(.Int { v: if vm.loader.is_assignable_to(other_cn, cn) { 1 } else { 0 } }))
             }
             if name == "isInstance" && args.len() >= 2 {
@@ -426,20 +499,42 @@ pub fn Vm.exec_native_lang(
                         .Arr { arr } => "[${arr.elem_desc}"
                         .Free => "java/lang/Object"
                     }
+                    if !cn.starts_with("[") { let _ = vm.loader.load_class(cn) }
                     return (true, .Some(.Int { v: if vm.loader.is_assignable_to(act, cn) { 1 } else { 0 } }))
                 }
                 return (true, .Some(.Int { v: 0 }))
             }
-            if name == "getSuperclass" {
+            if name == "cast" && args.len() >= 2 {
+                if args[1] is .Null { return (true, .Some(.Null)) }
+                if args[1] is .Ref { id: oid } {
+                    let act = match vm.heap.slots[oid.to_u64()] {
+                        .Obj { obj } => vm.loader.classes[obj.class_id.to_u64()].name.clone()
+                        .Arr { arr } => "[${arr.elem_desc}"
+                        .Free => "java/lang/Object"
+                    }
+                    if !cn.starts_with("[") { let _ = vm.loader.load_class(cn) }
+                    if vm.loader.is_assignable_to(act, cn) { return (true, .Some(args[1])) }
+                    vm.throw_named("java/lang/ClassCastException", "$act cannot be cast to $cn")
+                    return (true, .None)
+                }
+                return (true, .Some(args[1]))
+            }
+            if name == "getSuperclass" || name == "getGenericSuperclass" {
+                if cn.starts_with("[") {
+                    return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, "java/lang/Object") }))
+                }
                 if vm.loader.load_class(cn) is .Some(cid) {
-                    let sup = vm.loader.classes[cid.to_u64()].super_name.clone()
-                    if !sup.is_empty() {
-                        return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, sup) }))
+                    let cls = vm.loader.classes[cid.to_u64()]
+                    if (cls.access_flags & 0x0200u16) == 0 {
+                        let sup = cls.super_name.clone()
+                        if !sup.is_empty() {
+                            return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, sup) }))
+                        }
                     }
                 }
                 return (true, .Some(.Null))
             }
-            if name == "getInterfaces" {
+            if name == "getInterfaces" || name == "getGenericInterfaces" {
                 let items: Vec<vm.runtime.JvmVal> = []
                 if vm.loader.load_class(cn) is .Some(cid) {
                     let ifcs = vm.loader.classes[cid.to_u64()].interfaces.clone()
@@ -447,9 +542,52 @@ pub fn Vm.exec_native_lang(
                         items.push(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, ifc) })
                     }
                 }
-                let aid = vm.heap.alloc_array("Ljava/lang/Class;", items.len())
+                let elem_d = if name == "getGenericInterfaces" { "Ljava/lang/reflect/Type;" } else { "Ljava/lang/Class;" }
+                let aid = vm.heap.alloc_array(elem_d, items.len())
                 for i in 0..items.len() { let _ = vm.heap.arr_store(aid, i, items[i]) }
                 return (true, .Some(.Ref { id: aid }))
+            }
+            if name == "getModifiers" {
+                let mods: i32 = if cn.starts_with("[") || cn == "int" || cn == "long" || cn == "double" || cn == "float" || cn == "boolean" || cn == "byte" || cn == "short" || cn == "char" || cn == "void" {
+                    0x0411
+                } else if vm.loader.load_class(cn) is .Some(cid) {
+                    (vm.loader.classes[cid.to_u64()].access_flags & 0xFDDFu16).to_i32()
+                } else { 0x0001 }
+                return (true, .Some(.Int { v: mods }))
+            }
+            if name == "getComponentType" {
+                if cn.starts_with("[") && cn.len() >= 2 {
+                    let comp = desc_to_class_internal(cn[1..cn.len()].clone())
+                    return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, comp) }))
+                }
+                return (true, .Some(.Null))
+            }
+            if name == "getTypeParameters" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_array("Ljava/lang/reflect/TypeVariable;", 0) }))
+            }
+            if name == "getDeclaringClass" || name == "getEnclosingClass" {
+                let dollar: i64 = -1
+                for i in 0..cn.len() { if cn.byte(i) == '$' { dollar = i.to_i64() } }
+                if dollar > 0 {
+                    let outer = cn[0..dollar.to_u64()].clone()
+                    return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, outer) }))
+                }
+                return (true, .Some(.Null))
+            }
+            if name == "isAnonymousClass" || name == "isMemberClass" || name == "isLocalClass" {
+                if name == "isLocalClass" { return (true, .Some(.Int { v: 0 })) }
+                let dollar: i64 = -1
+                for i in 0..cn.len() { if cn.byte(i) == '$' { dollar = i.to_i64() } }
+                if dollar <= 0 || (dollar.to_u64() + 1) >= cn.len() {
+                    return (true, .Some(.Int { v: 0 }))
+                }
+                let tail_start = dollar.to_u64() + 1
+                let all_digits = for k in tail_start..cn.len() {
+                    let b = cn.byte(k)
+                    if b < '0' || b > '9' { break false }
+                } else { true }
+                let res = if name == "isAnonymousClass" { all_digits } else { !all_digits }
+                return (true, .Some(.Int { v: if res { 1 } else { 0 } }))
             }
             if name == "desiredAssertionStatus" {
                 return (true, .Some(.Int { v: if vm.assertions_enabled { 1 } else { 0 } }))
@@ -465,16 +603,6 @@ pub fn Vm.exec_native_lang(
                 let oid = vm.heap.alloc_object(pd_cid, [])
                 vm.heap.set_file_path(oid, move origin)
                 return (true, .Some(.Ref { id: oid }))
-            }
-            if name == "getResourceAsStream" && args.len() >= 2 {
-                let rpath = vm.val_to_str(args[1])
-                if vm.loader.find_resource_bytes(rpath) is .Some(bytes) {
-                    let is_cid = vm.loader.by_name.lookup("java/io/ByteArrayInputStream") ?? 0
-                    let oid = vm.heap.alloc_object(is_cid, [])
-                    vm.heap.set_io_state(oid, move bytes, 0)
-                    return (true, .Some(.Ref { id: oid }))
-                }
-                return (true, .Some(.Null))
             }
             if name == "getDeclaredFields" || name == "getFields" {
                 let f_cid = vm.loader.by_name.lookup("java/lang/reflect/Field") ?? 0
@@ -537,28 +665,95 @@ pub fn Vm.exec_native_lang(
             }
             if (name == "getDeclaredMethod" || name == "getMethod") && args.len() >= 2 {
                 let want = vm.val_to_str(args[1])
+                let want_params: Vec<str> = []
+                let has_filter = args.len() >= 3 && !(args[2] is .Null)
+                if has_filter {
+                    for pv in read_ref_array_val(vm, args[2]) {
+                        if pv is .Ref { id: pid } && vm.heap.slots[pid.to_u64()] is .Obj { obj: po } {
+                            want_params.push((po.class_name_val ?? "").clone())
+                        }
+                    }
+                }
                 let m_cid = vm.loader.by_name.lookup("java/lang/reflect/Method") ?? 0
-                if vm.loader.load_class(cn) is .Some(cid) {
-                    let ms = vm.loader.classes[cid.to_u64()].methods.clone()
-                    for mi in 0..ms.len() {
-                        if ms[mi].name == want {
-                            let oid = vm.heap.alloc_reflect(m_cid, vm.runtime.ReflectMeta { kind: 2, owner_class_id: cid, member_idx: mi, name: ms[mi].name.clone(), desc: ms[mi].descriptor.clone(), access_flags: ms[mi].access_flags })
+                if vm.loader.load_class(cn) is .Some(start_cid) {
+                    let cur_opt: Option<u32> = .Some(start_cid)
+                    while cur_opt is .Some(cid) {
+                        let cls = vm.loader.classes[cid.to_u64()]
+                        let sup_name = cls.super_name.clone()
+                        let is_bi = cls.is_builtin
+                        let ms = cls.methods.clone()
+                        for mi in 0..ms.len() {
+                            if ms[mi].name == want {
+                                let ok = if !has_filter {
+                                    parse_method_param_internals(ms[mi].descriptor).is_empty()
+                                } else {
+                                    let actual_p = parse_method_param_internals(ms[mi].descriptor)
+                                    actual_p.len() == want_params.len() && (for k in 0..actual_p.len() { if actual_p[k] != want_params[k] { break false } } else { true })
+                                }
+                                if ok {
+                                    let oid = vm.heap.alloc_reflect(m_cid, vm.runtime.ReflectMeta { kind: 2, owner_class_id: cid, member_idx: mi, name: ms[mi].name.clone(), desc: ms[mi].descriptor.clone(), access_flags: ms[mi].access_flags })
+                                    return (true, .Some(.Ref { id: oid }))
+                                }
+                            }
+                        }
+                        if is_bi && want_params.len() == 1 && want_params[0] == "java/lang/String" && (want == "valueOf" || (cn == "java/util/UUID" && want == "fromString") || (cn == "java/net/InetAddress" && want == "getByName")) {
+                            let oid = vm.heap.alloc_reflect(m_cid, vm.runtime.ReflectMeta { kind: 4, owner_class_id: cid, member_idx: 0, name: want, desc: "(Ljava/lang/String;)L${cn};", access_flags: 0x0009u16 })
                             return (true, .Some(.Ref { id: oid }))
+                        }
+                        if name == "getDeclaredMethod" || sup_name.is_empty() {
+                            cur_opt = .None
+                        } else {
+                            cur_opt = vm.loader.load_class(sup_name)
                         }
                     }
                 }
                 vm.throw_named("java/lang/NoSuchMethodException", want)
                 return (true, .None)
             }
-            if name == "getDeclaredConstructor" || name == "getConstructor" {
+            if name == "getDeclaredConstructors" || name == "getConstructors" {
                 let c_cid = vm.loader.by_name.lookup("java/lang/reflect/Constructor") ?? 0
+                let items: Vec<vm.runtime.JvmVal> = []
                 if vm.loader.load_class(cn) is .Some(cid) {
                     let ms = vm.loader.classes[cid.to_u64()].methods.clone()
                     for mi in 0..ms.len() {
                         if ms[mi].name == "<init>" {
                             let oid = vm.heap.alloc_reflect(c_cid, vm.runtime.ReflectMeta { kind: 3, owner_class_id: cid, member_idx: mi, name: "<init>", desc: ms[mi].descriptor.clone(), access_flags: ms[mi].access_flags })
-                            return (true, .Some(.Ref { id: oid }))
+                            items.push(.Ref { id: oid })
                         }
+                    }
+                }
+                let aid = vm.heap.alloc_array("Ljava/lang/reflect/Constructor;", items.len())
+                for i in 0..items.len() { let _ = vm.heap.arr_store(aid, i, items[i]) }
+                return (true, .Some(.Ref { id: aid }))
+            }
+            if name == "getDeclaredConstructor" || name == "getConstructor" {
+                let want_params: Vec<str> = []
+                let has_filter = args.len() >= 2 && !(args[1] is .Null)
+                if has_filter {
+                    for pv in read_ref_array_val(vm, args[1]) {
+                        if pv is .Ref { id: pid } && vm.heap.slots[pid.to_u64()] is .Obj { obj: po } {
+                            want_params.push((po.class_name_val ?? "").clone())
+                        }
+                    }
+                }
+                let c_cid = vm.loader.by_name.lookup("java/lang/reflect/Constructor") ?? 0
+                if vm.loader.load_class(cn) is .Some(cid) {
+                    let ms = vm.loader.classes[cid.to_u64()].methods.clone()
+                    for mi in 0..ms.len() {
+                        if ms[mi].name == "<init>" {
+                            let actual_p = parse_method_param_internals(ms[mi].descriptor)
+                            let ok = if !has_filter { actual_p.is_empty() } else if actual_p.len() != want_params.len() { false } else {
+                                for k in 0..actual_p.len() { if actual_p[k] != want_params[k] { break false } } else { true }
+                            }
+                            if ok {
+                                let oid = vm.heap.alloc_reflect(c_cid, vm.runtime.ReflectMeta { kind: 3, owner_class_id: cid, member_idx: mi, name: "<init>", desc: ms[mi].descriptor.clone(), access_flags: ms[mi].access_flags })
+                                return (true, .Some(.Ref { id: oid }))
+                            }
+                        }
+                    }
+                    if vm.loader.classes[cid.to_u64()].is_builtin && want_params.len() == 1 && want_params[0] == "java/lang/String" && (cn == "java/io/File" || cn == "java/lang/String" || cn == "java/math/BigInteger" || cn == "java/math/BigDecimal") {
+                        let oid = vm.heap.alloc_reflect(c_cid, vm.runtime.ReflectMeta { kind: 5, owner_class_id: cid, member_idx: 0, name: "<init>", desc: "(Ljava/lang/String;)V", access_flags: 0x0001u16 })
+                        return (true, .Some(.Ref { id: oid }))
                     }
                 }
                 vm.throw_named("java/lang/NoSuchMethodException", "<init>")
@@ -596,16 +791,50 @@ pub fn Vm.exec_native_lang(
         return (true, if ret_tag == 'Z' || ret_tag == 'I' { .Some(.Int { v: 0 }) } else { .Some(.Null) })
     }
 
-    if owner == "java/lang/reflect/Field" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" {
+    if owner == "java/lang/reflect/Field" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Member" || owner == "java/lang/reflect/AccessibleObject" {
+        if name == "setAccessible" { return (true, .None) }
         if !args.is_empty() && args[0] is .Ref { id } {
             let rm_opt: Option<vm.runtime.ReflectMeta> = if vm.heap.slots[id.to_u64()] is .Obj { obj } { obj.reflect_meta.clone() } else { .None }
             if rm_opt is .Some(rm) {
                 if name == "getName" {
                     return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, rm.name, false) }))
                 }
-                if name == "setAccessible" { return (true, .None) }
                 if name == "getModifiers" { return (true, .Some(.Int { v: rm.access_flags.to_i32() })) }
-                if owner == "java/lang/reflect/Field" {
+                if name == "isSynthetic" { return (true, .Some(.Int { v: if (rm.access_flags & 0x1000u16) != 0 { 1 } else { 0 } })) }
+                if name == "isEnumConstant" { return (true, .Some(.Int { v: if (rm.access_flags & 0x4000u16) != 0 { 1 } else { 0 } })) }
+                if name == "getDeclaringClass" {
+                    let ocname = vm.loader.classes[rm.owner_class_id.to_u64()].name.clone()
+                    return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, ocname) }))
+                }
+                if name == "getAnnotation" { return (true, .Some(.Null)) }
+                if name == "getAnnotations" || name == "getDeclaredAnnotations" {
+                    return (true, .Some(.Ref { id: vm.heap.alloc_array("Ljava/lang/annotation/Annotation;", 0) }))
+                }
+                if name == "getType" || name == "getGenericType" {
+                    let fcn = desc_to_class_internal(rm.desc)
+                    return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, fcn) }))
+                }
+                if name == "getParameterTypes" || name == "getGenericParameterTypes" {
+                    let pnames = parse_method_param_internals(rm.desc)
+                    let elem_d = if name == "getGenericParameterTypes" { "Ljava/lang/reflect/Type;" } else { "Ljava/lang/Class;" }
+                    let aid = vm.heap.alloc_array(elem_d, pnames.len())
+                    for pi in 0..pnames.len() {
+                        let mir = vm.heap.alloc_class_mirror(vm.cls_cls_id, pnames[pi])
+                        let _ = vm.heap.arr_store(aid, pi, .Ref { id: mir })
+                    }
+                    return (true, .Some(.Ref { id: aid }))
+                }
+                if name == "getReturnType" || name == "getGenericReturnType" {
+                    let rp_opt: Option<u64> = try { .Some(rm.desc.find_from(")", 0)?) } catch { std.NotFound { .. } => .None }
+                    let rcn = if rp_opt is .Some(rp) && rp + 1 < rm.desc.len() { desc_to_class_internal(rm.desc[rp + 1 .. rm.desc.len()].clone()) } else { "void" }
+                    return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, rcn) }))
+                }
+                if name == "toString" {
+                    let ocname = vm.loader.classes[rm.owner_class_id.to_u64()].name.replace("/", ".")
+                    return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, "${ocname}.${rm.name}", false) }))
+                }
+                let actual_owner = if vm.heap.slots[id.to_u64()] is .Obj { obj } { vm.loader.classes[obj.class_id.to_u64()].name.clone() } else { owner.clone() }
+                if actual_owner == "java/lang/reflect/Field" {
                     let ftag: u8 = if !rm.desc.is_empty() { rm.desc.byte(0) } else { 'L' }
                     if name == "get" && args.len() >= 2 {
                         if rm.kind == 0 {
@@ -628,9 +857,14 @@ pub fn Vm.exec_native_lang(
                         }
                         return (true, .None)
                     }
-                } else if owner == "java/lang/reflect/Method" && name == "invoke" && args.len() >= 3 {
-                    let is_st = (rm.access_flags & 0x0008u16) != 0
+                } else if actual_owner == "java/lang/reflect/Method" && name == "invoke" && args.len() >= 3 {
                     let raw_params = read_ref_array_val(vm, args[2])
+                    if rm.kind == 4 {
+                        let ocname = vm.loader.classes[rm.owner_class_id.to_u64()].name.clone()
+                        let rv = vm.exec_native(ocname, rm.name, rm.desc, raw_params, 'L') ?? .Null
+                        return (true, .Some(rv))
+                    }
+                    let is_st = (rm.access_flags & 0x0008u16) != 0
                     let call_args: Vec<vm.runtime.JvmVal> = []
                     if !is_st { call_args.push(args[1]) }
                     let (ptags, rtag) = parse_desc_arg_count(rm.desc)
@@ -640,7 +874,7 @@ pub fn Vm.exec_native_lang(
                     }
                     let res = vm.invoke_method_nested(rm.owner_class_id, rm.member_idx, call_args)
                     return (true, .Some(vm.box_if_needed(res, rtag)))
-                } else if owner == "java/lang/reflect/Constructor" && name == "newInstance" && args.len() >= 2 {
+                } else if actual_owner == "java/lang/reflect/Constructor" && name == "newInstance" && args.len() >= 2 {
                     let raw_params = read_ref_array_val(vm, args[1])
                     let oid = vm.heap.alloc_object(rm.owner_class_id, vm.loader.default_instance_fields(rm.owner_class_id))
                     let call_args: Vec<vm.runtime.JvmVal> = [.Ref { id: oid }]
@@ -648,6 +882,11 @@ pub fn Vm.exec_native_lang(
                     for pi in 0..raw_params.len() {
                         let pt = if pi < ptags.len() { ptags[pi] } else { 'L' }
                         call_args.push(vm.unbox_if_needed(raw_params[pi], pt))
+                    }
+                    if rm.kind == 5 {
+                        let ocname = vm.loader.classes[rm.owner_class_id.to_u64()].name.clone()
+                        let _ = vm.exec_native(ocname, "<init>", rm.desc, call_args, 'V')
+                        return (true, .Some(.Ref { id: oid }))
                     }
                     let _ = vm.invoke_method_nested(rm.owner_class_id, rm.member_idx, call_args)
                     return (true, .Some(.Ref { id: oid }))
@@ -735,12 +974,29 @@ pub fn Vm.exec_native_lang(
             vm.halt_exit_code = .Some(code)
             return (true, .None)
         }
-        if name == "getenv" && !args.is_empty() {
-            let k = vm.val_to_str(args[0])
-            if std.sys.Env.var(k) is .Some(v) {
-                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, v, false) }))
+        if name == "getenv" {
+            if !args.is_empty() {
+                let k = vm.val_to_str(args[0])
+                if std.sys.Env.var(k) is .Some(v) {
+                    return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, v, false) }))
+                }
+                return (true, .Some(.Null))
             }
-            return (true, .Some(.Null))
+            let hcid = vm.loader.by_name.lookup("java/util/HashMap") ?? 0
+            let entries: Vec<(vm.runtime.JvmVal, vm.runtime.JvmVal)> = []
+            let env_all = std.sys.Env.vars_bytes()
+            for e in env_all {
+                let k = e.key.to_str() ?? ""
+                let v = e.value.to_str() ?? ""
+                if !k.is_empty() {
+                    let kid = vm.heap.alloc_string(vm.str_cls_id, k, false)
+                    let vid = vm.heap.alloc_string(vm.str_cls_id, v, false)
+                    entries.push((.Ref { id: kid }, .Ref { id: vid }))
+                }
+            }
+            let mid = vm.heap.alloc_map(hcid)
+            vm.heap.set_map_entries(mid, move entries)
+            return (true, .Some(.Ref { id: mid }))
         }
         if name == "getProperty" && !args.is_empty() {
             let k = vm.val_to_str(args[0])
@@ -856,6 +1112,21 @@ pub fn Vm.exec_native_lang(
             return (true, .None)
         }
         if name == "valueOf" || name == "copyValueOf" {
+            if name == "valueOf" && desc == "(Ljava/lang/Object;)Ljava/lang/String;" && !args.is_empty() && args[0] is .Ref { id: oid } {
+                let target_cid_opt: Option<u32> = if oid.to_u64() < vm.heap.slots.len() && vm.heap.slots[oid.to_u64()] is .Obj { obj } {
+                    if !vm.loader.classes[obj.class_id.to_u64()].is_builtin { .Some(obj.class_id) } else { .None }
+                } else { .None }
+                if target_cid_opt is .Some(ocid) {
+                    if vm.loader.find_method(ocid, "toString", "()Ljava/lang/String;") is .Some((fcid, fmid)) {
+                        if !vm.loader.classes[fcid.to_u64()].is_builtin {
+                            let rv = vm.invoke_method_nested(fcid, fmid, [args[0]])
+                            if vm.threads[vm.cur_thread_idx].active_exception is .Some(_) { return (true, .None) }
+                            if rv is .Ref { .. } { return (true, .Some(rv)) }
+                            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, "null", false) }))
+                        }
+                    }
+                }
+            }
             let text = if desc.starts_with("([C)") && !args.is_empty() {
                 extract_string_from_all_chars(vm, args[0])
             } else if desc.starts_with("([CII)") && args.len() >= 3 {
@@ -915,6 +1186,18 @@ pub fn Vm.exec_native_lang(
                 let idx = args[1].as_int().to_u64()
                 if idx < s.len() { return (true, .Some(.Int { v: s.byte(idx).to_i32() })) }
                 vm.throw_named("java/lang/StringIndexOutOfBoundsException", "$idx")
+                return (true, .None)
+            }
+            if name == "getChars" && args.len() >= 5 && args[3] is .Ref { id: dst_id } {
+                let sb = args[1].as_int().to_u64()
+                let se = args[2].as_int().to_u64()
+                let db = args[4].as_int().to_u64()
+                let end = if se <= s.len() { se } else { s.len() }
+                if sb <= end {
+                    for k in 0..(end - sb) {
+                        let _ = vm.heap.arr_store(dst_id, db + k, .Int { v: s.byte(sb + k).to_i32() })
+                    }
+                }
                 return (true, .None)
             }
             if name == "substring" && args.len() >= 2 {
@@ -1036,7 +1319,11 @@ pub fn Vm.exec_native_lang(
         return (true, .Some(.Null))
     }
 
-    if owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" {
+    let is_sb_appendable = owner == "java/lang/Appendable" && !args.is_empty() && args[0] is .Ref { id: sbid } && (if vm.heap.slots[sbid.to_u64()] is .Obj { obj } {
+        let cn = vm.loader.classes[obj.class_id.to_u64()].name
+        cn == "java/lang/StringBuilder" || cn == "java/lang/StringBuffer"
+    } else { false })
+    if owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" || is_sb_appendable {
         if !args.is_empty() && args[0] is .Ref { id: sb_id } {
             if name == "<init>" {
                 let init = if args.len() > 1 && desc.starts_with("(Ljava/lang/String;") { vm.val_to_str(args[1]) } else { "" }
@@ -1191,6 +1478,11 @@ pub fn Vm.exec_native_lang(
                 if obj.fields.len() >= 2 { return (true, .Some(obj.fields[1])) }
             }
         }
+        if name == "compareTo" && args.len() >= 2 {
+            let a = if args[0] is .Ref { id: id0 } && vm.heap.slots[id0.to_u64()] is .Obj { obj: o0 } && o0.fields.len() >= 2 { o0.fields[1].as_int() } else { 0 }
+            let b = if args[1] is .Ref { id: id1 } && vm.heap.slots[id1.to_u64()] is .Obj { obj: o1 } && o1.fields.len() >= 2 { o1.fields[1].as_int() } else { 0 }
+            return (true, .Some(.Int { v: a - b }))
+        }
         if name == "valueOf" && args.len() == 2 {
             if args[1] is .Null { vm.throw_named("java/lang/NullPointerException", "Name is null"); return (true, .None) }
             let want = vm.val_to_str(args[1])
@@ -1228,6 +1520,23 @@ pub fn Vm.exec_native_lang(
                 }
             }
         }
+        if name == "longValue" && !args.is_empty() {
+            return (true, .Some(.Long { v: vm.unbox_if_needed(args[0], 'I').as_int().to_i64() }))
+        }
+        if name == "floatValue" && !args.is_empty() {
+            return (true, .Some(.Float { v: vm.unbox_if_needed(args[0], 'I').as_int().to_f32() }))
+        }
+        if name == "doubleValue" && !args.is_empty() {
+            return (true, .Some(.Double { v: vm.unbox_if_needed(args[0], 'I').as_int().to_f64() }))
+        }
+        if name == "compareTo" && args.len() >= 2 {
+            let a = vm.unbox_if_needed(args[0], 'I').as_int()
+            let b = vm.unbox_if_needed(args[1], 'I').as_int()
+            return (true, .Some(.Int { v: if a < b { -1 } else if a > b { 1 } else { 0 } }))
+        }
+        if name == "equals" && args.len() >= 2 {
+            return (true, .Some(.Int { v: if vm.val_equals(args[0], args[1]) { 1 } else { 0 } }))
+        }
         if name == "toString" {
             let v = if !args.is_empty() {
                 if owner == "java/lang/Boolean" { if args[0].as_int() != 0 { "true" } else { "false" } }
@@ -1261,6 +1570,13 @@ pub fn Vm.exec_native_lang(
         }
         if name == "isDigit" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c >= 48 && c <= 57 { 1 } else { 0 } })) }
         if name == "isLetter" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { 1 } else { 0 } })) }
+        if name == "isLetterOrDigit" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { 1 } else { 0 } })) }
+        if name == "isUpperCase" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c >= 65 && c <= 90 { 1 } else { 0 } })) }
+        if name == "isLowerCase" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c >= 97 && c <= 122 { 1 } else { 0 } })) }
+        if name == "toUpperCase" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c >= 97 && c <= 122 { c - 32 } else { c } })) }
+        if name == "toLowerCase" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c >= 65 && c <= 90 { c + 32 } else { c } })) }
+        if name == "isJavaIdentifierStart" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 { 1 } else { 0 } })) }
+        if name == "isJavaIdentifierPart" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 { 1 } else { 0 } })) }
         if name == "isWhitespace" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c == 32 || c == 9 || c == 10 || c == 13 { 1 } else { 0 } })) }
         return (true, .Some(.Int { v: 0 }))
     }
@@ -1269,6 +1585,19 @@ pub fn Vm.exec_native_lang(
         if name == "valueOf" && !args.is_empty() { return (true, .Some(box_long(mut vm, args[0].as_long()))) }
         if name == "longValue" && !args.is_empty() && args[0] is .Ref { id } {
             if vm.heap.slots[id.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { return (true, .Some(.Long { v: obj.fields[0].as_long() })) } }
+        }
+        if name == "intValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'J').as_long().to_i32() })) }
+        if name == "shortValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'J').as_long().to_i16().to_i32() })) }
+        if name == "byteValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'J').as_long().to_i8().to_i32() })) }
+        if name == "floatValue" && !args.is_empty() { return (true, .Some(.Float { v: vm.unbox_if_needed(args[0], 'J').as_long().to_f32() })) }
+        if name == "doubleValue" && !args.is_empty() { return (true, .Some(.Double { v: vm.unbox_if_needed(args[0], 'J').as_long().to_f64() })) }
+        if name == "compareTo" && args.len() >= 2 {
+            let a = vm.unbox_if_needed(args[0], 'J').as_long()
+            let b = vm.unbox_if_needed(args[1], 'J').as_long()
+            return (true, .Some(.Int { v: if a < b { -1 } else if a > b { 1 } else { 0 } }))
+        }
+        if name == "equals" && args.len() >= 2 {
+            return (true, .Some(.Int { v: if vm.val_equals(args[0], args[1]) { 1 } else { 0 } }))
         }
         if name == "parseLong" && !args.is_empty() {
             let s = vm.val_to_str(args[0])
@@ -1297,6 +1626,30 @@ pub fn Vm.exec_native_lang(
         if name == "floatValue" && !args.is_empty() && args[0] is .Ref { id } {
             if vm.heap.slots[id.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { return (true, .Some(.Float { v: obj.fields[0].as_float() })) } }
         }
+        if name == "intValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'F').as_float().to_i32() })) }
+        if name == "longValue" && !args.is_empty() { return (true, .Some(.Long { v: vm.unbox_if_needed(args[0], 'F').as_float().to_i64() })) }
+        if name == "doubleValue" && !args.is_empty() { return (true, .Some(.Double { v: vm.unbox_if_needed(args[0], 'F').as_float().to_f64() })) }
+        if name == "shortValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'F').as_float().to_i32().to_i16().to_i32() })) }
+        if name == "byteValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'F').as_float().to_i32().to_i8().to_i32() })) }
+        if (name == "compareTo" || name == "compare") && args.len() >= 2 {
+            let a = vm.unbox_if_needed(args[0], 'F').as_float()
+            let b = vm.unbox_if_needed(args[1], 'F').as_float()
+            return (true, .Some(.Int { v: if a < b { -1 } else if a > b { 1 } else { 0 } }))
+        }
+        if name == "equals" && args.len() >= 2 {
+            return (true, .Some(.Int { v: if vm.val_equals(args[0], args[1]) { 1 } else { 0 } }))
+        }
+        if name == "toString" && !args.is_empty() {
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, std.text.show(vm.unbox_if_needed(args[0], 'F').as_float()), false) }))
+        }
+        if name == "parseFloat" && !args.is_empty() {
+            let s = vm.val_to_str(args[0]).trim()
+            let res: Result<f32, str> = try { .Ok(std.num.parse_f64(s)?.to_f32()) } catch { std.Malformed { .. } => .Err("For input string: \"$s\"") }
+            match res {
+                .Ok(p) => return (true, .Some(.Float { v: p }))
+                .Err(msg) => { vm.throw_named("java/lang/NumberFormatException", msg); return (true, .None) }
+            }
+        }
         if name == "floatToRawIntBits" || name == "floatToIntBits" {
             return (true, .Some(.Int { v: std.f32.to_bits(args[0].as_float()).to_i32() }))
         }
@@ -1313,6 +1666,22 @@ pub fn Vm.exec_native_lang(
         if name == "valueOf" && !args.is_empty() { return (true, .Some(box_double(mut vm, args[0].as_double()))) }
         if name == "doubleValue" && !args.is_empty() && args[0] is .Ref { id } {
             if vm.heap.slots[id.to_u64()] is .Obj { obj } { if !obj.fields.is_empty() { return (true, .Some(.Double { v: obj.fields[0].as_double() })) } }
+        }
+        if name == "intValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'D').as_double().to_i32() })) }
+        if name == "longValue" && !args.is_empty() { return (true, .Some(.Long { v: vm.unbox_if_needed(args[0], 'D').as_double().to_i64() })) }
+        if name == "floatValue" && !args.is_empty() { return (true, .Some(.Float { v: vm.unbox_if_needed(args[0], 'D').as_double().to_f32() })) }
+        if name == "shortValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'D').as_double().to_i32().to_i16().to_i32() })) }
+        if name == "byteValue" && !args.is_empty() { return (true, .Some(.Int { v: vm.unbox_if_needed(args[0], 'D').as_double().to_i32().to_i8().to_i32() })) }
+        if (name == "compareTo" || name == "compare") && args.len() >= 2 {
+            let a = vm.unbox_if_needed(args[0], 'D').as_double()
+            let b = vm.unbox_if_needed(args[1], 'D').as_double()
+            return (true, .Some(.Int { v: if a < b { -1 } else if a > b { 1 } else { 0 } }))
+        }
+        if name == "equals" && args.len() >= 2 {
+            return (true, .Some(.Int { v: if vm.val_equals(args[0], args[1]) { 1 } else { 0 } }))
+        }
+        if name == "toString" && !args.is_empty() {
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, std.text.show(vm.unbox_if_needed(args[0], 'D').as_double()), false) }))
         }
         if name == "doubleToRawLongBits" || name == "doubleToLongBits" {
             return (true, .Some(.Long { v: std.f64.to_bits(args[0].as_double()).to_i64() }))
@@ -1353,6 +1722,13 @@ pub fn Vm.exec_native_lang(
             if vm.heap.slots[id.to_u64()] is .Obj { obj } { return (true, .Some(obj.cause ?? .Null)) }
             return (true, .Some(.Null))
         }
+        if name == "initCause" && args.len() >= 2 && args[0] is .Ref { id } {
+            vm.heap.set_cause(id, args[1])
+            return (true, .Some(args[0]))
+        }
+        if name == "setStackTrace" {
+            return (true, .None)
+        }
         if name == "addSuppressed" && args.len() == 2 && args[0] is .Ref { id } {
             vm.heap.push_suppressed(id, args[1])
             return (true, .None)
@@ -1376,6 +1752,16 @@ pub fn Vm.exec_native_lang(
         }
         if name == "printStackTrace" && !args.is_empty() {
             let txt = vm.format_exception_trace(args[0])
+            if args.len() >= 2 && args[1] is .Ref { id: wid } {
+                let wcls = if vm.heap.slots[wid.to_u64()] is .Obj { obj } { vm.loader.classes[obj.class_id.to_u64()].name.clone() } else { "" }
+                let sid = vm.heap.alloc_string(vm.str_cls_id, txt, false)
+                if wcls == "java/io/PrintWriter" {
+                    let _ = vm.exec_native("java/io/PrintWriter", "print", "(Ljava/lang/String;)V", [args[1], .Ref { id: sid }], 'V')
+                } else {
+                    let _ = vm.exec_native("java/io/PrintStream", "print", "(Ljava/lang/String;)V", [args[1], .Ref { id: sid }], 'V')
+                }
+                return (true, .None)
+            }
             vm.write_err_line(txt, false)
             return (true, .None)
         }
@@ -1383,6 +1769,7 @@ pub fn Vm.exec_native_lang(
     }
 
     if owner == "java/lang/StackTraceElement" && !args.is_empty() && args[0] is .Ref { id } {
+        if name == "isNativeMethod" { return (true, .Some(.Int { v: 0 })) }
         let tr = if vm.heap.slots[id.to_u64()] is .Obj { obj } { obj.stack_trace.clone() } else { [] }
         if !tr.is_empty() {
             let f = tr[0]
@@ -1390,6 +1777,80 @@ pub fn Vm.exec_native_lang(
             if name == "getMethodName" { return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, f.method_name, false) })) }
             if name == "getFileName" { return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, f.file_name, false) })) }
             if name == "getLineNumber" { return (true, .Some(.Int { v: f.line_number.to_i32() })) }
+            let s = "${f.class_name}.${f.method_name}(${f.file_name}:${f.line_number})"
+            if name == "equals" && args.len() >= 2 {
+                let os = if args[1] is .Ref { id: oid } && vm.heap.slots[oid.to_u64()] is .Obj { obj: oo } && !oo.stack_trace.is_empty() {
+                    let of_ = oo.stack_trace[0]
+                    "${of_.class_name}.${of_.method_name}(${of_.file_name}:${of_.line_number})"
+                } else { "" }
+                return (true, .Some(.Int { v: if s == os { 1 } else { 0 } }))
+            }
+            if name == "hashCode" { return (true, .Some(.Int { v: jvm_hash_str(s) })) }
+            if name == "toString" {
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, s, false) }))
+            }
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/lang/StackWalker" {
+        if name == "getInstance" {
+            let sw_cid = vm.loader.by_name.lookup("java/lang/StackWalker") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(sw_cid, []) }))
+        }
+        if name == "getCallerClass" {
+            let tr = vm.capture_stack_trace()
+            let idx: u64 = if tr.len() >= 2 { 1 } else { 0 }
+            if idx < tr.len() {
+                let internal = tr[idx].class_name.replace(".", "/")
+                return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, internal) }))
+            }
+            return (true, .Some(.Null))
+        }
+        if name == "walk" && args.len() >= 2 {
+            let tr = vm.capture_stack_trace()
+            let sf_cid = vm.loader.by_name.lookup("java/lang/StackWalker$$StackFrame") ?? 0
+            let items: Vec<vm.runtime.JvmVal> = []
+            for f in tr {
+                let sf_id = vm.heap.alloc_object(sf_cid, [])
+                vm.heap.set_stack_trace(sf_id, [f.clone()])
+                items.push(.Ref { id: sf_id })
+            }
+            let scid = vm.loader.by_name.lookup("java/util/stream/Stream") ?? 0
+            let stream_id = vm.heap.alloc_list(scid, move items)
+            let rv = vm.invoke_functional(args[1], "apply", [.Ref { id: stream_id }])
+            return (true, .Some(rv))
+        }
+        if name == "forEach" && args.len() >= 2 {
+            let tr = vm.capture_stack_trace()
+            let sf_cid = vm.loader.by_name.lookup("java/lang/StackWalker$$StackFrame") ?? 0
+            for f in tr {
+                let sf_id = vm.heap.alloc_object(sf_cid, [])
+                vm.heap.set_stack_trace(sf_id, [f.clone()])
+                let _ = vm.invoke_functional(args[1], "accept", [.Ref { id: sf_id }])
+            }
+            return (true, .None)
+        }
+    }
+
+    if owner == "java/lang/StackWalker$$StackFrame" && !args.is_empty() && args[0] is .Ref { id } {
+        let tr = if vm.heap.slots[id.to_u64()] is .Obj { obj } { obj.stack_trace.clone() } else { [] }
+        if !tr.is_empty() {
+            let f = tr[0]
+            if name == "getClassName" { return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, f.class_name, false) })) }
+            if name == "getMethodName" { return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, f.method_name, false) })) }
+            if name == "getFileName" { return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, f.file_name, false) })) }
+            if name == "getLineNumber" || name == "getByteCodeIndex" { return (true, .Some(.Int { v: f.line_number.to_i32() })) }
+            if name == "getDeclaringClass" {
+                let internal = f.class_name.replace(".", "/")
+                return (true, .Some(.Ref { id: vm.heap.alloc_class_mirror(vm.cls_cls_id, internal) }))
+            }
+            if name == "toStackTraceElement" {
+                let ste_cid = vm.loader.by_name.lookup("java/lang/StackTraceElement") ?? 0
+                let ste_id = vm.heap.alloc_object(ste_cid, [])
+                vm.heap.set_stack_trace(ste_id, [f.clone()])
+                return (true, .Some(.Ref { id: ste_id }))
+            }
             if name == "toString" {
                 let s = "${f.class_name}.${f.method_name}(${f.file_name}:${f.line_number})"
                 return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, s, false) }))
@@ -1398,7 +1859,123 @@ pub fn Vm.exec_native_lang(
         return (true, .Some(.Null))
     }
 
+    if owner == "java/lang/reflect/Array" {
+        if name == "newInstance" && args.len() >= 2 && args[0] is .Ref { id: cid_obj } {
+            let cn = if vm.heap.slots[cid_obj.to_u64()] is .Obj { obj } { (obj.class_name_val ?? "java/lang/Object").clone() } else { "java/lang/Object" }
+            let edesc = match cn {
+                "int" => "I",
+                "long" => "J",
+                "float" => "F",
+                "double" => "D",
+                "boolean" => "Z",
+                "byte" => "B",
+                "short" => "S",
+                "char" => "C",
+                _ => if cn.starts_with("[") { cn } else { "L${cn};" },
+            }
+            let len = args[1].as_int().to_u64()
+            return (true, .Some(.Ref { id: vm.heap.alloc_array(edesc, len) }))
+        }
+        if name == "getLength" && !args.is_empty() && args[0] is .Ref { id: aid } {
+            return (true, .Some(.Int { v: vm.heap.array_len(aid) ?? 0 }))
+        }
+        if name == "get" && args.len() >= 2 && args[0] is .Ref { id: aid } {
+            let idx = args[1].as_int().to_u64()
+            let ed = if vm.heap.slots[aid.to_u64()] is .Arr { arr } { arr.elem_desc.clone() } else { "Ljava/lang/Object;" }
+            let etag = if !ed.is_empty() { ed.byte(0) } else { 'L' }
+            let raw: vm.runtime.JvmVal = if vm.heap.slots[aid.to_u64()] is .Arr { arr } {
+                match arr.data {
+                    .IntArr { items } => if idx < items.len() { .Int { v: items[idx] } } else { .Null }
+                    .LongArr { items } => if idx < items.len() { .Long { v: items[idx] } } else { .Null }
+                    .FloatArr { items } => if idx < items.len() { .Float { v: items[idx] } } else { .Null }
+                    .DoubleArr { items } => if idx < items.len() { .Double { v: items[idx] } } else { .Null }
+                    .ByteArr { items } => if idx < items.len() { .Int { v: items[idx].to_i32() } } else { .Null }
+                    .ShortArr { items } => if idx < items.len() { .Int { v: items[idx].to_i32() } } else { .Null }
+                    .CharArr { items } => if idx < items.len() { .Int { v: items[idx].to_i32() } } else { .Null }
+                    .RefArr { items } => if idx < items.len() { items[idx] } else { .Null }
+                }
+            } else { .Null }
+            return (true, .Some(vm.box_if_needed(raw, etag)))
+        }
+        if name == "set" && args.len() >= 3 && args[0] is .Ref { id: aid } {
+            let idx = args[1].as_int().to_u64()
+            let ed = if vm.heap.slots[aid.to_u64()] is .Arr { arr } { arr.elem_desc.clone() } else { "Ljava/lang/Object;" }
+            let etag = if !ed.is_empty() { ed.byte(0) } else { 'L' }
+            let uv = vm.unbox_if_needed(args[2], etag)
+            let _ = vm.heap.arr_store(aid, idx, uv)
+            return (true, .None)
+        }
+    }
+
+    if owner == "java/lang/ProcessHandle" {
+        if name == "current" {
+            let pcid = vm.loader.by_name.lookup("java/lang/ProcessHandle") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(pcid, []) }))
+        }
+        if name == "pid" { return (true, .Some(.Long { v: 1000i64 })) }
+    }
+
+    if owner == "java/lang/management/ManagementFactory" {
+        if name == "getRuntimeMXBean" {
+            let rcid = vm.loader.by_name.lookup("java/lang/management/RuntimeMXBean") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(rcid, []) }))
+        }
+        if name == "getMemoryMXBean" {
+            let mcid = vm.loader.by_name.lookup("java/lang/management/MemoryMXBean") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(mcid, []) }))
+        }
+        if name == "getThreadMXBean" {
+            let tcid = vm.loader.by_name.lookup("java/lang/management/ThreadMXBean") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(tcid, []) }))
+        }
+    }
+
+    if owner == "java/lang/management/MemoryMXBean" {
+        if name == "getHeapMemoryUsage" || name == "getNonHeapMemoryUsage" {
+            let ucid = vm.loader.by_name.lookup("java/lang/management/MemoryUsage") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(ucid, []) }))
+        }
+    }
+
+    if owner == "java/lang/management/MemoryUsage" {
+        let used = vm.heap.slots.len().to_i64() * 64i64
+        if name == "getInit" { return (true, .Some(.Long { v: 16777216i64 })) }
+        if name == "getUsed" { return (true, .Some(.Long { v: used })) }
+        if name == "getCommitted" { return (true, .Some(.Long { v: if used > 67108864i64 { used } else { 67108864i64 } })) }
+        if name == "getMax" { return (true, .Some(.Long { v: 536870912i64 })) }
+    }
+
+    if owner == "java/lang/management/RuntimeMXBean" {
+        if name == "getInputArguments" {
+            let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, []) }))
+        }
+        if name == "getName" {
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, "1000@localhost", false) }))
+        }
+        if name == "getUptime" || name == "getStartTime" {
+            return (true, .Some(.Long { v: (std.perf.now_ns() / 1_000_000u64).to_i64() }))
+        }
+    }
+
     if owner == "java/lang/Thread" {
+        if name == "getStackTrace" {
+            let tr = vm.capture_stack_trace()
+            let ste_cid = vm.loader.by_name.lookup("java/lang/StackTraceElement") ?? 0
+            let aid = vm.heap.alloc_array("Ljava/lang/StackTraceElement;", tr.len())
+            for i in 0..tr.len() {
+                let s_id = vm.heap.alloc_object(ste_cid, [])
+                vm.heap.set_stack_trace(s_id, [tr[i].clone()])
+                let _ = vm.heap.arr_store(aid, i, .Ref { id: s_id })
+            }
+            return (true, .Some(.Ref { id: aid }))
+        }
+        if name == "interrupt" || name == "setPriority" { return (true, .None) }
+        if name == "isInterrupted" || name == "interrupted" { return (true, .Some(.Int { v: 0 })) }
+        if (name == "getId" || name == "threadId") && !args.is_empty() && args[0] is .Ref { id: tobj } {
+            let tid = if vm.heap.slots[tobj.to_u64()] is .Obj { obj } { obj.thread_id ?? 1 } else { 1 }
+            return (true, .Some(.Long { v: tid.to_i64() }))
+        }
         if name == "<init>" && !args.is_empty() && args[0] is .Ref { id: tobj } {
             let tid = vm.next_thread_id
             vm.next_thread_id += 1
@@ -1498,10 +2075,31 @@ pub fn Vm.exec_native_lang(
         return (true, .None)
     }
 
-    if owner == "java/lang/ThreadLocal" {
+    if owner == "java/lang/ThreadLocal" || owner == "java/lang/InheritableThreadLocal" {
         if name == "<init>" { return (true, .None) }
+        if name == "withInitial" && !args.is_empty() {
+            let tl_cid = vm.loader.by_name.lookup("java/lang/ThreadLocal") ?? 0
+            let oid = vm.heap.alloc_object(tl_cid, [])
+            vm.heap.set_atomic_val(oid, args[0])
+            return (true, .Some(.Ref { id: oid }))
+        }
         if name == "get" && !args.is_empty() && args[0] is .Ref { id: tl_id } {
-            return (true, .Some(vm.threads[vm.cur_thread_idx].thread_locals.lookup(tl_id) ?? .Null))
+            if vm.threads[vm.cur_thread_idx].thread_locals.lookup(tl_id) is .Some(v) {
+                return (true, .Some(v))
+            }
+            let sup_opt: Option<vm.runtime.JvmVal> = if vm.heap.slots[tl_id.to_u64()] is .Obj { obj } { obj.atomic_val } else { .None }
+            if sup_opt is .Some(sup) {
+                let init_v = vm.invoke_functional(sup, "get", [])
+                vm.threads[vm.cur_thread_idx].thread_locals.insert(tl_id, init_v)
+                return (true, .Some(init_v))
+            }
+            let tcid = if vm.heap.slots[tl_id.to_u64()] is .Obj { obj } { obj.class_id } else { 0 }
+            if vm.loader.find_method(tcid, "initialValue", "()Ljava/lang/Object;") is .Some((fcid, fmid)) {
+                let init_v = vm.invoke_method_nested(fcid, fmid, [args[0]])
+                vm.threads[vm.cur_thread_idx].thread_locals.insert(tl_id, init_v)
+                return (true, .Some(init_v))
+            }
+            return (true, .Some(.Null))
         }
         if name == "set" && args.len() >= 2 && args[0] is .Ref { id: tl_id } {
             vm.threads[vm.cur_thread_idx].thread_locals.insert(tl_id, args[1])
@@ -1512,6 +2110,56 @@ pub fn Vm.exec_native_lang(
             return (true, .None)
         }
         return (true, .None)
+    }
+
+    if owner == "java/lang/ref/Reference" || owner == "java/lang/ref/WeakReference" || owner == "java/lang/ref/SoftReference" {
+        if name == "<init>" && args.len() >= 2 && args[0] is .Ref { id: rid } {
+            vm.heap.set_atomic_val(rid, args[1])
+            return (true, .None)
+        }
+        if !args.is_empty() && args[0] is .Ref { id: rid } {
+            if name == "get" {
+                let v: vm.runtime.JvmVal = if vm.heap.slots[rid.to_u64()] is .Obj { obj } { obj.atomic_val ?? .Null } else { .Null }
+                return (true, .Some(v))
+            }
+            if name == "clear" {
+                vm.heap.set_atomic_val(rid, .Null)
+                return (true, .None)
+            }
+            if name == "enqueue" {
+                return (true, .Some(.Int { v: 0 }))
+            }
+        }
+        return (true, .None)
+    }
+
+    if owner == "java/lang/ref/ReferenceQueue" {
+        if name == "<init>" { return (true, .None) }
+        if name == "poll" || name == "remove" { return (true, .Some(.Null)) }
+        return (true, .None)
+    }
+
+    if owner == "java/security/AccessController" {
+        if name == "doPrivileged" && !args.is_empty() {
+            let rv = vm.invoke_functional(args[0], "run", [])
+            return (true, .Some(rv))
+        }
+        return (true, .Some(.Null))
+    }
+
+    if owner == "java/lang/reflect/Modifier" && !args.is_empty() {
+        let m = args[0].as_int()
+        if name == "isPublic" { return (true, .Some(.Int { v: if (m & 0x0001) != 0 { 1 } else { 0 } })) }
+        if name == "isPrivate" { return (true, .Some(.Int { v: if (m & 0x0002) != 0 { 1 } else { 0 } })) }
+        if name == "isProtected" { return (true, .Some(.Int { v: if (m & 0x0004) != 0 { 1 } else { 0 } })) }
+        if name == "isStatic" { return (true, .Some(.Int { v: if (m & 0x0008) != 0 { 1 } else { 0 } })) }
+        if name == "isFinal" { return (true, .Some(.Int { v: if (m & 0x0010) != 0 { 1 } else { 0 } })) }
+        if name == "isSynchronized" { return (true, .Some(.Int { v: if (m & 0x0020) != 0 { 1 } else { 0 } })) }
+        if name == "isVolatile" { return (true, .Some(.Int { v: if (m & 0x0040) != 0 { 1 } else { 0 } })) }
+        if name == "isTransient" { return (true, .Some(.Int { v: if (m & 0x0080) != 0 { 1 } else { 0 } })) }
+        if name == "isNative" { return (true, .Some(.Int { v: if (m & 0x0100) != 0 { 1 } else { 0 } })) }
+        if name == "isInterface" { return (true, .Some(.Int { v: if (m & 0x0200) != 0 { 1 } else { 0 } })) }
+        if name == "isAbstract" { return (true, .Some(.Int { v: if (m & 0x0400) != 0 { 1 } else { 0 } })) }
     }
 
     if owner == "java/lang/ClassLoader" || owner == "java/security/SecureClassLoader" || owner == "java/net/URLClassLoader" {
@@ -1583,6 +2231,17 @@ pub fn Vm.exec_native_lang(
             if !found.is_empty() {
                 let u_str = found[0].0.clone()
                 return (true, .Some(.Ref { id: make_url_obj(mut vm, u_str) }))
+            }
+            return (true, .Some(.Null))
+        }
+        if name == "getResourceAsStream" && args.len() >= 2 {
+            let rpath = vm.val_to_str(args[1])
+            let found = vm.loader.find_all_resources(rpath)
+            if !found.is_empty() {
+                let b_cid = vm.loader.by_name.lookup("java/io/ByteArrayInputStream") ?? 0
+                let b_oid = vm.heap.alloc_object(b_cid, [])
+                vm.heap.set_io_state(b_oid, found[0].1.clone(), 0)
+                return (true, .Some(.Ref { id: b_oid }))
             }
             return (true, .Some(.Null))
         }
