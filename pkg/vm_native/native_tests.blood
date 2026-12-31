@@ -1,20 +1,75 @@
 namespace vm.native
 
-test "loads kernel32.dll, resolves GetCurrentProcessId, and unloads cleanly" {
-    provide { Kernel32 } {
-        let reg = LibraryRegistry.new()
-        match reg.load("kernel32.dll") {
-            .Ok(h) => {
-                assert h != 0u64
-                let sym = reg.find_symbol(h, "GetCurrentProcessId")
-                match sym {
-                    .Some(addr) => assert addr != 0u64
-                    .None => assert false
+test "loads kernel32.dll, invokes GetCurrentProcessId via indirect call, and unloads cleanly" {
+    provide { std.Unsafe } {
+        provide { Kernel32 } {
+            provide { Call } {
+                let reg = LibraryRegistry.new()
+                match reg.load("kernel32.dll") {
+                    .Ok(h) => {
+                        assert h != 0u64
+                        let sym = reg.find_symbol(h, "GetCurrentProcessId")
+                        match sym {
+                            .Some(addr) => {
+                                assert addr != 0u64
+                                let pid = (Call.call0(addr) & 0xFFFF_FFFFu64)
+                                assert pid > 0u64
+                            }
+                            .None => assert false
+                        }
+                        let tid = Kernel32.get_current_thread_id()
+                        assert tid > 0u32
+                        reg.unload_all()
+                        assert reg.handles.is_empty()
+                    }
+                    .Err(_) => assert false
                 }
-                reg.unload_all()
-                assert reg.handles.is_empty()
             }
-            .Err(_) => assert false
+        }
+    }
+}
+
+test "executes real W^X x86-64 machine code and loads opengl32.dll via Call" {
+    provide { std.Unsafe } {
+        provide { Kernel32 } {
+            provide { Call } {
+                // Windows x64 ABI: rcx = a0, rdx = a1 -> mov rax, rcx; add rax, rdx; ret
+                let code: Vec<u8> = [0x48u8, 0x89u8, 0xC8u8, 0x48u8, 0x01u8, 0xD0u8, 0xC3u8]
+                match alloc_exec_code(code) {
+                    .Ok(blk) => {
+                        assert blk.addr != 0u64
+                        let sum = Call.call2(blk.addr, 20u64, 22u64)
+                        assert sum == 42u64
+                        free_exec_code(blk)
+                    }
+                    .Err(_) => assert false
+                }
+
+                let rw = alloc_rw(64u64)
+                assert rw != 0u64
+                write_i64(rw, 0x0123_4567_89AB_CDEFi64)
+                assert read_i64(rw) == 0x0123_4567_89AB_CDEFi64
+                write_bytes(rw + 16u64, [66u8, 108u8, 111u8, 111u8, 100u8, 0u8])
+                assert read_cstr(rw + 16u64, 32u64) == "Blood"
+                free_mem(rw)
+
+                let reg = LibraryRegistry.new()
+                match reg.load("opengl32.dll") {
+                    .Ok(glh) => {
+                        assert glh != 0u64
+                        assert reg.find_symbol(glh, "glGetError") is .Some(_)
+                        match reg.find_symbol_any("wglGetCurrentContext") {
+                            .Some(wgl_fn) => {
+                                let ctx = Call.call0(wgl_fn)
+                                assert ctx == 0u64
+                            }
+                            .None => assert false
+                        }
+                        reg.unload_all()
+                    }
+                    .Err(_) => assert false
+                }
+            }
         }
     }
 }

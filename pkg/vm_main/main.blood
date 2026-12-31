@@ -1,6 +1,6 @@
 namespace vm.main
 
-pub const VM_VERSION_STRING: str = "blood26java 26.6.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
+pub const VM_VERSION_STRING: str = "blood26java 26.7.0 (Pure-Blood JVM Runtime / Blood 0.0.26)"
 
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
@@ -85,13 +85,15 @@ priv fn usage_text() -> str {
       -da, -disableassertions  Disable Java assertions
       --enable-preview         Allow Java 26 preview classfiles (minor 65535)
       --gc-threshold <N>       Override Mark-Sweep GC object threshold (min 256)
-      --gc-stats               Print heap allocation, GC cycle, and instruction counts
+      --gc-stats               Print heap allocation, GC cycle, JIT, and instruction counts
+      --jit-threshold <N>      Override x86-64 baseline JIT hotness threshold (default 64)
+      --no-jit                 Disable native x86-64 baseline JIT compilation
       -version, --version      Print runtime version information
       -h, --help               Print this help message
     """
 }
 
-pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let cp_raw: Vec<str> = []
     let jar_file: Option<str> = .None
     let main_class: Option<str> = .None
@@ -102,6 +104,8 @@ pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
     let gc_stats = false
     let verify_bc = false
     let enable_assert = false
+    let jit_enabled = true
+    let jit_threshold: u32 = 64u32
     let gc_threshold: u64 = 4096
     let step_limit: u64 = 50_000_000u64
 
@@ -117,6 +121,16 @@ pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
             show_version = true; i += 1
         } else if a == "--gc-stats" {
             gc_stats = true; i += 1
+        } else if a == "--no-jit" {
+            jit_enabled = false; i += 1
+        } else if a == "--jit-threshold" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --jit-threshold requires an integer")
+                return 2
+            }
+            let jv = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if jv >= 1 { jit_threshold = jv.to_u32() }
+            i += 2
         } else if a == "--gc-threshold" {
             if i + 1 >= args.len() {
                 std.sys.Stdio.eprintln("error: --gc-threshold requires an integer")
@@ -203,6 +217,8 @@ pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
     vm.loader.verify_bytecode = verify_bc
     vm.assertions_enabled = enable_assert
     vm.step_limit = step_limit
+    vm.jit.enabled = jit_enabled
+    vm.jit.threshold = jit_threshold
     props.for_each(|k, v| {
         vm.sys_props.insert(k.clone(), v.clone())
     })
@@ -211,15 +227,21 @@ pub fn run_vm_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
         std.sys.Stdio.eprintln("Exception in thread \"main\" $exc")
     }
     if gc_stats {
-        std.sys.Stdio.eprintln("[blood26java] insns=${res.instructions_executed} allocs=${res.total_allocs} gc_runs=${res.gc_runs}")
+        std.sys.Stdio.eprintln("[blood26java] insns=${res.instructions_executed} allocs=${res.total_allocs} gc_runs=${res.gc_runs} jit_compiled=${res.jit_compiled} jit_calls=${res.jit_calls}")
     }
     res.exit_code
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
-            run_vm_cli(std.os.args())
+    provide { std.Unsafe } {
+        provide { std.tasks.PoolTasks } {
+            provide { std.sys.Host } {
+                provide { vm.native.Kernel32 } {
+                    provide { vm.native.Call } {
+                        run_vm_cli(std.os.args())
+                    }
+                }
+            }
         }
     }
 }

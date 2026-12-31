@@ -376,7 +376,7 @@ pub fn Vm.exec_native_lang(
     desc: str,
     args: Vec<vm.runtime.JvmVal>,
     ret_tag: u8,
-) -> (bool, Option<vm.runtime.JvmVal>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+) -> (bool, Option<vm.runtime.JvmVal>) needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if owner == "java/lang/Object" {
         if name == "<init>" { return (true, .None) }
         if name == "getClass" && !args.is_empty() && args[0] is .Ref { id } {
@@ -905,7 +905,10 @@ pub fn Vm.exec_native_lang(
                         let pt = if pi < ptags.len() { ptags[pi] } else { 'L' }
                         call_args.push(vm.unbox_if_needed(raw_params[pi], pt))
                     }
+                    let uninhibit = vm.gc_inhibit_depth == 1u32
+                    if uninhibit { vm.gc_inhibit_depth = 0u32 }
                     let res = vm.invoke_method_nested(rm.owner_class_id, rm.member_idx, call_args)
+                    if uninhibit { vm.gc_inhibit_depth = 1u32 }
                     return (true, .Some(vm.box_if_needed(res, rtag)))
                 } else if actual_owner == "java/lang/reflect/Constructor" && name == "newInstance" && args.len() >= 2 {
                     let raw_params = read_ref_array_val(vm, args[1])
@@ -921,7 +924,16 @@ pub fn Vm.exec_native_lang(
                         let _ = vm.exec_native(ocname, "<init>", rm.desc, call_args, 'V')
                         return (true, .Some(.Ref { id: oid }))
                     }
+                    let uninhibit = vm.gc_inhibit_depth == 1u32
+                    if uninhibit {
+                        vm.native_roots.push(oid)
+                        vm.gc_inhibit_depth = 0u32
+                    }
                     let _ = vm.invoke_method_nested(rm.owner_class_id, rm.member_idx, call_args)
+                    if uninhibit {
+                        let _ = vm.native_roots.pop() ?? 0u32
+                        vm.gc_inhibit_depth = 1u32
+                    }
                     return (true, .Some(.Ref { id: oid }))
                 }
             }
@@ -1068,8 +1080,8 @@ pub fn Vm.exec_native_lang(
         }
         if (name == "load" || name == "loadLibrary") && !args.is_empty() {
             let lib = vm.val_to_str(args[0])
-            let lib_name = if name == "loadLibrary" && !lib.ends_with(".dll") { "$lib.dll" } else { lib }
-            match vm.native_reg.load(lib_name) {
+            let dirs = vm.library_search_dirs()
+            match vm.native_reg.load_with_paths(lib, dirs) {
                 .Ok(_) => ()
                 .Err(msg) => vm.throw_named("java/lang/UnsatisfiedLinkError", msg)
             }
@@ -1097,7 +1109,10 @@ pub fn Vm.exec_native_lang(
             let cid = vm.loader.by_name.lookup("java/lang/Runtime") ?? 0
             return (true, .Some(.Ref { id: vm.heap.alloc_object(cid, []) }))
         }
-        if name == "availableProcessors" { return (true, .Some(.Int { v: 4 })) }
+        if name == "availableProcessors" {
+            let w = std.tasks.Tasks.width().to_i32()
+            return (true, .Some(.Int { v: if w > 0 { w } else { 1 } }))
+        }
         if name == "addShutdownHook" { return (true, .None) }
         if name == "removeShutdownHook" { return (true, .Some(.Int { v: 1 })) }
         if name == "gc" {
@@ -1743,6 +1758,35 @@ pub fn Vm.exec_native_lang(
         if ret_tag == 'J' { return (true, .Some(.Long { v: 0i64 })) }
         if ret_tag == 'F' { return (true, .Some(.Float { v: 0.0f32 })) }
         return (true, .Some(.Double { v: 0.0 }))
+    }
+
+    if owner != "java/lang/Enum" && (name == "values" || name == "valueOf") && vm.loader.is_assignable_to(owner, "java/lang/Enum") {
+        if vm.loader.load_class(owner) is .Some(ecid) {
+            vm.ensure_clinit(ecid)
+            let cls = vm.loader.classes[ecid.to_u64()]
+            if name == "values" && args.is_empty() {
+                let items: Vec<vm.runtime.JvmVal> = []
+                for sf in cls.static_fields {
+                    if (sf.access_flags & 0x4000u16) != 0u16 && sf.slot_idx < cls.static_vals.len() {
+                        items.push(cls.static_vals[sf.slot_idx])
+                    }
+                }
+                let aid = vm.heap.alloc_array("L$owner;", items.len())
+                for i in 0..items.len() { let _ = vm.heap.arr_store(aid, i, items[i]) }
+                return (true, .Some(.Ref { id: aid }))
+            }
+            if name == "valueOf" && args.len() == 1 {
+                if args[0] is .Null { vm.throw_named("java/lang/NullPointerException", "Name is null"); return (true, .None) }
+                let want = vm.val_to_str(args[0])
+                for sf in cls.static_fields {
+                    if sf.name == want && (sf.access_flags & 0x4000u16) != 0u16 && sf.slot_idx < cls.static_vals.len() {
+                        return (true, .Some(cls.static_vals[sf.slot_idx]))
+                    }
+                }
+                vm.throw_named("java/lang/IllegalArgumentException", "No enum constant $owner.$want")
+                return (true, .None)
+            }
+        }
     }
 
     if owner == "java/lang/Enum" {
@@ -3203,7 +3247,10 @@ pub fn Vm.exec_native_lang(
                     let pt = if ti < ptags.len() { ptags[ti] } else { 'L' }
                     cargs.push(vm.unbox_if_needed(raw_args[pi], pt))
                 }
+                let uninhibit = vm.gc_inhibit_depth == 1u32
+                if uninhibit { vm.gc_inhibit_depth = 0u32 }
                 let rv = vm.invoke_method_nested(rm.owner_class_id, rm.member_idx, cargs)
+                if uninhibit { vm.gc_inhibit_depth = 1u32 }
                 if ret_tag == 'V' { return (true, .None) }
                 let out_v = if ret_tag == 'L' && rtag != 'L' && rtag != 'V' {
                     vm.box_if_needed(rv, rtag)

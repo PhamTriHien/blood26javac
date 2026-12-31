@@ -28,6 +28,7 @@ pub struct VmThread {
     pub active_exception: Option<vm.runtime.JvmVal>
     pub thread_locals: Map<u32, vm.runtime.JvmVal>
     pub is_daemon: bool = false
+    pub in_native_io: bool = false
 }
 
 pub struct VmRunResult {
@@ -38,6 +39,8 @@ pub struct VmRunResult {
     pub gc_runs: u64
     pub total_allocs: u64
     pub instructions_executed: u64
+    pub jit_compiled: u64 = 0
+    pub jit_calls: u64 = 0
 }
 
 pub struct Vm {
@@ -64,6 +67,15 @@ pub struct Vm {
     pub sys_loader_id: u32
     pub gc_inhibit_depth: u32 = 0
     pub native_roots: Vec<u32> = []
+    pub jit: JitEngine = JitEngine.new(true, 64u32)
+    pub jni_env_addr: u64 = 0u64
+    pub jni_ver_stub: vm.native.ExecBlock = vm.native.ExecBlock { addr: 0u64, size: 0u64 }
+    pub jni_registered_natives: Map<str, u64> = Map.new()
+    pub real_native_allocs: Map<u64, u64> = Map.new()
+    pub net_sockets: Map<u32, VmNetSocket> = Map.new()
+    pub net_selectors: Map<u32, VmNetSelector> = Map.new()
+    pub sel_key_map: Map<u32, (u32, u32)> = Map.new()
+    pub io_rewound: bool = false
 }
 
 @overflow(wrap)
@@ -175,6 +187,18 @@ pub fn Vm.new(move classpath: Vec<javac.file.ClasspathEntry>, release: u16, stre
         let iuoid = heap.alloc_object(iucid, [])
         loader.classes[iucid.to_u64()].static_vals[0] = .Ref { id: iuoid }
     }
+    for ecid_u64 in 0..loader.classes.len() {
+        if loader.classes[ecid_u64].is_builtin && loader.classes[ecid_u64].super_name == "java/lang/Enum" && !loader.classes[ecid_u64].static_fields.is_empty() {
+            let sfs = loader.classes[ecid_u64].static_fields.clone()
+            for si in 0..sfs.len() {
+                if (sfs[si].access_flags & 0x4000u16) != 0u16 {
+                    let nid = heap.alloc_string(str_cls_id, sfs[si].name.clone(), true)
+                    let eoid = heap.alloc_object(ecid_u64.to_u32(), [.Ref { id: nid }, .Int { v: si.to_i32() }])
+                    loader.classes[ecid_u64].static_vals[si] = .Ref { id: eoid }
+                }
+            }
+        }
+    }
     let main_thread = VmThread {
         id: 1,
         name: "main",
@@ -185,9 +209,9 @@ pub fn Vm.new(move classpath: Vec<javac.file.ClasspathEntry>, release: u16, stre
         thread_locals: Map.new(),
     }
     let props: Map<str, str> = Map.new()
-    props.insert("java.version", "26.6.0")
+    props.insert("java.version", "26.7.0")
     props.insert("java.specification.version", "26")
-    props.insert("java.runtime.version", "26.6.0+blood")
+    props.insert("java.runtime.version", "26.7.0+blood")
     props.insert("java.vm.name", "blood26java Pure-Blood JVM")
     props.insert("java.vendor", "blood26javac")
     props.insert("os.name", "Windows 11")
@@ -270,7 +294,27 @@ pub fn Vm.collect_roots(vm: Vm) -> Vec<u32> {
     for nr in vm.native_roots {
         roots.push(nr)
     }
+    for sid in vm.net_sockets.keys_view() {
+        roots.push(sid)
+    }
+    for sel_id in vm.net_selectors.keys_view() {
+        roots.push(sel_id)
+        if vm.net_selectors.lookup(sel_id) is .Some(ns) {
+            roots.push(ns.selected_set_oid)
+            for ke in ns.keys {
+                roots.push(ke.key_obj_id)
+                roots.push(ke.chan_obj_id)
+            }
+        }
+    }
     roots
+}
+
+pub fn Vm.shutdown_resources(mut vm: Vm) needs { std.sys.Net, std.sys.Poll, vm.native.Kernel32 } {
+    vm.close_all_net()
+    vm.jit.dispose()
+    vm.dispose_jni_and_native_mem()
+    vm.native_reg.unload_all()
 }
 
 priv fn Vm.maybe_gc(mut vm: Vm) {
@@ -425,7 +469,7 @@ pub fn Vm.throw_named(mut vm: Vm, exc_internal: str, msg: str) {
     vm.threads[vm.cur_thread_idx].active_exception = .Some(.Ref { id: oid })
 }
 
-pub fn Vm.ensure_clinit(mut vm: Vm, class_id: u32) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn Vm.ensure_clinit(mut vm: Vm, class_id: u32) needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let ci = class_id.to_u64()
     if vm.loader.classes[ci].clinit_done { return }
     vm.loader.classes[ci].clinit_done = true
@@ -543,7 +587,7 @@ pub fn Vm.val_hash_code(vm: Vm, val: vm.runtime.JvmVal) -> i32 {
     }
 }
 
-pub fn Vm.val_equals_virt(mut vm: Vm, a: vm.runtime.JvmVal, b: vm.runtime.JvmVal) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn Vm.val_equals_virt(mut vm: Vm, a: vm.runtime.JvmVal, b: vm.runtime.JvmVal) -> bool needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if vm.val_equals(a, b) { return true }
     if a is .Ref { id: x } && b is .Ref { id: y } {
         if x.to_u64() >= vm.heap.slots.len() || y.to_u64() >= vm.heap.slots.len() { return false }
@@ -608,7 +652,7 @@ pub fn Vm.val_equals_virt(mut vm: Vm, a: vm.runtime.JvmVal, b: vm.runtime.JvmVal
     false
 }
 
-pub fn Vm.val_hash_code_virt(mut vm: Vm, val: vm.runtime.JvmVal) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn Vm.val_hash_code_virt(mut vm: Vm, val: vm.runtime.JvmVal) -> i32 needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if val is .Ref { id } {
         if vm.heap.get_str(id) is .Some(s) { return jvm_hash_str(s) }
         if id.to_u64() < vm.heap.slots.len() {
@@ -697,7 +741,7 @@ pub fn Vm.resolve_lambda_dispatch(mut vm: Vm, lc: vm.runtime.LambdaClosure, call
     (0, 0, move full_args)
 }
 
-pub fn Vm.invoke_functional(mut vm: Vm, fn_obj: vm.runtime.JvmVal, fallback_name: str, args: Vec<vm.runtime.JvmVal>) -> vm.runtime.JvmVal needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn Vm.invoke_functional(mut vm: Vm, fn_obj: vm.runtime.JvmVal, fallback_name: str, args: Vec<vm.runtime.JvmVal>) -> vm.runtime.JvmVal needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     vm.gc_inhibit_depth += 1
     let res: vm.runtime.JvmVal = if fn_obj is .Ref { id: rid } {
         let lc_opt: Option<vm.runtime.LambdaClosure> = if vm.heap.slots[rid.to_u64()] is .Obj { obj } { obj.lambda_target.clone() } else { .None }
@@ -766,28 +810,40 @@ priv fn default_for_ret_tag(ret_tag: u8) -> Option<vm.runtime.JvmVal> {
     else { .Some(.Int { v: 0 }) }
 }
 
-priv fn Vm.guard_native_ret(vm: Vm, res: Option<vm.runtime.JvmVal>, ret_tag: u8) -> Option<vm.runtime.JvmVal> {
+priv fn Vm.guard_native_ret(mut vm: Vm, res: Option<vm.runtime.JvmVal>, ret_tag: u8) -> Option<vm.runtime.JvmVal> {
+    if vm.io_rewound {
+        vm.io_rewound = false
+        return .None
+    }
     if res is .Some(_) || ret_tag == 'V' { return res }
     let ti = vm.cur_thread_idx
     if ti < vm.threads.len() && vm.threads[ti].active_exception is .Some(_) { return .None }
     default_for_ret_tag(ret_tag)
 }
 
-pub fn Vm.exec_native(mut vm: Vm, owner: str, name: str, desc: str, args: Vec<vm.runtime.JvmVal>, ret_tag: u8) -> Option<vm.runtime.JvmVal> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn Vm.exec_native(mut vm: Vm, owner: str, name: str, desc: str, args: Vec<vm.runtime.JvmVal>, ret_tag: u8) -> Option<vm.runtime.JvmVal> needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     vm.gc_inhibit_depth += 1
     let out_res: Option<vm.runtime.JvmVal> = {
-        let (h0, r0) = vm.exec_native_regex(owner, name, desc, args, ret_tag)
-        if h0 { vm.guard_native_ret(r0, ret_tag) }
+        let (hlw, rlw) = vm.exec_native_lwjgl(owner, name, desc, args, ret_tag)
+        if hlw { vm.guard_native_ret(rlw, ret_tag) }
         else {
-            let (hm, rm) = vm.exec_native_math(owner, name, desc, args, ret_tag)
-            if hm { vm.guard_native_ret(rm, ret_tag) }
+            let (hnio, rnio) = vm.exec_native_nio_net(owner, name, desc, args, ret_tag)
+            if hnio { vm.guard_native_ret(rnio, ret_tag) }
             else {
-                let (h1, r1) = vm.exec_native_lang(owner, name, desc, args, ret_tag)
-                if h1 { vm.guard_native_ret(r1, ret_tag) }
+                let (h0, r0) = vm.exec_native_regex(owner, name, desc, args, ret_tag)
+                if h0 { vm.guard_native_ret(r0, ret_tag) }
                 else {
-                    let (h2, r2) = vm.exec_native_util(owner, name, desc, args, ret_tag)
-                    if h2 { vm.guard_native_ret(r2, ret_tag) }
-                    else { default_for_ret_tag(ret_tag) }
+                    let (hm, rm) = vm.exec_native_math(owner, name, desc, args, ret_tag)
+                    if hm { vm.guard_native_ret(rm, ret_tag) }
+                    else {
+                        let (h1, r1) = vm.exec_native_lang(owner, name, desc, args, ret_tag)
+                        if h1 { vm.guard_native_ret(r1, ret_tag) }
+                        else {
+                            let (h2, r2) = vm.exec_native_util(owner, name, desc, args, ret_tag)
+                            if h2 { vm.guard_native_ret(r2, ret_tag) }
+                            else { default_for_ret_tag(ret_tag) }
+                        }
+                    }
                 }
             }
         }
@@ -988,7 +1044,7 @@ priv fn Vm.handle_exception(mut vm: Vm, entry_depth: u64) -> bool {
     false
 }
 
-priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<vm.runtime.JvmVal>> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<vm.runtime.JvmVal>> needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let ti = vm.cur_thread_idx
     if vm.threads[ti].frames.len() <= entry_depth {
         return .Some(.None)
@@ -1566,8 +1622,27 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
                     if !vm.loader.classes[tcid.to_u64()].is_builtin {
                         if vm.loader.find_method(tcid, mname, mdesc) is .Some((fcid, fmid)) {
                             if !vm.loader.classes[fcid.to_u64()].is_builtin {
-                                vm.threads[ti].frames.push(vm.new_frame(fcid, fmid, call_args, op != 184))
-                                dispatched = true
+                                let is_nat = vm.loader.classes[fcid.to_u64()].methods[fmid].is_native || (vm.loader.classes[fcid.to_u64()].methods[fmid].access_flags & 0x0100u16) != 0u16
+                                if is_nat {
+                                    let f_owner = vm.loader.classes[fcid.to_u64()].name.clone()
+                                    let (jh, jrv) = vm.try_exec_jni_symbol(f_owner, mname, mdesc, call_args, op != 184, rtag)
+                                    if jh {
+                                        if rtag != 'V' {
+                                            if jrv is .Some(rv) { vm.threads[ti].frames[fi].stack.push(rv) }
+                                        }
+                                        dispatched = true
+                                    }
+                                } else {
+                                    if vm.try_jit_invoke(fcid, fmid, call_args, op != 184) is .Some(rv_opt) {
+                                        if rtag != 'V' {
+                                            if rv_opt is .Some(rv) { vm.threads[ti].frames[fi].stack.push(rv) }
+                                        }
+                                        dispatched = true
+                                    } else {
+                                        vm.threads[ti].frames.push(vm.new_frame(fcid, fmid, call_args, op != 184))
+                                        dispatched = true
+                                    }
+                                }
                             }
                         }
                     }
@@ -1575,7 +1650,7 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
             }
             if !dispatched {
                 let is_appendable_target = target_owner == "java/lang/StringBuilder" || target_owner == "java/lang/StringBuffer" || target_owner == "java/io/StringWriter" || target_owner == "java/io/PrintWriter" || target_owner == "java/io/PrintStream" || target_owner == "java/io/OutputStreamWriter"
-                let is_io_base = owner == "java/io/Reader" || owner == "java/io/Writer" || owner == "java/io/InputStream" || owner == "java/io/OutputStream" || owner == "java/io/Closeable" || owner == "java/lang/AutoCloseable" || owner == "java/io/Flushable"
+                let is_io_base = owner == "java/io/Reader" || owner == "java/io/Writer" || owner == "java/io/InputStream" || owner == "java/io/OutputStream" || owner == "java/io/Closeable" || owner == "java/lang/AutoCloseable" || owner == "java/io/Flushable" || owner == "java/nio/channels/Channel" || owner == "java/nio/channels/InterruptibleChannel" || owner == "java/nio/channels/SelectableChannel" || owner == "java/nio/channels/spi/AbstractSelectableChannel" || owner == "java/nio/channels/spi/AbstractInterruptibleChannel"
                 let rec_has_list = if !call_args.is_empty() && call_args[0] is .Ref { id: r0 } && r0.to_u64() < vm.heap.slots.len() && vm.heap.slots[r0.to_u64()] is .Obj { obj: ro } { ro.list_items is .Some(_) } else { false }
                 let rec_has_map = if !call_args.is_empty() && call_args[0] is .Ref { id: r0 } && r0.to_u64() < vm.heap.slots.len() && vm.heap.slots[r0.to_u64()] is .Obj { obj: ro } { ro.map_entries is .Some(_) } else { false }
                 let eff_owner = if (mname == "getClass" && mdesc == "()Ljava/lang/Class;") || mname == "wait" || mname == "notify" || mname == "notifyAll" {
@@ -1774,7 +1849,7 @@ priv fn Vm.step_one_instruction(mut vm: Vm, entry_depth: u64) -> Option<Option<v
     .None
 }
 
-pub fn Vm.invoke_method_nested(mut vm: Vm, class_id: u32, method_idx: u64, args: Vec<vm.runtime.JvmVal>) -> vm.runtime.JvmVal needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn Vm.invoke_method_nested(mut vm: Vm, class_id: u32, method_idx: u64, args: Vec<vm.runtime.JvmVal>) -> vm.runtime.JvmVal needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let ti = vm.cur_thread_idx
     let is_static = (vm.loader.classes[class_id.to_u64()].methods[method_idx].access_flags & 0x0008u16) != 0
     let entry_depth = vm.threads[ti].frames.len()
@@ -1787,7 +1862,7 @@ pub fn Vm.invoke_method_nested(mut vm: Vm, class_id: u32, method_idx: u64, args:
     .Null
 }
 
-priv fn Vm.wake_ready_threads(mut vm: Vm) {
+pub fn Vm.wake_ready_threads(mut vm: Vm) {
     let now = std.perf.now_ns()
     for i in 0..vm.threads.len() {
         match vm.threads[i].state {
@@ -1816,7 +1891,7 @@ priv fn Vm.pick_next_runnable(vm: Vm) -> Option<u64> {
     .None
 }
 
-pub fn Vm.run_main(mut vm: Vm, main_internal: str, prog_args: Vec<str>) -> VmRunResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn Vm.run_main(mut vm: Vm, main_internal: str, prog_args: Vec<str>) -> VmRunResult needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let Some(cid) = vm.loader.load_class(main_internal) else {
         let err = (vm.loader.last_error ?? "Could not find or load main class ${main_internal.replace("/", ".")}").clone()
         return VmRunResult {
@@ -1864,6 +1939,7 @@ pub fn Vm.run_main(mut vm: Vm, main_internal: str, prog_args: Vec<str>) -> VmRun
                         if !t.is_daemon && t.state is .Sleeping { .. } { break true }
                     } else { false }
                     if !has_waiting { break }
+                    std.time.sleep(std.time.millis(1i64))
                     continue
                 }
             }
@@ -1881,7 +1957,9 @@ pub fn Vm.run_main(mut vm: Vm, main_internal: str, prog_args: Vec<str>) -> VmRun
                     if ti == 0 {
                         let trace = vm.format_exception_trace(ex)
                         vm.stderr.push_str("Exception in thread \"${vm.threads[ti].name}\" $trace")
-                        vm.native_reg.unload_all()
+                        let jc = vm.jit.total_compiled
+                        let jk = vm.jit.total_jit_calls
+                        vm.shutdown_resources()
                         return VmRunResult {
                             exit_code: 1,
                             stdout: vm.stdout.to_str() ?? "",
@@ -1890,6 +1968,8 @@ pub fn Vm.run_main(mut vm: Vm, main_internal: str, prog_args: Vec<str>) -> VmRun
                             gc_runs: vm.heap.gc_runs,
                             total_allocs: vm.heap.total_allocs,
                             instructions_executed: vm.instructions,
+                            jit_compiled: jc,
+                            jit_calls: jk,
                         }
                     } else {
                         let trace = vm.format_exception_trace(ex)
@@ -1909,7 +1989,9 @@ pub fn Vm.run_main(mut vm: Vm, main_internal: str, prog_args: Vec<str>) -> VmRun
         }
     }
 
-    vm.native_reg.unload_all()
+    let jc = vm.jit.total_compiled
+    let jk = vm.jit.total_jit_calls
+    vm.shutdown_resources()
     VmRunResult {
         exit_code: vm.halt_exit_code ?? 0u8,
         stdout: vm.stdout.to_str() ?? "",
@@ -1918,5 +2000,7 @@ pub fn Vm.run_main(mut vm: Vm, main_internal: str, prog_args: Vec<str>) -> VmRun
         gc_runs: vm.heap.gc_runs,
         total_allocs: vm.heap.total_allocs,
         instructions_executed: vm.instructions,
+        jit_compiled: jc,
+        jit_calls: jk,
     }
 }

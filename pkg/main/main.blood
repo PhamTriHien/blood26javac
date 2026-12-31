@@ -1,6 +1,6 @@
 namespace javac.main
 
-pub const VERSION_STRING: str = "blood26javac 26.6.0 (OpenJDK 26 port / Blood 0.0.26)"
+pub const VERSION_STRING: str = "blood26javac 26.7.0 (OpenJDK 26 port / Blood 0.0.26)"
 
 pub struct CliArgs {
     pub options: javac.util.Options
@@ -229,7 +229,7 @@ priv fn usage_text() -> str {
     """
 }
 
-priv fn run_in_process_blood(files: Vec<str>, run_args: Vec<str>, options: javac.util.Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn run_in_process_blood(files: Vec<str>, run_args: Vec<str>, options: javac.util.Options) -> u8 needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let inputs: Vec<javac.api.SourceInput> = []
     for p in files {
         let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch {
@@ -263,7 +263,7 @@ priv fn run_in_process_blood(files: Vec<str>, run_args: Vec<str>, options: javac
     run_res.exit_code
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, vm.native.Kernel32 } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let expanded = match expand_argfiles(args, 0) {
         .Ok(v) => v
         .Err(e) => {
@@ -304,9 +304,15 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
-            run_cli(std.os.args())
+    provide { std.Unsafe } {
+        provide { std.tasks.PoolTasks } {
+            provide { std.sys.Host } {
+                provide { vm.native.Kernel32 } {
+                    provide { vm.native.Call } {
+                        run_cli(std.os.args())
+                    }
+                }
+            }
         }
     }
 }

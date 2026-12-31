@@ -1,0 +1,1296 @@
+namespace vm.exec
+
+pub const SEL_OP_READ: i32 = 1
+pub const SEL_OP_WRITE: i32 = 4
+pub const SEL_OP_CONNECT: i32 = 8
+pub const SEL_OP_ACCEPT: i32 = 16
+
+pub struct VmNetSocket {
+    pub raw_fd: i32
+    pub is_server: bool
+    pub blocking: bool
+    pub connected: bool
+    pub connect_pending: bool
+    pub closed: bool
+    pub local_host: str
+    pub local_port: u16
+    pub remote_host: str
+    pub remote_port: u16
+    pub so_timeout_ms: u64
+}
+
+@derive(Copy)
+pub struct VmSelKeyEntry {
+    pub key_obj_id: u32
+    pub chan_obj_id: u32
+    pub raw_fd: i32
+    pub interest_ops: i32
+    pub ready_ops: i32
+    pub valid: bool
+}
+
+pub struct VmNetSelector {
+    pub poller: std.sys.Poller
+    pub keys: Vec<VmSelKeyEntry>
+    pub selected_set_oid: u32
+    pub wakeup_flag: bool
+    pub closed: bool
+}
+
+pub fn Vm.close_all_net(mut vm: Vm) needs { std.sys.Net, std.sys.Poll } {
+    let sel_ids: Vec<u32> = []
+    for k in vm.net_selectors.keys_view() {
+        sel_ids.push(k)
+    }
+    for sid in sel_ids {
+        if vm.net_selectors.remove(sid) is .Some(ns_in) {
+            let ns = ns_in
+            if !ns.closed {
+                let _ = try { std.sys.Poll.close(mut ns.poller)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+    let sock_ids: Vec<u32> = []
+    for k in vm.net_sockets.keys_view() {
+        sock_ids.push(k)
+    }
+    for cid in sock_ids {
+        if vm.net_sockets.remove(cid) is .Some(sk) {
+            if !sk.closed && sk.raw_fd >= 0 {
+                std.sys.Net.close_quiet(std.os.from_raw(sk.raw_fd))
+            }
+        }
+    }
+    vm.sel_key_map = Map.new()
+}
+
+priv fn extract_inet_addr(vm: Vm, addr_val: vm.runtime.JvmVal, for_listen: bool) -> (str, u16, std.sys.SocketAddr) {
+    let host = "127.0.0.1"
+    let port: u16 = 0u16
+    if addr_val is .Ref { id: aid } && aid.to_u64() < vm.heap.slots.len() && vm.heap.slots[aid.to_u64()] is .Obj { obj } {
+        host = (obj.sb_buf ?? "0.0.0.0").clone()
+        let p_i32 = if obj.atomic_val is .Some(av) { av.as_int() } else { 0 }
+        if p_i32 >= 0 && p_i32 <= 65535 { port = p_i32.to_u16() }
+    }
+    let h_trim = host.trim()
+    let saddr: std.sys.SocketAddr = if h_trim == "0.0.0.0" || h_trim.is_empty() {
+        if for_listen { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.localhost(port) }
+    } else if h_trim == "localhost" || h_trim == "127.0.0.1" {
+        std.sys.SocketAddr.localhost(port)
+    } else if h_trim == "::1" {
+        std.sys.SocketAddr.localhost_v6(port)
+    } else if h_trim == "::" {
+        if for_listen { std.sys.SocketAddr.unspecified_v6(port) } else { std.sys.SocketAddr.localhost_v6(port) }
+    } else {
+        try {
+            std.sys.SocketAddr.parse_ip(h_trim, port)?
+        } catch {
+            std.Malformed { .. } => {
+                let dns_opt: Option<std.sys.SocketAddr> = try {
+                    let addrs = std.sys.SocketAddr.from_dns([h_trim.clone()], port)?
+                    if !addrs.is_empty() { .Some(addrs[0]) } else { .None }
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                dns_opt ?? std.sys.SocketAddr.localhost(port)
+            }
+        }
+    }
+    (move host, port, saddr)
+}
+
+priv fn alloc_inet_socket_addr(mut vm: Vm, host: str, port: u16) -> vm.runtime.JvmVal {
+    let cid = vm.loader.by_name.lookup("java/net/InetSocketAddress") ?? 0u32
+    let oid = vm.heap.alloc_object(cid, [])
+    vm.heap.set_sb_buf(oid, host.clone())
+    vm.heap.set_atomic_val(oid, .Int { v: port.to_i32() })
+    .Ref { id: oid }
+}
+
+priv fn ops_to_interest(ops: i32) -> std.sys.Interest {
+    let want_r = (ops & (SEL_OP_READ | SEL_OP_ACCEPT)) != 0
+    let want_w = (ops & (SEL_OP_WRITE | SEL_OP_CONNECT)) != 0
+    if want_r && want_w {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_r {
+        std.sys.Interest.of(.Readable)
+    } else if want_w {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+pub fn Vm.has_other_runnable_thread(vm: Vm) -> bool {
+    let cur = vm.cur_thread_idx
+    for i in 0..vm.threads.len() {
+        if i != cur && !vm.threads[i].in_native_io {
+            let st = vm.threads[i].state
+            if st is .Runnable || st is .Created { .. } || st is .Sleeping { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Vm.any_other_in_native_io(vm: Vm) -> bool {
+    let cur = vm.cur_thread_idx
+    for i in 0..vm.threads.len() {
+        if i != cur && vm.threads[i].in_native_io {
+            return true
+        }
+    }
+    false
+}
+
+priv fn yield_rewind_native_io(
+    mut vm: Vm,
+    args: Vec<vm.runtime.JvmVal>,
+) -> (bool, Option<vm.runtime.JvmVal>) {
+    let ti = vm.cur_thread_idx
+    if ti < vm.threads.len() && !vm.threads[ti].frames.is_empty() {
+        let fi = vm.threads[ti].frames.len() - 1u64
+        for a in args {
+            vm.threads[ti].frames[fi].stack.push(a)
+        }
+        vm.threads[ti].frames[fi].pc = vm.threads[ti].frames[fi].throw_pc
+        vm.io_rewound = true
+        vm.should_yield = true
+    }
+    (true, .None)
+}
+
+pub fn Vm.step_other_threads_slice(
+    mut vm: Vm,
+    budget: u32,
+) needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
+    if vm.threads.len() <= 1u64 {
+        return
+    }
+    let saved_ti = vm.cur_thread_idx
+    let prev_io = if saved_ti < vm.threads.len() { vm.threads[saved_ti].in_native_io } else { false }
+    if saved_ti < vm.threads.len() {
+        vm.threads[saved_ti].in_native_io = true
+    }
+    vm.wake_ready_threads()
+    let total = vm.threads.len()
+    for off in 1..total {
+        let idx = (saved_ti + off) % total
+        if !vm.threads[idx].in_native_io && vm.threads[idx].state is .Runnable && !vm.threads[idx].frames.is_empty() {
+            vm.cur_thread_idx = idx
+            let saved_yield = vm.should_yield
+            vm.should_yield = false
+            let k: u32 = 0u32
+            while k < budget && !vm.should_yield && vm.halt_exit_code is .None {
+                if vm.threads[idx].frames.is_empty() {
+                    vm.threads[idx].state = .Terminated
+                    break
+                }
+                let entry_d = vm.threads[idx].frames.len()
+                if entry_d == 0u64 { break }
+                if vm.step_one_instruction(0u64) is .Some(_) {
+                    vm.threads[idx].state = .Terminated
+                    break
+                }
+                k += 1u32
+            }
+            vm.should_yield = saved_yield
+        }
+    }
+    vm.cur_thread_idx = saved_ti
+    if saved_ti < vm.threads.len() {
+        vm.threads[saved_ti].in_native_io = prev_io
+    }
+}
+
+priv fn wait_connect_blocking(
+    mut vm: Vm,
+    raw: i32,
+    max_ms: u64,
+) -> bool needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
+    let p_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let Some(poller_in) = p_opt else { return false }
+    let poller = poller_in
+    let _ = try {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let waited: u64 = 0u64
+    let writable = false
+    while waited < max_ms && !writable {
+        if vm.has_other_runnable_thread() {
+            vm.step_other_threads_slice(128u32)
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
+        for ev in events {
+            if ev.writable || ev.error || ev.hangup {
+                writable = true
+            }
+        }
+        waited += 2u64
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    if !writable { return false }
+    let tfd = std.os.from_raw(raw)
+    let ok = try { std.sys.Net.connect_finish(tfd)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move tfd)
+    ok
+}
+
+priv fn register_channel_with_selector(
+    mut vm: Vm,
+    chan_oid: u32,
+    sel_oid: u32,
+    ops: i32,
+    att: vm.runtime.JvmVal,
+) -> Option<vm.runtime.JvmVal> needs { std.sys.Poll } {
+    let Some(sk) = vm.net_sockets.lookup(chan_oid) else {
+        vm.throw_named("java/nio/channels/ClosedChannelException", "channel not open")
+        return .None
+    }
+    if sk.closed || sk.raw_fd < 0 {
+        vm.throw_named("java/nio/channels/ClosedChannelException", "channel closed")
+        return .None
+    }
+    let Some(ns_in) = vm.net_selectors.remove(sel_oid) else {
+        vm.throw_named("java/nio/channels/ClosedSelectorException", "selector not open")
+        return .None
+    }
+    let ns = ns_in
+    if ns.closed {
+        vm.net_selectors.insert(sel_oid, move ns)
+        vm.throw_named("java/nio/channels/ClosedSelectorException", "selector closed")
+        return .None
+    }
+
+    for ki in 0..ns.keys.len() {
+        if ns.keys[ki].chan_obj_id == chan_oid && ns.keys[ki].valid {
+            let koid = ns.keys[ki].key_obj_id
+            ns.keys[ki].interest_ops = ops
+            let _ = try {
+                std.sys.Poll.modify(mut ns.poller, sk.raw_fd, std.sys.Token { raw: koid.to_u64() }, ops_to_interest(ops))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            vm.heap.set_obj_field(koid, 0u64, att)
+            vm.net_selectors.insert(sel_oid, move ns)
+            return .Some(.Ref { id: koid })
+        }
+    }
+
+    let kcid = vm.loader.by_name.lookup("java/nio/channels/SelectionKey") ?? 0u32
+    let koid = vm.heap.alloc_object(kcid, [att])
+    let reg_ok = try {
+        std.sys.Poll.register(mut ns.poller, sk.raw_fd, std.sys.Token { raw: koid.to_u64() }, ops_to_interest(ops))?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.modify(mut ns.poller, sk.raw_fd, std.sys.Token { raw: koid.to_u64() }, ops_to_interest(ops))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+    let _ = reg_ok
+    ns.keys.push(VmSelKeyEntry {
+        key_obj_id: koid,
+        chan_obj_id: chan_oid,
+        raw_fd: sk.raw_fd,
+        interest_ops: ops,
+        ready_ops: 0,
+        valid: true,
+    })
+    vm.sel_key_map.insert(koid, (sel_oid, chan_oid))
+    vm.net_selectors.insert(sel_oid, move ns)
+    .Some(.Ref { id: koid })
+}
+
+priv fn socket_accept_once(mut vm: Vm, srv_oid: u32) -> (i32, u32) needs { std.sys.Net } {
+    // Returns (status, client_chan_oid): status 1 = accepted, 0 = would_block, -1 = error
+    let Some(srv) = vm.net_sockets.lookup(srv_oid) else { return (-1, 0u32) }
+    if srv.closed || srv.raw_fd < 0 { return (-1, 0u32) }
+    let lfd = std.os.from_raw(srv.raw_fd)
+    let acc_res: Result<std.os.Fd, std.sys.IoKind> = try {
+        let cfd = std.sys.Net.accept_nonblocking(lfd)?
+        .Ok(move cfd)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind)
+    }
+    let _ = std.os.into_raw(move lfd)
+    match acc_res {
+        .Ok(cfd) => {
+            let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; true } catch { std.sys.IoError { .. } => false }
+            let lport = try { std.sys.Net.local_port(cfd)? } catch { std.sys.IoError { .. } => srv.local_port }
+            let craw = std.os.into_raw(move cfd)
+            let sc_cid = vm.loader.by_name.lookup("java/nio/channels/SocketChannel") ?? 0u32
+            let coid = vm.heap.alloc_object(sc_cid, [])
+            vm.net_sockets.insert(coid, VmNetSocket {
+                raw_fd: craw,
+                is_server: false,
+                blocking: true,
+                connected: true,
+                connect_pending: false,
+                closed: false,
+                local_host: "127.0.0.1",
+                local_port: lport,
+                remote_host: "127.0.0.1",
+                remote_port: 0u16,
+                so_timeout_ms: 5000u64,
+            })
+            (1, coid)
+        }
+        .Err(kind) => {
+            if kind is .WouldBlock { (0, 0u32) } else { (-1, 0u32) }
+        }
+    }
+}
+
+priv fn socket_recv_bytes(mut vm: Vm, chan_oid: u32, max_len: u64) -> (i32, Vec<u8>) needs { std.sys.Net } {
+    // status: 1 = got data, 0 = would_block, -1 = EOF, -2 = error
+    if max_len == 0u64 { return (1, []) }
+    let Some(sk) = vm.net_sockets.lookup(chan_oid) else { return (-2, []) }
+    if sk.closed || sk.raw_fd < 0 { return (-2, []) }
+    let fd = std.os.from_raw(sk.raw_fd)
+    let buf = std.bytes.Bytes.with_capacity(max_len)
+    let r_res: Result<u64, std.sys.IoKind> = try {
+        let n = std.sys.Net.recv_upto(fd, mut buf, max_len)?
+        .Ok(n)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind)
+    }
+    let _ = std.os.into_raw(move fd)
+    match r_res {
+        .Ok(n) => {
+            if n == 0u64 { (-1, []) } else { (1, std.bytes.Bytes.into_vec(move buf)) }
+        }
+        .Err(kind) => {
+            if kind is .WouldBlock { (0, []) } else { (-2, []) }
+        }
+    }
+}
+
+priv fn socket_send_bytes(mut vm: Vm, chan_oid: u32, data: [u8]) -> (i32, u64) needs { std.sys.Net } {
+    if data.is_empty() { return (1, 0u64) }
+    let Some(sk) = vm.net_sockets.lookup(chan_oid) else { return (-1, 0u64) }
+    if sk.closed || sk.raw_fd < 0 { return (-1, 0u64) }
+    let fd = std.os.from_raw(sk.raw_fd)
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let s_res: Result<u64, std.sys.IoKind> = try {
+        let n = std.sys.Net.send_from(fd, tx, 0u64)?
+        .Ok(n)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind)
+    }
+    let _ = std.os.into_raw(move fd)
+    match s_res {
+        .Ok(n) => (1, n)
+        .Err(kind) => {
+            if kind is .WouldBlock { (0, 0u64) } else { (-1, 0u64) }
+        }
+    }
+}
+
+pub fn Vm.exec_native_nio_net(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    args: Vec<vm.runtime.JvmVal>,
+    ret_tag: u8,
+) -> (bool, Option<vm.runtime.JvmVal>) needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
+    let _ = desc
+    if owner == "java/nio/channels/ServerSocketChannel" || owner == "java/net/ServerSocket" {
+        if name == "open" {
+            let cid = vm.loader.by_name.lookup("java/nio/channels/ServerSocketChannel") ?? 0u32
+            let oid = vm.heap.alloc_object(cid, [])
+            vm.net_sockets.insert(oid, VmNetSocket {
+                raw_fd: -1,
+                is_server: true,
+                blocking: true,
+                connected: false,
+                connect_pending: false,
+                closed: false,
+                local_host: "0.0.0.0",
+                local_port: 0u16,
+                remote_host: "",
+                remote_port: 0u16,
+                so_timeout_ms: 5000u64,
+            })
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: oid } {
+            if name == "<init>" {
+                vm.net_sockets.insert(oid, VmNetSocket {
+                    raw_fd: -1,
+                    is_server: true,
+                    blocking: true,
+                    connected: false,
+                    connect_pending: false,
+                    closed: false,
+                    local_host: "0.0.0.0",
+                    local_port: 0u16,
+                    remote_host: "",
+                    remote_port: 0u16,
+                    so_timeout_ms: 5000u64,
+                })
+                if args.len() >= 2 {
+                    let port_i = args[1].as_int()
+                    let port_u: u16 = if port_i >= 0 && port_i <= 65535 { port_i.to_u16() } else { 0u16 }
+                    let backlog: i32 = if args.len() >= 3 { args[2].as_int() } else { 128 }
+                    let saddr = std.sys.SocketAddr.localhost(port_u)
+                    let l_opt: Option<std.os.Fd> = try {
+                        let fd = std.sys.Net.listen(saddr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: if backlog > 0 { backlog } else { 128 }, v6_only: .None })?
+                        .Some(move fd)
+                    } catch {
+                        std.sys.IoError { .. } => .None
+                    }
+                    match l_opt {
+                        .Some(fd) => {
+                            let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+                            let actual_port = try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => port_u }
+                            let raw = std.os.into_raw(move fd)
+                            vm.net_sockets.insert(oid, VmNetSocket {
+                                raw_fd: raw,
+                                is_server: true,
+                                blocking: true,
+                                connected: false,
+                                connect_pending: false,
+                                closed: false,
+                                local_host: "127.0.0.1",
+                                local_port: actual_port,
+                                remote_host: "",
+                                remote_port: 0u16,
+                                so_timeout_ms: 5000u64,
+                            })
+                        }
+                        .None => {
+                            vm.throw_named("java/io/IOException", "ServerSocket bind failed on port $port_u")
+                        }
+                    }
+                }
+                return (true, .None)
+            }
+            if name == "bind" && args.len() >= 2 {
+                let (h_str, req_port, saddr) = extract_inet_addr(vm, args[1], true)
+                let backlog: i32 = if args.len() >= 3 { args[2].as_int() } else { 128 }
+                let cur_blk = match vm.net_sockets.lookup(oid) { .Some(s) => s.blocking, .None => true }
+                let l_opt: Option<std.os.Fd> = try {
+                    let fd = std.sys.Net.listen(saddr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: if backlog > 0 { backlog } else { 128 }, v6_only: .None })?
+                    .Some(move fd)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match l_opt {
+                    .Some(fd) => {
+                        let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+                        let actual_port = try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => req_port }
+                        let raw = std.os.into_raw(move fd)
+                        vm.net_sockets.insert(oid, VmNetSocket {
+                            raw_fd: raw,
+                            is_server: true,
+                            blocking: cur_blk,
+                            connected: false,
+                            connect_pending: false,
+                            closed: false,
+                            local_host: if h_str == "0.0.0.0" || h_str.is_empty() { "127.0.0.1" } else { h_str },
+                            local_port: actual_port,
+                            remote_host: "",
+                            remote_port: 0u16,
+                            so_timeout_ms: 5000u64,
+                        })
+                    }
+                    .None => {
+                        vm.throw_named("java/io/IOException", "ServerSocketChannel.bind failed")
+                        return (true, .None)
+                    }
+                }
+                return (true, if ret_tag == 'V' { .None } else { .Some(args[0]) })
+            }
+            if name == "configureBlocking" && args.len() >= 2 {
+                let blk = args[1].as_int() != 0
+                if vm.net_sockets.lookup(oid) is .Some(sk_in) {
+                    let sk = sk_in
+                    sk.blocking = blk
+                    vm.net_sockets.insert(oid, move sk)
+                }
+                return (true, .Some(args[0]))
+            }
+            if name == "isBlocking" {
+                let blk = match vm.net_sockets.lookup(oid) { .Some(s) => s.blocking, .None => true }
+                return (true, .Some(.Int { v: if blk { 1 } else { 0 } }))
+            }
+            if name == "setSoTimeout" && args.len() >= 2 {
+                let ms = args[1].as_int()
+                if vm.net_sockets.lookup(oid) is .Some(sk_in) {
+                    let sk = sk_in
+                    sk.so_timeout_ms = if ms <= 0 { 5000u64 } else { ms.to_u64() }
+                    vm.net_sockets.insert(oid, move sk)
+                }
+                return (true, .None)
+            }
+            if name == "setOption" || name == "setReuseAddress" {
+                return (true, if ret_tag == 'V' { .None } else { .Some(args[0]) })
+            }
+            if name == "socket" {
+                return (true, .Some(args[0]))
+            }
+            if name == "getLocalPort" {
+                let p = match vm.net_sockets.lookup(oid) { .Some(s) => s.local_port.to_i32(), .None => -1 }
+                return (true, .Some(.Int { v: p }))
+            }
+            if name == "getLocalAddress" || name == "getLocalSocketAddress" {
+                let (h, p) = match vm.net_sockets.lookup(oid) { .Some(s) => (s.local_host.clone(), s.local_port), .None => ("127.0.0.1", 0u16) }
+                return (true, .Some(alloc_inet_socket_addr(mut vm, h, p)))
+            }
+            if name == "register" && args.len() >= 3 && args[1] is .Ref { id: sel_oid } {
+                let ops = args[2].as_int()
+                let att: vm.runtime.JvmVal = if args.len() >= 4 { args[3] } else { .Null }
+                return (true, register_channel_with_selector(mut vm, oid, sel_oid, ops, att))
+            }
+            if name == "accept" {
+                let is_blk = match vm.net_sockets.lookup(oid) { .Some(s) => s.blocking, .None => true }
+                let max_ms = match vm.net_sockets.lookup(oid) { .Some(s) => s.so_timeout_ms, .None => 5000u64 }
+                let waited: u64 = 0u64
+                while true {
+                    let (st, coid) = socket_accept_once(mut vm, oid)
+                    if st == 1 {
+                        if owner == "java/net/ServerSocket" {
+                            let s_cid = vm.loader.by_name.lookup("java/net/Socket") ?? 0u32
+                            let slot = std.Vec.replace(mut vm.heap.slots, coid.to_u64(), .Free) ?? .Free
+                            if slot is .Obj { obj } {
+                                let mo = obj
+                                mo.class_id = s_cid
+                                vm.heap.slots[coid.to_u64()] = .Obj { obj: move mo }
+                            }
+                        }
+                        return (true, .Some(.Ref { id: coid }))
+                    }
+                    if st < 0 {
+                        vm.throw_named("java/io/IOException", "accept failed on closed/unbound server socket")
+                        return (true, .None)
+                    }
+                    if !is_blk {
+                        return (true, .Some(.Null))
+                    }
+                    if vm.any_other_in_native_io() {
+                        return yield_rewind_native_io(mut vm, args)
+                    }
+                    if vm.has_other_runnable_thread() {
+                        vm.step_other_threads_slice(256u32)
+                    } else {
+                        std.time.sleep(std.time.millis(1i64))
+                        waited += 1u64
+                        if waited >= max_ms {
+                            vm.throw_named("java/net/SocketTimeoutException", "accept timed out")
+                            return (true, .None)
+                        }
+                    }
+                }
+            }
+            if name == "isOpen" {
+                let open = match vm.net_sockets.lookup(oid) { .Some(s) => !s.closed, .None => false }
+                return (true, .Some(.Int { v: if open { 1 } else { 0 } }))
+            }
+            if name == "isClosed" {
+                let cl = match vm.net_sockets.lookup(oid) { .Some(s) => s.closed, .None => true }
+                return (true, .Some(.Int { v: if cl { 1 } else { 0 } }))
+            }
+            if name == "close" {
+                if vm.net_sockets.lookup(oid) is .Some(sk_in) {
+                    let sk = sk_in
+                    if !sk.closed && sk.raw_fd >= 0 {
+                        std.sys.Net.close_quiet(std.os.from_raw(sk.raw_fd))
+                    }
+                    sk.raw_fd = -1
+                    sk.closed = true
+                    vm.net_sockets.insert(oid, move sk)
+                }
+                return (true, .None)
+            }
+        }
+        return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
+    }
+
+    if owner == "java/nio/channels/SocketChannel" || owner == "java/net/Socket" {
+        if name == "open" {
+            let cid = vm.loader.by_name.lookup("java/nio/channels/SocketChannel") ?? 0u32
+            let oid = vm.heap.alloc_object(cid, [])
+            vm.net_sockets.insert(oid, VmNetSocket {
+                raw_fd: -1,
+                is_server: false,
+                blocking: true,
+                connected: false,
+                connect_pending: false,
+                closed: false,
+                local_host: "127.0.0.1",
+                local_port: 0u16,
+                remote_host: "",
+                remote_port: 0u16,
+                so_timeout_ms: 5000u64,
+            })
+            if !args.is_empty() {
+                let (rh, rp, saddr) = extract_inet_addr(vm, args[0], false)
+                let c_opt: Option<std.os.Fd> = try {
+                    let fd = std.sys.Net.connect(saddr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+                    .Some(move fd)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match c_opt {
+                    .Some(fd) => {
+                        let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+                        let lp = try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => 0u16 }
+                        vm.net_sockets.insert(oid, VmNetSocket {
+                            raw_fd: std.os.into_raw(move fd),
+                            is_server: false,
+                            blocking: true,
+                            connected: true,
+                            connect_pending: false,
+                            closed: false,
+                            local_host: "127.0.0.1",
+                            local_port: lp,
+                            remote_host: rh,
+                            remote_port: rp,
+                            so_timeout_ms: 5000u64,
+                        })
+                    }
+                    .None => {
+                        vm.throw_named("java/net/ConnectException", "Connection refused")
+                        return (true, .None)
+                    }
+                }
+            }
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: oid } {
+            if name == "<init>" {
+                vm.net_sockets.insert(oid, VmNetSocket {
+                    raw_fd: -1,
+                    is_server: false,
+                    blocking: true,
+                    connected: false,
+                    connect_pending: false,
+                    closed: false,
+                    local_host: "127.0.0.1",
+                    local_port: 0u16,
+                    remote_host: "",
+                    remote_port: 0u16,
+                    so_timeout_ms: 5000u64,
+                })
+                if args.len() >= 3 {
+                    let rh = vm.val_to_str(args[1])
+                    let rp_i = args[2].as_int()
+                    let rp: u16 = if rp_i >= 0 && rp_i <= 65535 { rp_i.to_u16() } else { 0u16 }
+                    let saddr = if rh == "localhost" || rh == "127.0.0.1" || rh.is_empty() {
+                        std.sys.SocketAddr.localhost(rp)
+                    } else {
+                        try { std.sys.SocketAddr.parse_ip(rh, rp)? } catch { std.Malformed { .. } => std.sys.SocketAddr.localhost(rp) }
+                    }
+                    let c_opt: Option<std.os.Fd> = try {
+                        let fd = std.sys.Net.connect(saddr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+                        .Some(move fd)
+                    } catch {
+                        std.sys.IoError { .. } => .None
+                    }
+                    match c_opt {
+                        .Some(fd) => {
+                            let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+                            let lp = try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => 0u16 }
+                            let raw = std.os.into_raw(move fd)
+                            vm.net_sockets.insert(oid, VmNetSocket {
+                                raw_fd: raw,
+                                is_server: false,
+                                blocking: true,
+                                connected: true,
+                                connect_pending: false,
+                                closed: false,
+                                local_host: "127.0.0.1",
+                                local_port: lp,
+                                remote_host: rh,
+                                remote_port: rp,
+                                so_timeout_ms: 5000u64,
+                            })
+                        }
+                        .None => {
+                            vm.throw_named("java/net/ConnectException", "Connection refused to $rh:$rp")
+                        }
+                    }
+                }
+                return (true, .None)
+            }
+            if name == "configureBlocking" && args.len() >= 2 {
+                let blk = args[1].as_int() != 0
+                if vm.net_sockets.lookup(oid) is .Some(sk_in) {
+                    let sk = sk_in
+                    sk.blocking = blk
+                    vm.net_sockets.insert(oid, move sk)
+                }
+                return (true, .Some(args[0]))
+            }
+            if name == "connect" && args.len() >= 2 {
+                let (rh, rp, saddr) = extract_inet_addr(vm, args[1], false)
+                let is_blk = match vm.net_sockets.lookup(oid) { .Some(s) => s.blocking, .None => true }
+                let c_opt: Option<(i32, bool)> = try {
+                    match std.sys.Net.connect_start(saddr)? {
+                        .Connected { fd } => .Some((std.os.into_raw(move fd), true))
+                        .InProgress { fd } => .Some((std.os.into_raw(move fd), false))
+                    }
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                let Some((raw, done_now)) = c_opt else {
+                    vm.throw_named("java/net/ConnectException", "Connection refused")
+                    return (true, .None)
+                }
+                let connected = if done_now { true } else if is_blk { wait_connect_blocking(mut vm, raw, 5000u64) } else { false }
+                if is_blk && !connected {
+                    std.sys.Net.close_quiet(std.os.from_raw(raw))
+                    vm.throw_named("java/net/ConnectException", "Connection refused")
+                    return (true, .None)
+                }
+                let tfd = std.os.from_raw(raw)
+                let lp = try { std.sys.Net.local_port(tfd)? } catch { std.sys.IoError { .. } => 0u16 }
+                let _ = std.os.into_raw(move tfd)
+                vm.net_sockets.insert(oid, VmNetSocket {
+                    raw_fd: raw,
+                    is_server: false,
+                    blocking: is_blk,
+                    connected,
+                    connect_pending: !connected,
+                    closed: false,
+                    local_host: "127.0.0.1",
+                    local_port: lp,
+                    remote_host: rh,
+                    remote_port: rp,
+                    so_timeout_ms: 5000u64,
+                })
+                return (true, if ret_tag == 'Z' { .Some(.Int { v: if connected { 1 } else { 0 } }) } else { .None })
+            }
+            if name == "finishConnect" {
+                let Some(sk_in) = vm.net_sockets.lookup(oid) else { return (true, .Some(.Int { v: 0 })) }
+                let sk = sk_in
+                if sk.connected {
+                    return (true, .Some(.Int { v: 1 }))
+                }
+                if sk.raw_fd >= 0 {
+                    let tfd = std.os.from_raw(sk.raw_fd)
+                    let fin = try { std.sys.Net.connect_finish(tfd)?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = std.os.into_raw(move tfd)
+                    if fin {
+                        sk.connected = true
+                        sk.connect_pending = false
+                        vm.net_sockets.insert(oid, move sk)
+                        return (true, .Some(.Int { v: 1 }))
+                    }
+                }
+                return (true, .Some(.Int { v: 0 }))
+            }
+            if name == "isConnected" {
+                let c = match vm.net_sockets.lookup(oid) { .Some(s) => s.connected && !s.closed, .None => false }
+                return (true, .Some(.Int { v: if c { 1 } else { 0 } }))
+            }
+            if name == "isConnectionPending" {
+                let p = match vm.net_sockets.lookup(oid) { .Some(s) => s.connect_pending && !s.closed, .None => false }
+                return (true, .Some(.Int { v: if p { 1 } else { 0 } }))
+            }
+            if name == "read" && args.len() >= 2 && args[1] is .Ref { id: bbid } {
+                let (pos, lim) = if bbid.to_u64() < vm.heap.slots.len() && vm.heap.slots[bbid.to_u64()] is .Obj { obj } && obj.byte_buf is .Some(bb) {
+                    (bb.pos, bb.limit)
+                } else { (0u64, 0u64) }
+                if pos >= lim {
+                    return (true, .Some(.Int { v: 0 }))
+                }
+                let rem = lim - pos
+                let is_blk = match vm.net_sockets.lookup(oid) { .Some(s) => s.blocking, .None => true }
+                let max_ms = match vm.net_sockets.lookup(oid) { .Some(s) => s.so_timeout_ms, .None => 5000u64 }
+                let waited: u64 = 0u64
+                while true {
+                    let (st, chunk) = socket_recv_bytes(mut vm, oid, rem)
+                    if st == 1 {
+                        let got = chunk.len()
+                        let cur_bb: Option<vm.runtime.VmByteBuffer> = if bbid.to_u64() < vm.heap.slots.len() && vm.heap.slots[bbid.to_u64()] is .Obj { obj } && obj.byte_buf is .Some(bb) {
+                            .Some(vm.runtime.VmByteBuffer { bytes: bb.bytes.clone(), pos: bb.pos, limit: bb.limit, big_endian: bb.big_endian })
+                        } else { .None }
+                        if cur_bb is .Some(bb_in) {
+                            let mbb = bb_in
+                            for k in 0..got {
+                                if mbb.pos + k < mbb.bytes.len() {
+                                    mbb.bytes[mbb.pos + k] = chunk[k]
+                                }
+                            }
+                            mbb.pos += got
+                            vm.heap.set_byte_buf(bbid, move mbb)
+                        }
+                        return (true, .Some(.Int { v: got.to_i32() }))
+                    }
+                    if st == -1 {
+                        return (true, .Some(.Int { v: -1 }))
+                    }
+                    if st < -1 {
+                        vm.throw_named("java/io/IOException", "SocketChannel.read failed")
+                        return (true, .None)
+                    }
+                    if !is_blk {
+                        return (true, .Some(.Int { v: 0 }))
+                    }
+                    if vm.any_other_in_native_io() {
+                        return yield_rewind_native_io(mut vm, args)
+                    }
+                    if vm.has_other_runnable_thread() {
+                        vm.step_other_threads_slice(256u32)
+                    } else {
+                        std.time.sleep(std.time.millis(1i64))
+                        waited += 1u64
+                        if waited >= max_ms {
+                            vm.throw_named("java/net/SocketTimeoutException", "read timed out")
+                            return (true, .None)
+                        }
+                    }
+                }
+            }
+            if name == "write" && args.len() >= 2 && args[1] is .Ref { id: bbid } {
+                let slice: Vec<u8> = if bbid.to_u64() < vm.heap.slots.len() && vm.heap.slots[bbid.to_u64()] is .Obj { obj } && obj.byte_buf is .Some(bb) {
+                    let out: Vec<u8> = []
+                    let k = bb.pos
+                    while k < bb.limit && k < bb.bytes.len() {
+                        out.push(bb.bytes[k])
+                        k += 1u64
+                    }
+                    out
+                } else { [] }
+                if slice.is_empty() {
+                    return (true, .Some(.Int { v: 0 }))
+                }
+                let (st, sent) = socket_send_bytes(mut vm, oid, slice)
+                if st < 0 {
+                    vm.throw_named("java/io/IOException", "SocketChannel.write failed")
+                    return (true, .None)
+                }
+                if sent > 0u64 {
+                    let cur_bb: Option<vm.runtime.VmByteBuffer> = if bbid.to_u64() < vm.heap.slots.len() && vm.heap.slots[bbid.to_u64()] is .Obj { obj } && obj.byte_buf is .Some(bb) {
+                        .Some(vm.runtime.VmByteBuffer { bytes: bb.bytes.clone(), pos: bb.pos, limit: bb.limit, big_endian: bb.big_endian })
+                    } else { .None }
+                    if cur_bb is .Some(bb_in) {
+                        let mbb = bb_in
+                        mbb.pos += sent
+                        vm.heap.set_byte_buf(bbid, move mbb)
+                    }
+                }
+                return (true, .Some(.Int { v: sent.to_i32() }))
+            }
+            if name == "getInputStream" {
+                let icid = vm.loader.by_name.lookup("java/net/SocketInputStream") ?? (vm.loader.by_name.lookup("java/io/InputStream") ?? 0u32)
+                let ioid = vm.heap.alloc_object(icid, [])
+                vm.heap.set_atomic_val(ioid, .Ref { id: oid })
+                return (true, .Some(.Ref { id: ioid }))
+            }
+            if name == "getOutputStream" {
+                let ocid = vm.loader.by_name.lookup("java/net/SocketOutputStream") ?? (vm.loader.by_name.lookup("java/io/OutputStream") ?? 0u32)
+                let ooid = vm.heap.alloc_object(ocid, [])
+                vm.heap.set_atomic_val(ooid, .Ref { id: oid })
+                return (true, .Some(.Ref { id: ooid }))
+            }
+            if name == "register" && args.len() >= 3 && args[1] is .Ref { id: sel_oid } {
+                let ops = args[2].as_int()
+                let att: vm.runtime.JvmVal = if args.len() >= 4 { args[3] } else { .Null }
+                return (true, register_channel_with_selector(mut vm, oid, sel_oid, ops, att))
+            }
+            if name == "getLocalAddress" || name == "getLocalSocketAddress" {
+                let (h, p) = match vm.net_sockets.lookup(oid) { .Some(s) => (s.local_host.clone(), s.local_port), .None => ("127.0.0.1", 0u16) }
+                return (true, .Some(alloc_inet_socket_addr(mut vm, h, p)))
+            }
+            if name == "getRemoteAddress" || name == "getRemoteSocketAddress" {
+                let (h, p) = match vm.net_sockets.lookup(oid) { .Some(s) => (s.remote_host.clone(), s.remote_port), .None => ("127.0.0.1", 0u16) }
+                return (true, .Some(alloc_inet_socket_addr(mut vm, h, p)))
+            }
+            if name == "getPort" {
+                let p = match vm.net_sockets.lookup(oid) { .Some(s) => s.remote_port.to_i32(), .None => 0 }
+                return (true, .Some(.Int { v: p }))
+            }
+            if name == "getLocalPort" {
+                let p = match vm.net_sockets.lookup(oid) { .Some(s) => s.local_port.to_i32(), .None => 0 }
+                return (true, .Some(.Int { v: p }))
+            }
+            if name == "socket" || name == "setOption" || name == "setTcpNoDelay" || name == "setKeepAlive" {
+                return (true, if ret_tag == 'V' { .None } else { .Some(args[0]) })
+            }
+            if name == "shutdownOutput" || name == "shutdownInput" {
+                if name == "shutdownOutput" {
+                    if vm.net_sockets.lookup(oid) is .Some(sk) && !sk.closed && sk.raw_fd >= 0 {
+                        let fd = std.os.from_raw(sk.raw_fd)
+                        let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = std.os.into_raw(move fd)
+                    }
+                }
+                return (true, if ret_tag == 'V' { .None } else { .Some(args[0]) })
+            }
+            if name == "isOpen" {
+                let open = match vm.net_sockets.lookup(oid) { .Some(s) => !s.closed, .None => false }
+                return (true, .Some(.Int { v: if open { 1 } else { 0 } }))
+            }
+            if name == "isClosed" {
+                let cl = match vm.net_sockets.lookup(oid) { .Some(s) => s.closed, .None => true }
+                return (true, .Some(.Int { v: if cl { 1 } else { 0 } }))
+            }
+            if name == "close" {
+                if vm.net_sockets.lookup(oid) is .Some(sk_in) {
+                    let sk = sk_in
+                    if !sk.closed && sk.raw_fd >= 0 {
+                        std.sys.Net.close_quiet(std.os.from_raw(sk.raw_fd))
+                    }
+                    sk.raw_fd = -1
+                    sk.closed = true
+                    vm.net_sockets.insert(oid, move sk)
+                }
+                return (true, .None)
+            }
+        }
+        return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
+    }
+
+    if owner == "java/net/SocketInputStream" && !args.is_empty() && args[0] is .Ref { id: sid } {
+        let sock_oid: u32 = if sid.to_u64() < vm.heap.slots.len() && vm.heap.slots[sid.to_u64()] is .Obj { obj } {
+            if obj.atomic_val is .Some(av) && av is .Ref { id } { id } else { 0u32 }
+        } else { 0u32 }
+        if name == "read" && args.len() == 1 {
+            let waited: u64 = 0u64
+            while true {
+                let (st, chunk) = socket_recv_bytes(mut vm, sock_oid, 1u64)
+                if st == 1 && !chunk.is_empty() {
+                    return (true, .Some(.Int { v: chunk[0].to_i32() }))
+                }
+                if st == -1 { return (true, .Some(.Int { v: -1 })) }
+                if st < -1 { vm.throw_named("java/io/IOException", "socket read failed"); return (true, .None) }
+                if vm.any_other_in_native_io() {
+                    return yield_rewind_native_io(mut vm, args)
+                }
+                if vm.has_other_runnable_thread() { vm.step_other_threads_slice(256u32) }
+                else {
+                    std.time.sleep(std.time.millis(1i64))
+                    waited += 1u64
+                    if waited >= 5000u64 { vm.throw_named("java/net/SocketTimeoutException", "read timed out"); return (true, .None) }
+                }
+            }
+        }
+        if name == "read" && args.len() >= 2 && args[1] is .Ref { id: aid } {
+            let arr_len = (vm.heap.array_len(aid) ?? 0).to_u64()
+            let off: u64 = if args.len() >= 4 { args[2].as_int().to_u64() } else { 0u64 }
+            let req: u64 = if args.len() >= 4 { args[3].as_int().to_u64() } else { arr_len }
+            if req == 0u64 { return (true, .Some(.Int { v: 0 })) }
+            let waited: u64 = 0u64
+            while true {
+                let (st, chunk) = socket_recv_bytes(mut vm, sock_oid, req)
+                if st == 1 {
+                    for k in 0..chunk.len() {
+                        if off + k < arr_len {
+                            let _ = vm.heap.arr_store(aid, off + k, .Int { v: chunk[k].to_i8().to_i32() })
+                        }
+                    }
+                    return (true, .Some(.Int { v: chunk.len().to_i32() }))
+                }
+                if st == -1 { return (true, .Some(.Int { v: -1 })) }
+                if st < -1 { vm.throw_named("java/io/IOException", "socket read failed"); return (true, .None) }
+                if vm.any_other_in_native_io() {
+                    return yield_rewind_native_io(mut vm, args)
+                }
+                if vm.has_other_runnable_thread() { vm.step_other_threads_slice(256u32) }
+                else {
+                    std.time.sleep(std.time.millis(1i64))
+                    waited += 1u64
+                    if waited >= 5000u64 { vm.throw_named("java/net/SocketTimeoutException", "read timed out"); return (true, .None) }
+                }
+            }
+        }
+        if name == "close" { return (true, .None) }
+    }
+
+    if owner == "java/net/SocketOutputStream" && !args.is_empty() && args[0] is .Ref { id: sid } {
+        let sock_oid: u32 = if sid.to_u64() < vm.heap.slots.len() && vm.heap.slots[sid.to_u64()] is .Obj { obj } {
+            if obj.atomic_val is .Some(av) && av is .Ref { id } { id } else { 0u32 }
+        } else { 0u32 }
+        if name == "write" && args.len() == 2 && desc.starts_with("(I)") {
+            let b = (args[1].as_int() & 0xFF).to_u8()
+            let (st, _) = socket_send_bytes(mut vm, sock_oid, [b])
+            if st < 0 { vm.throw_named("java/io/IOException", "socket write failed") }
+            return (true, .None)
+        }
+        if name == "write" && args.len() >= 2 && args[1] is .Ref { id: aid } {
+            let arr_len = (vm.heap.array_len(aid) ?? 0).to_u64()
+            let off: u64 = if args.len() >= 4 { args[2].as_int().to_u64() } else { 0u64 }
+            let req: u64 = if args.len() >= 4 { args[3].as_int().to_u64() } else { arr_len }
+            let out: Vec<u8> = []
+            let k: u64 = 0u64
+            while k < req && off + k < arr_len {
+                if vm.heap.arr_load(aid, off + k) is .Some(bv) {
+                    out.push((bv.as_int() & 0xFF).to_u8())
+                }
+                k += 1u64
+            }
+            let pos: u64 = 0u64
+            while pos < out.len() {
+                let rem_slice = out.slice(pos, out.len())
+                let (st, sent) = socket_send_bytes(mut vm, sock_oid, rem_slice)
+                if st < 0 { vm.throw_named("java/io/IOException", "socket write failed"); return (true, .None) }
+                if st == 0 {
+                    if vm.has_other_runnable_thread() { vm.step_other_threads_slice(128u32) }
+                    else { std.time.sleep(std.time.millis(1i64)) }
+                } else {
+                    pos += sent
+                }
+            }
+            return (true, .None)
+        }
+        if name == "flush" || name == "close" { return (true, .None) }
+    }
+
+    if owner == "java/nio/channels/Selector" {
+        if name == "open" {
+            let p_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+            let Some(poller) = p_opt else {
+                vm.throw_named("java/io/IOException", "Poll.open failed")
+                return (true, .None)
+            }
+            let scid = vm.loader.by_name.lookup("java/nio/channels/Selector") ?? 0u32
+            let soid = vm.heap.alloc_object(scid, [])
+            let hscid = vm.loader.by_name.lookup("java/util/HashSet") ?? 0u32
+            let set_oid = vm.heap.alloc_list(hscid, [])
+            vm.net_selectors.insert(soid, VmNetSelector {
+                poller: move poller,
+                keys: [],
+                selected_set_oid: set_oid,
+                wakeup_flag: false,
+                closed: false,
+            })
+            return (true, .Some(.Ref { id: soid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: soid } {
+            if name == "select" || name == "selectNow" {
+                let timeout_ms: u64 = if name == "selectNow" {
+                    0u64
+                } else if args.len() >= 2 {
+                    let t = args[1].as_long()
+                    if t <= 0i64 { 5000u64 } else { t.to_u64() }
+                } else {
+                    5000u64
+                }
+                let elapsed: u64 = 0u64
+                while true {
+                    let Some(ns_in) = vm.net_selectors.remove(soid) else {
+                        vm.throw_named("java/nio/channels/ClosedSelectorException", "selector closed")
+                        return (true, .None)
+                    }
+                    let ns = ns_in
+                    if ns.closed {
+                        vm.net_selectors.insert(soid, move ns)
+                        vm.throw_named("java/nio/channels/ClosedSelectorException", "selector closed")
+                        return (true, .None)
+                    }
+                    if ns.wakeup_flag {
+                        ns.wakeup_flag = false
+                        vm.net_selectors.insert(soid, move ns)
+                        return (true, .Some(.Int { v: 0 }))
+                    }
+                    let other_threads = vm.has_other_runnable_thread()
+                    let slice_ns: u64 = if timeout_ms == 0u64 {
+                        0u64
+                    } else if other_threads {
+                        1_000_000u64
+                    } else {
+                        let rem_ms = if elapsed < timeout_ms { timeout_ms - elapsed } else { 0u64 }
+                        let step_ms = if rem_ms > 10u64 { 10u64 } else { rem_ms }
+                        step_ms * 1_000_000u64
+                    }
+                    let events: Vec<std.sys.PollEvent> = []
+                    let _ = try { std.sys.Poll.wait(mut ns.poller, mut events, .Some(slice_ns))?; true } catch { std.sys.IoError { .. } => false }
+
+                    let cur_sel: Vec<vm.runtime.JvmVal> = if ns.selected_set_oid.to_u64() < vm.heap.slots.len() && vm.heap.slots[ns.selected_set_oid.to_u64()] is .Obj { obj } {
+                        (obj.list_items ?? []).clone()
+                    } else { [] }
+                    for ki in 0..ns.keys.len() {
+                        let koid_chk = ns.keys[ki].key_obj_id
+                        let in_sel = for ex in cur_sel {
+                            if ex is .Ref { id: eid } && eid == koid_chk { break true }
+                        } else { false }
+                        if !in_sel {
+                            ns.keys[ki].ready_ops = 0
+                        }
+                    }
+                    let newly_updated: i32 = 0
+
+                    for ev in events {
+                        let koid = ev.token.raw.to_u32()
+                        for ki in 0..ns.keys.len() {
+                            if ns.keys[ki].key_obj_id == koid && ns.keys[ki].valid {
+                                let chan_oid = ns.keys[ki].chan_obj_id
+                                let is_srv = match vm.net_sockets.lookup(chan_oid) { .Some(s) => s.is_server, .None => false }
+                                let is_conn = match vm.net_sockets.lookup(chan_oid) { .Some(s) => s.connected, .None => true }
+                                let r_ops: i32 = 0
+                                if is_srv && ev.readable {
+                                    r_ops |= SEL_OP_ACCEPT
+                                }
+                                if !is_srv && (ev.readable || ev.hangup) {
+                                    r_ops |= SEL_OP_READ
+                                }
+                                if !is_srv && ev.writable {
+                                    r_ops |= if !is_conn { (SEL_OP_CONNECT | SEL_OP_WRITE) } else { SEL_OP_WRITE }
+                                }
+                                r_ops &= ns.keys[ki].interest_ops
+                                if r_ops != 0 {
+                                    ns.keys[ki].ready_ops = r_ops
+                                    newly_updated += 1
+                                    let exists = for ex in cur_sel {
+                                        if ex is .Ref { id: eid } && eid == koid { break true }
+                                    } else { false }
+                                    if !exists {
+                                        cur_sel.push(.Ref { id: koid })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let set_oid = ns.selected_set_oid
+                    vm.heap.set_list_items(set_oid, move cur_sel)
+                    vm.net_selectors.insert(soid, move ns)
+
+                    if newly_updated > 0 || timeout_ms == 0u64 {
+                        return (true, .Some(.Int { v: newly_updated }))
+                    }
+                    if other_threads {
+                        vm.step_other_threads_slice(256u32)
+                        elapsed += 1u64
+                    } else {
+                        elapsed += 10u64
+                    }
+                    if elapsed >= timeout_ms {
+                        return (true, .Some(.Int { v: 0 }))
+                    }
+                }
+            }
+            if name == "selectedKeys" {
+                let set_oid = match vm.net_selectors.lookup(soid) { .Some(ns) => ns.selected_set_oid, .None => 0u32 }
+                return (true, .Some(.Ref { id: set_oid }))
+            }
+            if name == "keys" {
+                let items: Vec<vm.runtime.JvmVal> = []
+                if vm.net_selectors.lookup(soid) is .Some(ns) {
+                    for ke in ns.keys {
+                        if ke.valid { items.push(.Ref { id: ke.key_obj_id }) }
+                    }
+                }
+                let hscid = vm.loader.by_name.lookup("java/util/HashSet") ?? 0u32
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(hscid, move items) }))
+            }
+            if name == "wakeup" {
+                if vm.net_selectors.remove(soid) is .Some(ns_in) {
+                    let ns = ns_in
+                    ns.wakeup_flag = true
+                    vm.net_selectors.insert(soid, move ns)
+                }
+                return (true, .Some(args[0]))
+            }
+            if name == "isOpen" {
+                let open = match vm.net_selectors.lookup(soid) { .Some(ns) => !ns.closed, .None => false }
+                return (true, .Some(.Int { v: if open { 1 } else { 0 } }))
+            }
+            if name == "close" {
+                if vm.net_selectors.remove(soid) is .Some(ns_in) {
+                    let ns = ns_in
+                    if !ns.closed {
+                        let _ = try { std.sys.Poll.close(mut ns.poller)?; true } catch { std.sys.IoError { .. } => false }
+                        ns.closed = true
+                    }
+                    vm.net_selectors.insert(soid, move ns)
+                }
+                return (true, .None)
+            }
+        }
+        return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
+    }
+
+    if owner == "java/nio/channels/SelectionKey" && !args.is_empty() && args[0] is .Ref { id: koid } {
+        let (sel_oid, chan_oid) = vm.sel_key_map.lookup(koid) ?? (0u32, 0u32)
+        if name == "channel" {
+            return (true, .Some(if chan_oid == 0u32 { .Null } else { .Ref { id: chan_oid } }))
+        }
+        if name == "selector" {
+            return (true, .Some(if sel_oid == 0u32 { .Null } else { .Ref { id: sel_oid } }))
+        }
+        if name == "attachment" {
+            let att: vm.runtime.JvmVal = if koid.to_u64() < vm.heap.slots.len() && vm.heap.slots[koid.to_u64()] is .Obj { obj } && !obj.fields.is_empty() {
+                obj.fields[0]
+            } else { .Null }
+            return (true, .Some(att))
+        }
+        if name == "attach" && args.len() >= 2 {
+            let prev: vm.runtime.JvmVal = if koid.to_u64() < vm.heap.slots.len() && vm.heap.slots[koid.to_u64()] is .Obj { obj } && !obj.fields.is_empty() {
+                obj.fields[0]
+            } else { .Null }
+            vm.heap.set_obj_field(koid, 0u64, args[1])
+            return (true, .Some(prev))
+        }
+        if name == "interestOps" && args.len() == 1 {
+            let ops = if vm.net_selectors.lookup(sel_oid) is .Some(ns) {
+                for ke in ns.keys { if ke.key_obj_id == koid { break ke.interest_ops } } else { 0 }
+            } else { 0 }
+            return (true, .Some(.Int { v: ops }))
+        }
+        if name == "interestOps" && args.len() >= 2 {
+            let new_ops = args[1].as_int()
+            if vm.net_selectors.remove(sel_oid) is .Some(ns_in) {
+                let ns = ns_in
+                for ki in 0..ns.keys.len() {
+                    if ns.keys[ki].key_obj_id == koid {
+                        ns.keys[ki].interest_ops = new_ops
+                        ns.keys[ki].ready_ops &= new_ops
+                        let _ = try {
+                            std.sys.Poll.modify(mut ns.poller, ns.keys[ki].raw_fd, std.sys.Token { raw: koid.to_u64() }, ops_to_interest(new_ops))?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                    }
+                }
+                vm.net_selectors.insert(sel_oid, move ns)
+            }
+            return (true, .Some(args[0]))
+        }
+        if name == "readyOps" || name == "isReadable" || name == "isWritable" || name == "isConnectable" || name == "isAcceptable" || name == "isValid" {
+            let (r_ops, val): (i32, bool) = if vm.net_selectors.lookup(sel_oid) is .Some(ns) {
+                for ke in ns.keys {
+                    if ke.key_obj_id == koid { break (ke.ready_ops, ke.valid && !ns.closed) }
+                } else { (0i32, false) }
+            } else { (0i32, false) }
+            if name == "readyOps" { return (true, .Some(.Int { v: r_ops })) }
+            if name == "isValid" { return (true, .Some(.Int { v: if val { 1 } else { 0 } })) }
+            let mask: i32 = if name == "isReadable" { SEL_OP_READ }
+                else if name == "isWritable" { SEL_OP_WRITE }
+                else if name == "isConnectable" { SEL_OP_CONNECT }
+                else { SEL_OP_ACCEPT }
+            return (true, .Some(.Int { v: if (r_ops & mask) != 0 { 1 } else { 0 } }))
+        }
+        if name == "cancel" {
+            if vm.net_selectors.remove(sel_oid) is .Some(ns_in) {
+                let ns = ns_in
+                for ki in 0..ns.keys.len() {
+                    if ns.keys[ki].key_obj_id == koid && ns.keys[ki].valid {
+                        ns.keys[ki].valid = false
+                        let _ = try { std.sys.Poll.deregister(mut ns.poller, ns.keys[ki].raw_fd)?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                }
+                vm.net_selectors.insert(sel_oid, move ns)
+            }
+            return (true, .None)
+        }
+        return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
+    }
+
+    (false, .None)
+}

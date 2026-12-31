@@ -1,0 +1,355 @@
+namespace vm.exec
+
+priv fn hex_digit_lower(v: u32) -> u8 {
+    let n = v & 0xFu32
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+pub fn jni_mangle_part(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for ch in s.chars() {
+        if ch == 47u32 {
+            out.push_byte('_')
+        } else if ch == 95u32 {
+            out.push_str("_1")
+        } else if ch == 59u32 {
+            out.push_str("_2")
+        } else if ch == 91u32 {
+            out.push_str("_3")
+        } else if (ch >= 48u32 && ch <= 57u32) || (ch >= 65u32 && ch <= 90u32) || (ch >= 97u32 && ch <= 122u32) {
+            out.push_byte(ch.to_u8())
+        } else {
+            out.push_str("_0")
+            out.push_byte(hex_digit_lower(ch >> 12))
+            out.push_byte(hex_digit_lower(ch >> 8))
+            out.push_byte(hex_digit_lower(ch >> 4))
+            out.push_byte(hex_digit_lower(ch))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn jni_mangle_params(desc: str) -> str {
+    let lp: u64 = if !desc.is_empty() && desc.byte(0) == '(' { 1u64 } else { 0u64 }
+    let rp: u64 = lp
+    while rp < desc.len() && desc.byte(rp) != ')' {
+        rp += 1u64
+    }
+    jni_mangle_part(desc[lp..rp])
+}
+
+pub fn Vm.library_search_dirs(self_vm: Vm) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if self_vm.sys_props.lookup("org.lwjgl.librarypath") is .Some(lp) {
+        for p in lp.split(";") {
+            let t = p.trim()
+            if !t.is_empty() { dirs.push(move t) }
+        }
+    }
+    if self_vm.sys_props.lookup("java.library.path") is .Some(jp) {
+        for p in jp.split(";") {
+            let t = p.trim()
+            if !t.is_empty() { dirs.push(move t) }
+        }
+    }
+    dirs
+}
+
+pub fn Vm.ensure_jni_env(mut self_vm: Vm) -> u64 needs { std.Unsafe, vm.native.Kernel32 } {
+    if self_vm.jni_env_addr != 0u64 {
+        return self_vm.jni_env_addr
+    }
+    let page = vm.native.alloc_rw(4096u64)
+    if page == 0u64 {
+        return 0u64
+    }
+    let vtable = page + 64u64
+    vm.native.write_u64(page, vtable)
+    // Emit tiny W^X GetVersion stub: mov eax, 0x001A0000 (JNI_VERSION_26); ret
+    let ver_code: Vec<u8> = [0xB8u8, 0x00u8, 0x00u8, 0x1Au8, 0x00u8, 0xC3u8]
+    if vm.native.alloc_exec_code(ver_code) is .Ok(blk) {
+        self_vm.jni_ver_stub = blk
+        // JNINativeInterface_ index 4 is GetVersion (after reserved0..reserved3)
+        vm.native.write_u64(vtable + 32u64, blk.addr)
+    }
+    self_vm.jni_env_addr = page
+    page
+}
+
+pub fn Vm.dispose_jni_and_native_mem(mut self_vm: Vm) needs { vm.native.Kernel32 } {
+    if self_vm.jni_ver_stub.addr != 0u64 {
+        vm.native.free_exec_code(self_vm.jni_ver_stub)
+        self_vm.jni_ver_stub = vm.native.ExecBlock { addr: 0u64, size: 0u64 }
+    }
+    if self_vm.jni_env_addr != 0u64 {
+        vm.native.free_mem(self_vm.jni_env_addr)
+        self_vm.jni_env_addr = 0u64
+    }
+    let ptrs: Vec<u64> = []
+    for k in self_vm.real_native_allocs.keys_view() {
+        ptrs.push(k)
+    }
+    for addr in ptrs {
+        vm.native.free_mem(addr)
+    }
+    self_vm.real_native_allocs = Map.new()
+}
+
+priv fn invoke_c_fp(fp: u64, cargs: [u64]) -> u64 needs { std.Unsafe, vm.native.Call } {
+    let n = cargs.len()
+    if n == 0u64 { vm.native.Call.call0(fp) }
+    else if n == 1u64 { vm.native.Call.call1(fp, cargs[0]) }
+    else if n == 2u64 { vm.native.Call.call2(fp, cargs[0], cargs[1]) }
+    else if n == 3u64 { vm.native.Call.call3(fp, cargs[0], cargs[1], cargs[2]) }
+    else if n == 4u64 { vm.native.Call.call4(fp, cargs[0], cargs[1], cargs[2], cargs[3]) }
+    else if n == 5u64 { vm.native.Call.call5(fp, cargs[0], cargs[1], cargs[2], cargs[3], cargs[4]) }
+    else { vm.native.Call.call6(fp, cargs[0], cargs[1], cargs[2], cargs[3], cargs[4], cargs[5]) }
+}
+
+priv fn c_ret_to_jvm(raw: u64, ret_tag: u8) -> Option<vm.runtime.JvmVal> {
+    if ret_tag == 'V' { .None }
+    else if ret_tag == 'Z' { .Some(.Int { v: if (raw & 0xFFu64) != 0u64 { 1 } else { 0 } }) }
+    else if ret_tag == 'B' { .Some(.Int { v: (raw & 0xFFu64).to_u8().to_i8().to_i32() }) }
+    else if ret_tag == 'C' { .Some(.Int { v: (raw & 0xFFFFu64).to_i32() }) }
+    else if ret_tag == 'S' { .Some(.Int { v: (raw & 0xFFFFu64).to_u16().to_i16().to_i32() }) }
+    else if ret_tag == 'I' { .Some(.Int { v: (raw & 0xFFFF_FFFFu64).to_u32().to_i32() }) }
+    else if ret_tag == 'J' { .Some(.Long { v: raw.to_i64() }) }
+    else if ret_tag == 'L' || ret_tag == '[' {
+        if raw == 0u64 { .Some(.Null) } else { .Some(.Ref { id: (raw & 0xFFFF_FFFFu64).to_u32() }) }
+    } else {
+        .Some(.Int { v: (raw & 0xFFFF_FFFFu64).to_u32().to_i32() })
+    }
+}
+
+priv fn jvm_arg_to_c_u64(self_vm: Vm, val: vm.runtime.JvmVal, tag: u8) -> u64 {
+    if tag == 'J' {
+        self_vm.unbox_if_needed(val, 'J').as_long().to_u64()
+    } else if tag == 'I' || tag == 'Z' || tag == 'B' || tag == 'C' || tag == 'S' {
+        self_vm.unbox_if_needed(val, tag).as_int().to_i64().to_u64()
+    } else {
+        match val {
+            .Ref { id } => id.to_u64()
+            .Long { v } => v.to_u64()
+            .Int { v } => v.to_i64().to_u64()
+            _ => 0u64
+        }
+    }
+}
+
+/// Resolves and executes a Java `ACC_NATIVE` method against loaded Windows DLLs via JNI C-ABI.
+pub fn Vm.try_exec_jni_symbol(
+    mut self_vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    args: Vec<vm.runtime.JvmVal>,
+    has_this: bool,
+    ret_tag: u8,
+) -> (bool, Option<vm.runtime.JvmVal>) needs { std.Unsafe, vm.native.Kernel32, vm.native.Call } {
+    if self_vm.native_reg.handles.is_empty() && self_vm.jni_registered_natives.is_empty() {
+        return (false, .None)
+    }
+    let reg_key = "$owner.$name:$desc"
+    let fp_opt: Option<u64> = match self_vm.jni_registered_natives.lookup(reg_key) {
+        .Some(addr) => .Some(addr)
+        .None => {
+            let short_sym = "Java_${jni_mangle_part(owner)}_${jni_mangle_part(name)}"
+            let long_sym = "${short_sym}__${jni_mangle_params(desc)}"
+            match self_vm.native_reg.find_symbol_any(long_sym) {
+                .Some(a1) => .Some(a1)
+                .None => self_vm.native_reg.find_symbol_any(short_sym)
+            }
+        }
+    }
+    let Some(fp) = fp_opt else { return (false, .None) }
+    if fp == 0u64 { return (false, .None) }
+
+    let (atags, _) = parse_desc_arg_count(desc)
+    if atags.len() > 4u64 {
+        return (false, .None)
+    }
+    let env_ptr = self_vm.ensure_jni_env()
+    let cargs: Vec<u64> = [env_ptr]
+    let ai: u64 = 0u64
+    if has_this {
+        let this_u64 = if !args.is_empty() { jvm_arg_to_c_u64(self_vm, args[0], 'L') } else { 0u64 }
+        cargs.push(this_u64)
+        ai = 1u64
+    } else {
+        let cid = self_vm.loader.by_name.lookup(owner) ?? 0u32
+        cargs.push(cid.to_u64())
+    }
+    for ti in 0..atags.len() {
+        let av: vm.runtime.JvmVal = if ai < args.len() { args[ai] } else { .Null }
+        cargs.push(jvm_arg_to_c_u64(self_vm, av, atags[ti]))
+        ai += 1u64
+    }
+    let raw = invoke_c_fp(fp, cargs)
+    (true, c_ret_to_jvm(raw, ret_tag))
+}
+
+priv fn arg_as_str_or_cstr(self_vm: Vm, val: vm.runtime.JvmVal) -> str needs { std.Unsafe } {
+    match val {
+        .Ref { .. } => self_vm.val_to_str(val)
+        .Long { v } => vm.native.read_cstr(v.to_u64(), 4096u64)
+        .Int { v } => vm.native.read_cstr(v.to_i64().to_u64(), 4096u64)
+        _ => ""
+    }
+}
+
+/// Direct real native bridge for LWJGL 3 (`org.lwjgl.system.JNI`, `MemoryUtil`, `windows.WinBase`).
+pub fn Vm.exec_native_lwjgl(
+    mut self_vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    args: Vec<vm.runtime.JvmVal>,
+    ret_tag: u8,
+) -> (bool, Option<vm.runtime.JvmVal>) needs { std.Unsafe, vm.native.Kernel32, vm.native.Call } {
+    if owner == "org/lwjgl/system/windows/WinBase" {
+        if (name == "LoadLibrary" || name == "nLoadLibrary") && !args.is_empty() {
+            let lib = arg_as_str_or_cstr(self_vm, args[args.len() - 1])
+            let dirs = self_vm.library_search_dirs()
+            let h: u64 = match self_vm.native_reg.load_with_paths(lib, dirs) {
+                .Ok(handle) => handle
+                .Err(_) => 0u64
+            }
+            return (true, .Some(.Long { v: h.to_i64() }))
+        }
+        if (name == "GetProcAddress" || name == "nGetProcAddress") && args.len() >= 2 {
+            let h = args[0].as_long().to_u64()
+            let sym = arg_as_str_or_cstr(self_vm, args[1])
+            let addr = self_vm.native_reg.find_symbol(h, sym) ?? 0u64
+            return (true, .Some(.Long { v: addr.to_i64() }))
+        }
+        if (name == "FreeLibrary" || name == "nFreeLibrary") && !args.is_empty() {
+            return (true, .Some(.Int { v: 1 }))
+        }
+        if name == "GetLastError" {
+            return (true, .Some(.Int { v: 0 }))
+        }
+    }
+
+    if owner == "org/lwjgl/system/MemoryUtil" {
+        if (name == "nmemAlloc" || name == "memAllocPtr" || name == "nmemAllocChecked") && !args.is_empty() {
+            let sz_raw = args[0].as_long()
+            let sz = if sz_raw <= 0i64 { 64u64 } else { sz_raw.to_u64() }
+            let addr = vm.native.alloc_rw(sz)
+            if addr != 0u64 { self_vm.real_native_allocs.insert(addr, sz) }
+            return (true, .Some(.Long { v: addr.to_i64() }))
+        }
+        if (name == "nmemCalloc" || name == "nmemCallocChecked") && args.len() >= 2 {
+            let total = args[0].as_long() * args[1].as_long()
+            let sz = if total <= 0i64 { 64u64 } else { total.to_u64() }
+            let addr = vm.native.alloc_rw(sz)
+            if addr != 0u64 { self_vm.real_native_allocs.insert(addr, sz) }
+            return (true, .Some(.Long { v: addr.to_i64() }))
+        }
+        if name == "nmemRealloc" && args.len() >= 2 {
+            let old_addr = args[0].as_long().to_u64()
+            let new_raw = args[1].as_long()
+            let new_sz = if new_raw <= 0i64 { 64u64 } else { new_raw.to_u64() }
+            let new_addr = vm.native.alloc_rw(new_sz)
+            if new_addr != 0u64 {
+                if old_addr != 0u64 {
+                    let old_sz = self_vm.real_native_allocs.lookup(old_addr) ?? 0u64
+                    let copy_n = if old_sz < new_sz { old_sz } else { new_sz }
+                    if copy_n > 0u64 {
+                        let tmp = vm.native.read_bytes(old_addr, copy_n)
+                        vm.native.write_bytes(new_addr, tmp)
+                    }
+                    let _ = self_vm.real_native_allocs.remove(old_addr)
+                    vm.native.free_mem(old_addr)
+                }
+                self_vm.real_native_allocs.insert(new_addr, new_sz)
+            }
+            return (true, .Some(.Long { v: new_addr.to_i64() }))
+        }
+        if (name == "nmemFree" || name == "memFree") && !args.is_empty() {
+            let addr = args[0].as_long().to_u64()
+            if addr != 0u64 && self_vm.real_native_allocs.remove(addr) is .Some(_) {
+                vm.native.free_mem(addr)
+            }
+            return (true, .None)
+        }
+        if name == "memGetByte" && !args.is_empty() {
+            let b = vm.native.read_u8(args[0].as_long().to_u64()).to_i8().to_i32()
+            return (true, .Some(.Int { v: b }))
+        }
+        if name == "memPutByte" && args.len() >= 2 {
+            vm.native.write_u8(args[0].as_long().to_u64(), (args[1].as_int() & 0xFF).to_u8())
+            return (true, .None)
+        }
+        if name == "memGetInt" && !args.is_empty() {
+            return (true, .Some(.Int { v: vm.native.read_i32(args[0].as_long().to_u64()) }))
+        }
+        if name == "memPutInt" && args.len() >= 2 {
+            vm.native.write_i32(args[0].as_long().to_u64(), args[1].as_int())
+            return (true, .None)
+        }
+        if (name == "memGetLong" || name == "memGetAddress") && !args.is_empty() {
+            return (true, .Some(.Long { v: vm.native.read_i64(args[0].as_long().to_u64()) }))
+        }
+        if (name == "memPutLong" || name == "memPutAddress") && args.len() >= 2 {
+            vm.native.write_i64(args[0].as_long().to_u64(), args[1].as_long())
+            return (true, .None)
+        }
+        if (name == "memUTF8" || name == "memASCII") && args.len() == 1 {
+            let s = vm.native.read_cstr(args[0].as_long().to_u64(), 65536u64)
+            return (true, .Some(.Ref { id: self_vm.heap.alloc_string(self_vm.str_cls_id, s, false) }))
+        }
+        if (name == "memUTF8" || name == "memASCII") && args.len() >= 2 {
+            let s = self_vm.val_to_str(args[0])
+            let nul = if args.len() >= 3 { args[1].as_int() != 0 } else { true }
+            let raw_bytes = std.bytes.of_str(s)
+            if nul { raw_bytes.push(0u8) }
+            if args.len() >= 3 && desc.ends_with("J)I") {
+                let dst = args[2].as_long().to_u64()
+                vm.native.write_bytes(dst, raw_bytes)
+                return (true, .Some(.Int { v: raw_bytes.len().to_i32() }))
+            }
+            let addr = vm.native.alloc_rw(raw_bytes.len() + 8u64)
+            if addr != 0u64 {
+                self_vm.real_native_allocs.insert(addr, raw_bytes.len() + 8u64)
+                vm.native.write_bytes(addr, raw_bytes)
+            }
+            let bbcid = self_vm.loader.by_name.lookup("java/nio/ByteBuffer") ?? 0u32
+            let rlen = raw_bytes.len()
+            let bbid = self_vm.heap.alloc_byte_buf(bbcid, rlen)
+            self_vm.heap.set_byte_buf(bbid, vm.runtime.VmByteBuffer { bytes: move raw_bytes, pos: 0u64, limit: rlen, big_endian: true })
+            return (true, .Some(.Ref { id: bbid }))
+        }
+    }
+
+    if owner == "org/lwjgl/system/JNI" {
+        if !args.is_empty() && (name.starts_with("call") || name.starts_with("invoke")) {
+            let last_idx = args.len() - 1u64
+            let fp = args[last_idx].as_long().to_u64()
+            if fp == 0u64 {
+                self_vm.throw_named("java/lang/NullPointerException", "JNI function pointer is 0")
+                return (true, .None)
+            }
+            let (atags, _) = parse_desc_arg_count(desc)
+            if ret_tag == 'D' && last_idx == 1u64 {
+                let d0 = args[0].as_double()
+                let r = vm.native.Call.call_f64_1(fp, d0)
+                return (true, .Some(.Double { v: r }))
+            }
+            if ret_tag == 'D' && last_idx == 2u64 {
+                let d0 = args[0].as_double()
+                let d1 = args[1].as_double()
+                let r = vm.native.Call.call_f64_2(fp, d0, d1)
+                return (true, .Some(.Double { v: r }))
+            }
+            let cargs: Vec<u64> = []
+            for i in 0..last_idx {
+                let tag: u8 = if i < atags.len() { atags[i] } else { 'J' }
+                cargs.push(jvm_arg_to_c_u64(self_vm, args[i], tag))
+            }
+            let raw = invoke_c_fp(fp, cargs)
+            return (true, c_ret_to_jvm(raw, ret_tag))
+        }
+    }
+
+    (false, .None)
+}

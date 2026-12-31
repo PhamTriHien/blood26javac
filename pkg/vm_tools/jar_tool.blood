@@ -1,6 +1,6 @@
 namespace vm.tools
 
-pub const JAR_VERSION_STRING: str = "blood26jar 26.6.0 (Pure-Blood JAR Tool / Blood 0.0.26)"
+pub const JAR_VERSION_STRING: str = "blood26jar 26.7.0 (Pure-Blood JAR Tool / Blood 0.0.26)"
 
 priv struct JarInput {
     entry_name: str
@@ -98,7 +98,7 @@ pub fn create_jar_from_inputs(jar_path: str, main_class: Option<str>, inputs: Ve
     }
     if !has_manifest {
         let mf = std.bytes.Bytes.new()
-        mf.push_str("Manifest-Version: 1.0\r\nCreated-By: blood26jar 26.6.0\r\n")
+        mf.push_str("Manifest-Version: 1.0\r\nCreated-By: blood26jar 26.7.0\r\n")
         if main_class is .Some(mc) {
             mf.push_str("Main-Class: $mc\r\n")
         }

@@ -1,0 +1,723 @@
+namespace vm.exec
+
+pub struct JitCompiledMethod {
+    pub code_blk: vm.native.ExecBlock
+    pub max_locals: u16
+    pub ret_tag: u8
+    pub arg_tags: Vec<u8>
+    pub bytecode_len: u64
+    pub calls: u64
+}
+
+pub struct JitEngine {
+    pub enabled: bool
+    pub threshold: u32
+    pub counts: Map<u64, u32>
+    pub compiled: Map<u64, JitCompiledMethod>
+    pub rejected: Set<u64>
+    pub scratch_addr: u64
+    pub total_compiled: u64
+    pub total_jit_calls: u64
+    pub total_bailouts: u64
+}
+
+@derive(Copy)
+priv struct BranchPatch {
+    patch_off: u64
+    target_pc: u64
+    is_bailout: bool
+}
+
+pub fn JitEngine.new(enabled: bool, threshold: u32) -> JitEngine {
+    let eff_thresh = if threshold == 0u32 { 1u32 } else { threshold }
+    JitEngine {
+        enabled,
+        threshold: eff_thresh,
+        counts: Map.new(),
+        compiled: Map.new(),
+        rejected: Set.new(),
+        scratch_addr: 0u64,
+        total_compiled: 0u64,
+        total_jit_calls: 0u64,
+        total_bailouts: 0u64,
+    }
+}
+
+pub fn JitEngine.dispose(mut jit: JitEngine) needs { vm.native.Kernel32 } {
+    let keys: Vec<u64> = []
+    for k in jit.compiled.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if jit.compiled.lookup(k) is .Some(cm) {
+            vm.native.free_exec_code(cm.code_blk)
+        }
+    }
+    jit.compiled = Map.new()
+    if jit.scratch_addr != 0u64 {
+        vm.native.free_mem(jit.scratch_addr)
+        jit.scratch_addr = 0u64
+    }
+}
+
+priv fn is_jit_prim_tag(t: u8) -> bool {
+    t == 'I' || t == 'Z' || t == 'B' || t == 'C' || t == 'S' || t == 'J'
+}
+
+priv fn emit_u32_le(mut buf: Vec<u8>, v: i32) {
+    let u = v.to_u32()
+    buf.push((u & 0xFFu32).to_u8())
+    buf.push(((u >> 8) & 0xFFu32).to_u8())
+    buf.push(((u >> 16) & 0xFFu32).to_u8())
+    buf.push(((u >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn emit_i64_le(mut buf: Vec<u8>, v: i64) {
+    let u = v.to_u64()
+    buf.push((u & 0xFFu64).to_u8())
+    buf.push(((u >> 8) & 0xFFu64).to_u8())
+    buf.push(((u >> 16) & 0xFFu64).to_u8())
+    buf.push(((u >> 24) & 0xFFu64).to_u8())
+    buf.push(((u >> 32) & 0xFFu64).to_u8())
+    buf.push(((u >> 40) & 0xFFu64).to_u8())
+    buf.push(((u >> 48) & 0xFFu64).to_u8())
+    buf.push(((u >> 56) & 0xFFu64).to_u8())
+}
+
+priv fn emit_push_imm64(mut buf: Vec<u8>, v: i64) {
+    // mov rax, imm64; push rax
+    buf.push(0x48u8)
+    buf.push(0xB8u8)
+    emit_i64_le(mut buf, v)
+    buf.push(0x50u8)
+}
+
+priv fn emit_load_ilocal(mut buf: Vec<u8>, slot: u32) {
+    // movsxd rax, dword ptr [r12 + slot*8]; push rax
+    buf.push(0x49u8)
+    buf.push(0x63u8)
+    buf.push(0x84u8)
+    buf.push(0x24u8)
+    emit_u32_le(mut buf, (slot * 8u32).to_i32())
+    buf.push(0x50u8)
+}
+
+priv fn emit_load_llocal(mut buf: Vec<u8>, slot: u32) {
+    // mov rax, qword ptr [r12 + slot*8]; push rax
+    buf.push(0x49u8)
+    buf.push(0x8Bu8)
+    buf.push(0x84u8)
+    buf.push(0x24u8)
+    emit_u32_le(mut buf, (slot * 8u32).to_i32())
+    buf.push(0x50u8)
+}
+
+priv fn emit_store_ilocal(mut buf: Vec<u8>, slot: u32) {
+    // pop rax; movsxd rax, eax; mov qword ptr [r12 + slot*8], rax
+    buf.push(0x58u8)
+    buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+    buf.push(0x49u8)
+    buf.push(0x89u8)
+    buf.push(0x84u8)
+    buf.push(0x24u8)
+    emit_u32_le(mut buf, (slot * 8u32).to_i32())
+}
+
+priv fn emit_store_llocal(mut buf: Vec<u8>, slot: u32) {
+    // pop rax; mov qword ptr [r12 + slot*8], rax
+    buf.push(0x58u8)
+    buf.push(0x49u8)
+    buf.push(0x89u8)
+    buf.push(0x84u8)
+    buf.push(0x24u8)
+    emit_u32_le(mut buf, (slot * 8u32).to_i32())
+}
+
+priv fn emit_epilogue(mut buf: Vec<u8>) {
+    // mov rsp, rbx; pop r13; pop r12; pop rbx; pop rbp; ret
+    buf.push(0x48u8); buf.push(0x89u8); buf.push(0xDCu8)
+    buf.push(0x41u8); buf.push(0x5Du8)
+    buf.push(0x41u8); buf.push(0x5Cu8)
+    buf.push(0x5Bu8)
+    buf.push(0x5Du8)
+    buf.push(0xC3u8)
+}
+
+priv fn jit_read_u16_be(code: [u8], at: u64) -> u16 {
+    (code[at].to_u16() << 8) | code[at + 1].to_u16()
+}
+
+priv fn jit_read_i16_be(code: [u8], at: u64) -> i32 {
+    jit_read_u16_be(code, at).to_i16().to_i32()
+}
+
+priv fn jit_read_i32_be(code: [u8], at: u64) -> i32 {
+    let u = (code[at].to_u32() << 24)
+        | (code[at + 1].to_u32() << 16)
+        | (code[at + 2].to_u32() << 8)
+        | code[at + 3].to_u32()
+    u.to_i32()
+}
+
+pub fn compile_method_x64(
+    m: vm.runtime.LoadedMethod,
+    cp: [javac.code.CpConst],
+) -> Option<JitCompiledMethod> needs { std.Unsafe, vm.native.Kernel32 } {
+    if m.is_native || m.code.is_empty() || !m.handlers.is_empty() {
+        return .None
+    }
+    if m.max_locals > 240u16 || (m.access_flags & 0x0120u16) != 0u16 {
+        return .None
+    }
+    let (atags, rtag) = parse_desc_arg_count(m.descriptor)
+    if rtag != 'V' && !is_jit_prim_tag(rtag) {
+        return .None
+    }
+    for at in atags {
+        if !is_jit_prim_tag(at) {
+            return .None
+        }
+    }
+
+    let buf: Vec<u8> = []
+    let pc_to_off: Map<u64, u64> = Map.new()
+    let patches: Vec<BranchPatch> = []
+
+    // Windows x64 ABI prologue: rcx = locals_ptr (i64*), rdx = status_ptr (u64*)
+    // push rbp; mov rbp, rsp; push rbx; push r12; push r13
+    buf.push(0x55u8)
+    buf.push(0x48u8); buf.push(0x89u8); buf.push(0xE5u8)
+    buf.push(0x53u8)
+    buf.push(0x41u8); buf.push(0x54u8)
+    buf.push(0x41u8); buf.push(0x55u8)
+    // mov r12, rcx; mov r13, rdx
+    buf.push(0x49u8); buf.push(0x89u8); buf.push(0xCCu8)
+    buf.push(0x49u8); buf.push(0x89u8); buf.push(0xD5u8)
+    // mov qword ptr [r13 + 0], 0
+    buf.push(0x49u8); buf.push(0xC7u8); buf.push(0x45u8); buf.push(0x00u8)
+    buf.push(0x00u8); buf.push(0x00u8); buf.push(0x00u8); buf.push(0x00u8)
+    // mov rbx, rsp
+    buf.push(0x48u8); buf.push(0x89u8); buf.push(0xE3u8)
+
+    let code = m.code
+    let n = code.len()
+    let pc: u64 = 0
+    while pc < n {
+        pc_to_off.insert(pc, buf.len())
+        let op = code[pc]
+        if op == 0u8 {
+            pc += 1
+        } else if op >= 2u8 && op <= 8u8 {
+            let v: i64 = (op.to_i32() - 3).to_i64()
+            emit_push_imm64(mut buf, v)
+            pc += 1
+        } else if op == 9u8 || op == 10u8 {
+            let v: i64 = (op - 9u8).to_i64()
+            emit_push_imm64(mut buf, v)
+            pc += 1
+        } else if op == 16u8 {
+            if pc + 1 >= n { return .None }
+            let v = code[pc + 1].to_i8().to_i64()
+            emit_push_imm64(mut buf, v)
+            pc += 2
+        } else if op == 17u8 {
+            if pc + 2 >= n { return .None }
+            let v = jit_read_i16_be(code, pc + 1).to_i64()
+            emit_push_imm64(mut buf, v)
+            pc += 3
+        } else if op == 18u8 {
+            if pc + 1 >= n { return .None }
+            let idx = code[pc + 1].to_u64()
+            if idx >= cp.len() { return .None }
+            match cp[idx] {
+                .Int { val } => emit_push_imm64(mut buf, val.to_i64())
+                _ => { return .None }
+            }
+            pc += 2
+        } else if op == 19u8 || op == 20u8 {
+            if pc + 2 >= n { return .None }
+            let idx = jit_read_u16_be(code, pc + 1).to_u64()
+            if idx >= cp.len() { return .None }
+            match cp[idx] {
+                .Int { val } => emit_push_imm64(mut buf, val.to_i64())
+                .Long { val } => emit_push_imm64(mut buf, val)
+                _ => { return .None }
+            }
+            pc += 3
+        } else if op == 21u8 {
+            if pc + 1 >= n { return .None }
+            emit_load_ilocal(mut buf, code[pc + 1].to_u32())
+            pc += 2
+        } else if op == 22u8 {
+            if pc + 1 >= n { return .None }
+            emit_load_llocal(mut buf, code[pc + 1].to_u32())
+            pc += 2
+        } else if op >= 26u8 && op <= 29u8 {
+            emit_load_ilocal(mut buf, (op - 26u8).to_u32())
+            pc += 1
+        } else if op >= 30u8 && op <= 33u8 {
+            emit_load_llocal(mut buf, (op - 30u8).to_u32())
+            pc += 1
+        } else if op == 54u8 {
+            if pc + 1 >= n { return .None }
+            emit_store_ilocal(mut buf, code[pc + 1].to_u32())
+            pc += 2
+        } else if op == 55u8 {
+            if pc + 1 >= n { return .None }
+            emit_store_llocal(mut buf, code[pc + 1].to_u32())
+            pc += 2
+        } else if op >= 59u8 && op <= 62u8 {
+            emit_store_ilocal(mut buf, (op - 59u8).to_u32())
+            pc += 1
+        } else if op >= 63u8 && op <= 66u8 {
+            emit_store_llocal(mut buf, (op - 63u8).to_u32())
+            pc += 1
+        } else if op == 87u8 {
+            buf.push(0x58u8)
+            pc += 1
+        } else if op == 89u8 {
+            buf.push(0x58u8); buf.push(0x50u8); buf.push(0x50u8)
+            pc += 1
+        } else if op == 90u8 {
+            buf.push(0x58u8); buf.push(0x59u8); buf.push(0x50u8); buf.push(0x51u8); buf.push(0x50u8)
+            pc += 1
+        } else if op == 95u8 {
+            buf.push(0x58u8); buf.push(0x59u8); buf.push(0x50u8); buf.push(0x51u8)
+            pc += 1
+        } else if op == 96u8 {
+            // iadd: pop rcx; pop rax; add eax, ecx; movsxd rax, eax; push rax
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x01u8); buf.push(0xC8u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 97u8 {
+            // ladd: pop rcx; pop rax; add rax, rcx; push rax
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x01u8); buf.push(0xC8u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 100u8 {
+            // isub: pop rcx; pop rax; sub eax, ecx; movsxd rax, eax; push rax
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x29u8); buf.push(0xC8u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 101u8 {
+            // lsub
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x29u8); buf.push(0xC8u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 104u8 {
+            // imul: pop rcx; pop rax; imul eax, ecx; movsxd rax, eax; push rax
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x0Fu8); buf.push(0xAFu8); buf.push(0xC1u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 105u8 {
+            // lmul
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x0Fu8); buf.push(0xAFu8); buf.push(0xC1u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 108u8 {
+            // idiv with /0 bailout and INT_MIN / -1 guard
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x85u8); buf.push(0xC9u8)
+            buf.push(0x0Fu8); buf.push(0x84u8)
+            patches.push(BranchPatch { patch_off: buf.len(), target_pc: 0u64, is_bailout: true })
+            emit_u32_le(mut buf, 0)
+            buf.push(0x83u8); buf.push(0xF9u8); buf.push(0xFFu8)
+            buf.push(0x75u8); buf.push(0x04u8)
+            buf.push(0xF7u8); buf.push(0xD8u8)
+            buf.push(0xEBu8); buf.push(0x03u8)
+            buf.push(0x99u8)
+            buf.push(0xF7u8); buf.push(0xF9u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 109u8 {
+            // ldiv with /0 bailout and LONG_MIN / -1 guard
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x85u8); buf.push(0xC9u8)
+            buf.push(0x0Fu8); buf.push(0x84u8)
+            patches.push(BranchPatch { patch_off: buf.len(), target_pc: 0u64, is_bailout: true })
+            emit_u32_le(mut buf, 0)
+            buf.push(0x48u8); buf.push(0x83u8); buf.push(0xF9u8); buf.push(0xFFu8)
+            buf.push(0x75u8); buf.push(0x05u8)
+            buf.push(0x48u8); buf.push(0xF7u8); buf.push(0xD8u8)
+            buf.push(0xEBu8); buf.push(0x05u8)
+            buf.push(0x48u8); buf.push(0x99u8)
+            buf.push(0x48u8); buf.push(0xF7u8); buf.push(0xF9u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 112u8 {
+            // irem with /0 bailout and INT_MIN % -1 guard
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x85u8); buf.push(0xC9u8)
+            buf.push(0x0Fu8); buf.push(0x84u8)
+            patches.push(BranchPatch { patch_off: buf.len(), target_pc: 0u64, is_bailout: true })
+            emit_u32_le(mut buf, 0)
+            buf.push(0x83u8); buf.push(0xF9u8); buf.push(0xFFu8)
+            buf.push(0x75u8); buf.push(0x04u8)
+            buf.push(0x31u8); buf.push(0xC0u8)
+            buf.push(0xEBu8); buf.push(0x05u8)
+            buf.push(0x99u8)
+            buf.push(0xF7u8); buf.push(0xF9u8)
+            buf.push(0x89u8); buf.push(0xD0u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 113u8 {
+            // lrem with /0 bailout and LONG_MIN % -1 guard
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x85u8); buf.push(0xC9u8)
+            buf.push(0x0Fu8); buf.push(0x84u8)
+            patches.push(BranchPatch { patch_off: buf.len(), target_pc: 0u64, is_bailout: true })
+            emit_u32_le(mut buf, 0)
+            buf.push(0x48u8); buf.push(0x83u8); buf.push(0xF9u8); buf.push(0xFFu8)
+            buf.push(0x75u8); buf.push(0x04u8)
+            buf.push(0x31u8); buf.push(0xC0u8)
+            buf.push(0xEBu8); buf.push(0x08u8)
+            buf.push(0x48u8); buf.push(0x99u8)
+            buf.push(0x48u8); buf.push(0xF7u8); buf.push(0xF9u8)
+            buf.push(0x48u8); buf.push(0x89u8); buf.push(0xD0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 116u8 {
+            // ineg
+            buf.push(0x58u8)
+            buf.push(0xF7u8); buf.push(0xD8u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 117u8 {
+            // lneg
+            buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0xF7u8); buf.push(0xD8u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 120u8 || op == 122u8 || op == 124u8 {
+            // ishl (0xE0), ishr (0xF8), iushr (0xE8)
+            let modrm: u8 = if op == 120u8 { 0xE0u8 } else if op == 122u8 { 0xF8u8 } else { 0xE8u8 }
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x83u8); buf.push(0xE1u8); buf.push(0x1Fu8)
+            buf.push(0xD3u8); buf.push(modrm)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 121u8 || op == 123u8 || op == 125u8 {
+            // lshl (0xE0), lshr (0xF8), lushr (0xE8)
+            let modrm: u8 = if op == 121u8 { 0xE0u8 } else if op == 123u8 { 0xF8u8 } else { 0xE8u8 }
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x83u8); buf.push(0xE1u8); buf.push(0x3Fu8)
+            buf.push(0x48u8); buf.push(0xD3u8); buf.push(modrm)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 126u8 || op == 128u8 || op == 130u8 {
+            // iand (0x21), ior (0x09), ixor (0x31)
+            let alu: u8 = if op == 126u8 { 0x21u8 } else if op == 128u8 { 0x09u8 } else { 0x31u8 }
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(alu); buf.push(0xC8u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 127u8 || op == 129u8 || op == 131u8 {
+            // land (0x21), lor (0x09), lxor (0x31)
+            let alu: u8 = if op == 127u8 { 0x21u8 } else if op == 129u8 { 0x09u8 } else { 0x31u8 }
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(alu); buf.push(0xC8u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 132u8 {
+            // iinc slot, delta
+            if pc + 2 >= n { return .None }
+            let disp = (code[pc + 1].to_u32() * 8u32).to_i32()
+            let delta = code[pc + 2].to_i8().to_i32()
+            buf.push(0x49u8); buf.push(0x63u8); buf.push(0x84u8); buf.push(0x24u8)
+            emit_u32_le(mut buf, disp)
+            buf.push(0x05u8)
+            emit_u32_le(mut buf, delta)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x49u8); buf.push(0x89u8); buf.push(0x84u8); buf.push(0x24u8)
+            emit_u32_le(mut buf, disp)
+            pc += 3
+        } else if op == 133u8 || op == 136u8 {
+            // i2l / l2i
+            buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 145u8 {
+            // i2b: movsx rax, al
+            buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x0Fu8); buf.push(0xBEu8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 146u8 {
+            // i2c: movzx eax, ax
+            buf.push(0x58u8)
+            buf.push(0x0Fu8); buf.push(0xB7u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 147u8 {
+            // i2s: movsx rax, ax
+            buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x0Fu8); buf.push(0xBFu8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op == 148u8 {
+            // lcmp
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x39u8); buf.push(0xC8u8)
+            buf.push(0xB8u8); emit_u32_le(mut buf, 0)
+            buf.push(0x0Fu8); buf.push(0x9Fu8); buf.push(0xC0u8)
+            buf.push(0xBAu8); emit_u32_le(mut buf, 0)
+            buf.push(0x0Fu8); buf.push(0x9Cu8); buf.push(0xC2u8)
+            buf.push(0x29u8); buf.push(0xD0u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            buf.push(0x50u8)
+            pc += 1
+        } else if op >= 153u8 && op <= 158u8 {
+            if pc + 2 >= n { return .None }
+            let rel = jit_read_i16_be(code, pc + 1).to_i64()
+            let tgt = pc.to_i64() + rel
+            if tgt < 0i64 || tgt.to_u64() >= n { return .None }
+            let cc: u8 = if op == 153u8 { 0x84u8 }
+                else if op == 154u8 { 0x85u8 }
+                else if op == 155u8 { 0x8Cu8 }
+                else if op == 156u8 { 0x8Du8 }
+                else if op == 157u8 { 0x8Fu8 }
+                else { 0x8Eu8 }
+            buf.push(0x58u8)
+            buf.push(0x85u8); buf.push(0xC0u8)
+            buf.push(0x0Fu8); buf.push(cc)
+            patches.push(BranchPatch { patch_off: buf.len(), target_pc: tgt.to_u64(), is_bailout: false })
+            emit_u32_le(mut buf, 0)
+            pc += 3
+        } else if op >= 159u8 && op <= 164u8 {
+            if pc + 2 >= n { return .None }
+            let rel = jit_read_i16_be(code, pc + 1).to_i64()
+            let tgt = pc.to_i64() + rel
+            if tgt < 0i64 || tgt.to_u64() >= n { return .None }
+            let cc: u8 = if op == 159u8 { 0x84u8 }
+                else if op == 160u8 { 0x85u8 }
+                else if op == 161u8 { 0x8Cu8 }
+                else if op == 162u8 { 0x8Du8 }
+                else if op == 163u8 { 0x8Fu8 }
+                else { 0x8Eu8 }
+            buf.push(0x59u8); buf.push(0x58u8)
+            buf.push(0x39u8); buf.push(0xC8u8)
+            buf.push(0x0Fu8); buf.push(cc)
+            patches.push(BranchPatch { patch_off: buf.len(), target_pc: tgt.to_u64(), is_bailout: false })
+            emit_u32_le(mut buf, 0)
+            pc += 3
+        } else if op == 167u8 {
+            if pc + 2 >= n { return .None }
+            let rel = jit_read_i16_be(code, pc + 1).to_i64()
+            let tgt = pc.to_i64() + rel
+            if tgt < 0i64 || tgt.to_u64() >= n { return .None }
+            buf.push(0xE9u8)
+            patches.push(BranchPatch { patch_off: buf.len(), target_pc: tgt.to_u64(), is_bailout: false })
+            emit_u32_le(mut buf, 0)
+            pc += 3
+        } else if op == 172u8 {
+            buf.push(0x58u8)
+            buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+            emit_epilogue(mut buf)
+            pc += 1
+        } else if op == 173u8 {
+            buf.push(0x58u8)
+            emit_epilogue(mut buf)
+            pc += 1
+        } else if op == 177u8 {
+            buf.push(0x31u8); buf.push(0xC0u8)
+            emit_epilogue(mut buf)
+            pc += 1
+        } else if op == 196u8 {
+            // wide prefix
+            if pc + 3 >= n { return .None }
+            let sub = code[pc + 1]
+            let slot = jit_read_u16_be(code, pc + 2).to_u32()
+            if slot >= 240u32 { return .None }
+            if sub == 21u8 {
+                emit_load_ilocal(mut buf, slot)
+                pc += 4
+            } else if sub == 22u8 {
+                emit_load_llocal(mut buf, slot)
+                pc += 4
+            } else if sub == 54u8 {
+                emit_store_ilocal(mut buf, slot)
+                pc += 4
+            } else if sub == 55u8 {
+                emit_store_llocal(mut buf, slot)
+                pc += 4
+            } else if sub == 132u8 {
+                if pc + 5 >= n { return .None }
+                let disp = (slot * 8u32).to_i32()
+                let delta = jit_read_i16_be(code, pc + 4)
+                buf.push(0x49u8); buf.push(0x63u8); buf.push(0x84u8); buf.push(0x24u8)
+                emit_u32_le(mut buf, disp)
+                buf.push(0x05u8)
+                emit_u32_le(mut buf, delta)
+                buf.push(0x48u8); buf.push(0x63u8); buf.push(0xC0u8)
+                buf.push(0x49u8); buf.push(0x89u8); buf.push(0x84u8); buf.push(0x24u8)
+                emit_u32_le(mut buf, disp)
+                pc += 6
+            } else {
+                return .None
+            }
+        } else if op == 200u8 {
+            if pc + 4 >= n { return .None }
+            let rel = jit_read_i32_be(code, pc + 1).to_i64()
+            let tgt = pc.to_i64() + rel
+            if tgt < 0i64 || tgt.to_u64() >= n { return .None }
+            buf.push(0xE9u8)
+            patches.push(BranchPatch { patch_off: buf.len(), target_pc: tgt.to_u64(), is_bailout: false })
+            emit_u32_le(mut buf, 0)
+            pc += 5
+        } else {
+            return .None
+        }
+    }
+
+    let bailout_off = buf.len()
+    // mov qword ptr [r13 + 0], 1; xor eax, eax; epilogue
+    buf.push(0x49u8); buf.push(0xC7u8); buf.push(0x45u8); buf.push(0x00u8)
+    buf.push(0x01u8); buf.push(0x00u8); buf.push(0x00u8); buf.push(0x00u8)
+    buf.push(0x31u8); buf.push(0xC0u8)
+    emit_epilogue(mut buf)
+
+    for p in patches {
+        let tgt_off: u64 = if p.is_bailout {
+            bailout_off
+        } else {
+            match pc_to_off.lookup(p.target_pc) {
+                .Some(off) => off
+                .None => { return .None }
+            }
+        }
+        let rel64 = tgt_off.to_i64() - (p.patch_off.to_i64() + 4i64)
+        if rel64 < -2147483648i64 || rel64 > 2147483647i64 {
+            return .None
+        }
+        let u = rel64.to_i32().to_u32()
+        buf[p.patch_off] = (u & 0xFFu32).to_u8()
+        buf[p.patch_off + 1] = ((u >> 8) & 0xFFu32).to_u8()
+        buf[p.patch_off + 2] = ((u >> 16) & 0xFFu32).to_u8()
+        buf[p.patch_off + 3] = ((u >> 24) & 0xFFu32).to_u8()
+    }
+
+    match vm.native.alloc_exec_code(buf) {
+        .Ok(blk) => .Some(JitCompiledMethod {
+            code_blk: blk,
+            max_locals: m.max_locals,
+            ret_tag: rtag,
+            arg_tags: move atags,
+            bytecode_len: n,
+            calls: 0u64,
+        })
+        .Err(_) => .None
+    }
+}
+
+pub fn Vm.try_jit_invoke(
+    mut self_vm: Vm,
+    class_id: u32,
+    method_idx: u64,
+    call_args: Vec<vm.runtime.JvmVal>,
+    has_this: bool,
+) -> Option<Option<vm.runtime.JvmVal>> needs { std.Unsafe, vm.native.Kernel32, vm.native.Call } {
+    if !self_vm.jit.enabled {
+        return .None
+    }
+    let key: u64 = (class_id.to_u64() << 32) | (method_idx & 0xFFFF_FFFFu64)
+    if self_vm.jit.rejected.contains(key) {
+        return .None
+    }
+    if !self_vm.jit.compiled.contains(key) {
+        let cnt = (self_vm.jit.counts.lookup(key) ?? 0u32) + 1u32
+        self_vm.jit.counts.insert(key, cnt)
+        if cnt < self_vm.jit.threshold {
+            return .None
+        }
+        let cls = self_vm.loader.classes[class_id.to_u64()]
+        if method_idx >= cls.methods.len() {
+            let _ = self_vm.jit.rejected.insert(key)
+            return .None
+        }
+        match compile_method_x64(cls.methods[method_idx], cls.cp) {
+            .Some(cm) => {
+                self_vm.jit.compiled.insert(key, move cm)
+                self_vm.jit.total_compiled += 1u64
+            }
+            .None => {
+                let _ = self_vm.jit.rejected.insert(key)
+                return .None
+            }
+        }
+    }
+
+    let Some(cm_in) = self_vm.jit.compiled.lookup(key) else { return .None }
+    let cm = cm_in
+    if self_vm.jit.scratch_addr == 0u64 {
+        self_vm.jit.scratch_addr = vm.native.alloc_rw(4096u64)
+        if self_vm.jit.scratch_addr == 0u64 {
+            return .None
+        }
+    }
+    let scratch = self_vm.jit.scratch_addr
+    let clear_slots = if cm.max_locals.to_u64() < 16u64 { 16u64 } else { cm.max_locals.to_u64() + 2u64 }
+    for si in 0..clear_slots {
+        vm.native.write_i64(scratch + si * 8u64, 0i64)
+    }
+
+    let slot: u64 = if has_this { 1u64 } else { 0u64 }
+    let ai: u64 = if has_this { 1u64 } else { 0u64 }
+    for tag in cm.arg_tags {
+        if ai < call_args.len() {
+            let v: i64 = if tag == 'J' {
+                self_vm.unbox_if_needed(call_args[ai], 'J').as_long()
+            } else {
+                self_vm.unbox_if_needed(call_args[ai], tag).as_int().to_i64()
+            }
+            vm.native.write_i64(scratch + slot * 8u64, v)
+            ai += 1u64
+        }
+        slot += if tag == 'J' || tag == 'D' { 2u64 } else { 1u64 }
+    }
+
+    let raw_ret = vm.native.Call.call_jit(cm.code_blk.addr, scratch, scratch + 2048u64)
+    let status = vm.native.read_u64_native(scratch + 2048u64)
+    if status != 0u64 {
+        self_vm.jit.total_bailouts += 1u64
+        return .None
+    }
+
+    cm.calls += 1u64
+    let rtag = cm.ret_tag
+    let bc_len = cm.bytecode_len
+    self_vm.jit.compiled.insert(key, move cm)
+    self_vm.jit.total_jit_calls += 1u64
+    self_vm.instructions += if bc_len > 0u64 { bc_len } else { 8u64 }
+
+    let out_opt: Option<vm.runtime.JvmVal> = if rtag == 'V' {
+        .None
+    } else if rtag == 'J' {
+        .Some(.Long { v: raw_ret })
+    } else if rtag == 'Z' {
+        .Some(.Int { v: if (raw_ret.to_i32() & 1) != 0 { 1 } else { 0 } })
+    } else if rtag == 'B' {
+        .Some(.Int { v: raw_ret.to_i8().to_i32() })
+    } else if rtag == 'C' {
+        .Some(.Int { v: (raw_ret.to_i32() & 0xFFFF) })
+    } else if rtag == 'S' {
+        .Some(.Int { v: raw_ret.to_i16().to_i32() })
+    } else {
+        .Some(.Int { v: raw_ret.to_i32() })
+    }
+    .Some(out_opt)
+}

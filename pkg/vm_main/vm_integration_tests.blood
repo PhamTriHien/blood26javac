@@ -1,6 +1,6 @@
 namespace vm.main
 
-priv fn compile_and_exec(src: str, main_class: str, gc_threshold: u64, verify: bool) -> vm.exec.VmRunResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn compile_and_exec(src: str, main_class: str, gc_threshold: u64, verify: bool) -> vm.exec.VmRunResult needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let opts = javac.util.Options.default()
     let inputs: Vec<javac.api.SourceInput> = [javac.api.SourceInput { file_name: "$main_class.java", source: src.clone() }]
     let task = javac.api.CompilationTask.new(inputs, opts)
@@ -14,12 +14,16 @@ priv fn compile_and_exec(src: str, main_class: str, gc_threshold: u64, verify: b
     for c in cres.classes {
         let _ = vm.loader.load_class_bytes(c.bytes)
     }
-    vm.run_main(main_class, [])
+    let res = vm.run_main(main_class, [])
+    if res.exit_code != 0 {
+        std.sys.Stdio.eprintln(res.stderr)
+    }
+    res
 }
 
 test "blood26java executes core Java, 0xFF, finally unwinding, synchronized, and multianewarray directly" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 public class CoreVm {
                     static int fib(int n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
@@ -41,13 +45,13 @@ test "blood26java executes core Java, 0xFF, finally unwinding, synchronized, and
             let res = compile_and_exec(src, "CoreVm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "fin\nhex=255,sum=97,f=10\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "blood26java executes record ObjectMethods, StringConcatFactory, enum static init, and Mark-Sweep GC" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 record Point(int x, int y) {}
                 enum Color {
@@ -72,13 +76,13 @@ test "blood26java executes record ObjectMethods, StringConcatFactory, enum stati
             assert res.exit_code == 0
             assert res.gc_runs > 0
             assert res.stdout == "Point[x=3, y=4] eq=true enum=GREEN:10 live=600\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "blood26java executes LambdaMetafactory, Reflection, ByteBuffer, Base64, MessageDigest, and multi-thread wait/notify" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 import java.util.*;
                 import java.nio.ByteBuffer;
@@ -123,8 +127,8 @@ test "blood26java executes LambdaMetafactory, Reflection, ByteBuffer, Base64, Me
             let res = compile_and_exec(src, "Phase3Vm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "abc:42:12345678:aGk=:32:42\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "vm.runtime structural verifier rejects truncated bytecode" {
@@ -146,8 +150,8 @@ test "vm.runtime structural verifier rejects truncated bytecode" {
 }
 
 test "blood26java executes regex Pattern/Matcher, String.split, NumberFormatException, MethodHandles, and ClassLoader" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 import java.util.regex.Pattern;
                 import java.util.regex.Matcher;
@@ -184,13 +188,13 @@ test "blood26java executes regex Pattern/Matcher, String.split, NumberFormatExce
             let res = compile_and_exec(src, "Wave1Vm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "3:26:4:1:true:false:yes:31:true:42\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "blood26java decodes char arrays in String and StringBuilder" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 public class CharArrayStringVm {
                     public static void main(String[] args) {
@@ -207,13 +211,13 @@ test "blood26java decodes char arrays in String and StringBuilder" {
             let res = compile_and_exec(src, "CharArrayStringVm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "Boot26:Boot:OK:Boot!\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "blood26java interns canonical Class mirrors and formats %n without consuming varargs" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 public class ClassIdVm {
                     public static void main(String[] args) {
@@ -227,13 +231,13 @@ test "blood26java interns canonical Class mirrors and formats %n without consumi
             let res = compile_and_exec(src, "ClassIdVm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "true:ok=7\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "blood26java supports arbitrary-precision BigInteger, StringWriter/PrintWriter, Timer, UUID, and Package" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 import java.io.PrintWriter;
                 import java.io.StringWriter;
@@ -268,13 +272,13 @@ test "blood26java supports arbitrary-precision BigInteger, StringWriter/PrintWri
             let res = compile_and_exec(src, "Wave6MathIoServiceVm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "101:true:true:31:7:ans=42:36:true\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "blood26java executes Waves 9-12: env/time/ZonedDateTime/Date, locks/ThreadLocal, StackWalker, Streams, Deque, Comparable, AtomicReferenceArray, and reflection" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 import java.time.Duration;
                 import java.time.Instant;
@@ -378,13 +382,13 @@ test "blood26java executes Waves 9-12: env/time/ZonedDateTime/Date, locks/Thread
             let res = compile_and_exec(src, "Wave9EnvTimeStackStreamVm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "3000000000:1797518077000:true:init:true:Wave9EnvTimeStackStreamVm:a,b:zzz:ok!:2:3/3/1:true:true:true:true:42:box#7:flow26\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "blood26java executes Wave 13: HexFormat, bit-ops, primitive/mapMulti streams, Collector.of, Collections, ZipInputStream, indexed HashMap, AbstractList views, and SAM default overloads" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 import java.io.ByteArrayInputStream;
                 import java.io.ByteArrayOutputStream;
@@ -647,13 +651,13 @@ test "blood26java executes Wave 13: HexFormat, bit-ops, primitive/mapMulti strea
             let res = compile_and_exec(src, "Wave13HexStreamZipMapVm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "true:true:true:true:true:true:true:true:true\n"
-        }
-    }
+        } }
+    } } }
 }
 
 test "blood26java executes Wave 14: Math.*Exact, BitSet, sun.misc.Unsafe, VarHandle, ScopedValue, JLS 5.1.7 box cache, JVMS 5.4.3.2 interface statics, AbstractQueue, GC-safe Stream.collect, daemon exit, Writer chaining, and InetSocketAddress" {
-    provide { std.sys.Host } {
-        provide { vm.native.Kernel32 } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
             let src = """
                 import java.io.BufferedWriter;
                 import java.io.ByteArrayOutputStream;
@@ -822,6 +826,362 @@ test "blood26java executes Wave 14: Math.*Exact, BitSet, sun.misc.Unsafe, VarHan
             let res = compile_and_exec(src, "Wave14MathUnsafeVarHandleDaemonVm", 512, true)
             assert res.exit_code == 0
             assert res.stdout == "true:true:true:true:true:true:true:true:true:true:true\n"
-        }
-    }
+        } }
+    } } }
+}
+
+test "Wave 15 native x86-64 baseline JIT compiles hot numeric methods with bit-exact parity and /0 bailout" {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
+            let src = """
+                public class Wave15JitX64NativeVm {
+                    static int hotLoop(int n) {
+                        int acc = 0x12345678;
+                        for (int i = 1; i <= n; i++) {
+                            int mix = ((i * 31) ^ (acc >>> 3)) + (acc << 1) - (i >> 1);
+                            if ((mix & 1) == 0) {
+                                acc = (acc | i) + mix;
+                            } else {
+                                acc = (acc ^ mix) - i;
+                            }
+                        }
+                        return acc;
+                    }
+                    static long hotLongs(long a, long b, int minInt, long minLong) {
+                        long sum = (a + b) * 7L - (a / b) + (a % b);
+                        int cmp = a > b ? 1 : (a == b ? 0 : -1);
+                        int ovfI = minInt / -1;
+                        int remI = minInt % -1;
+                        long ovfL = minLong / -1L;
+                        long remL = minLong % -1L;
+                        boolean edgeOk = (ovfI == minInt) && (remI == 0)
+                            && (ovfL == minLong) && (remL == 0L);
+                        return sum + (long) cmp + (edgeOk ? 100L : 0L) + (long) ((int) b);
+                    }
+                    static int hotDiv(int a, int b) {
+                        return (a / b) + (a % b);
+                    }
+                    public static void main(String[] args) {
+                        long total = 0L;
+                        for (int k = 1; k <= 90; k++) {
+                            total += (long) hotLoop(40 + (k & 7));
+                            total += hotLongs(10000000000L + (long) k, 37L + (long) (k & 3), Integer.MIN_VALUE, Long.MIN_VALUE);
+                            total += (long) hotDiv(1000 + k, (k % 11) + 1);
+                        }
+                        String div0 = "missed";
+                        try {
+                            total += (long) hotDiv(999, 0);
+                        } catch (ArithmeticException ex) {
+                            div0 = "caught";
+                        }
+                        System.out.println("total=" + total + ",div0=" + div0);
+                    }
+                }
+                """
+            let opts = javac.util.Options.default()
+            let inputs: Vec<javac.api.SourceInput> = [javac.api.SourceInput { file_name: "Wave15JitX64NativeVm.java", source: move src }]
+            let task = javac.api.CompilationTask.new(inputs, opts)
+            let cres = task.call()
+            assert cres.ok()
+
+            let vm_jit = vm.exec.Vm.new([], 26, false, 4096)
+            vm_jit.loader.verify_bytecode = true
+            vm_jit.jit.enabled = true
+            vm_jit.jit.threshold = 16u32
+            for c in cres.classes {
+                let _ = vm_jit.loader.load_class_bytes(c.bytes)
+            }
+            let jit_res = vm_jit.run_main("Wave15JitX64NativeVm", [])
+
+            let vm_int = vm.exec.Vm.new([], 26, false, 4096)
+            vm_int.loader.verify_bytecode = true
+            vm_int.jit.enabled = false
+            for c in cres.classes {
+                let _ = vm_int.loader.load_class_bytes(c.bytes)
+            }
+            let interp_res = vm_int.run_main("Wave15JitX64NativeVm", [])
+
+            assert jit_res.exit_code == 0
+            assert interp_res.exit_code == 0
+            assert jit_res.stdout == interp_res.stdout
+            assert jit_res.jit_compiled >= 3u64
+            assert jit_res.jit_calls >= 100u64
+            assert interp_res.jit_compiled == 0u64
+            assert interp_res.jit_calls == 0u64
+            assert jit_res.stdout.contains("div0=caught")
+        } }
+    } } }
+}
+
+test "Wave 15 real OS NIO Selector/WSAPoll TCP and multi-threaded ServerSocket loopback" {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
+            let src = """
+                import java.io.InputStream;
+                import java.io.OutputStream;
+                import java.net.InetSocketAddress;
+                import java.net.ServerSocket;
+                import java.net.Socket;
+                import java.nio.ByteBuffer;
+                import java.nio.channels.SelectionKey;
+                import java.nio.channels.Selector;
+                import java.nio.channels.ServerSocketChannel;
+                import java.nio.channels.SocketChannel;
+                import java.nio.charset.StandardCharsets;
+                import java.util.Iterator;
+                import java.util.Set;
+
+                public class Wave15NioSelectorTcpVm {
+                    static String drainToString(ByteBuffer bb) {
+                        bb.flip();
+                        int n = bb.remaining();
+                        byte[] data = new byte[n];
+                        for (int i = 0; i < n; i++) {
+                            data[i] = bb.get();
+                        }
+                        return new String(data, StandardCharsets.UTF_8);
+                    }
+
+                    static boolean testNioSelectorEcho() throws Exception {
+                        Selector sel = Selector.open();
+                        ServerSocketChannel ssc = ServerSocketChannel.open();
+                        ssc.configureBlocking(false);
+                        ssc.bind(new InetSocketAddress("127.0.0.1", 0));
+                        int port = ((InetSocketAddress) ssc.getLocalAddress()).getPort();
+                        ssc.register(sel, SelectionKey.OP_ACCEPT);
+
+                        SocketChannel client = SocketChannel.open();
+                        client.configureBlocking(false);
+                        boolean connectedNow = client.connect(new InetSocketAddress("127.0.0.1", port));
+                        if (connectedNow) {
+                            client.write(ByteBuffer.wrap("PING1|PING2".getBytes(StandardCharsets.UTF_8)));
+                            client.register(sel, SelectionKey.OP_READ, "client");
+                        } else {
+                            client.register(sel, SelectionKey.OP_CONNECT, "client");
+                        }
+
+                        SocketChannel accepted = null;
+                        String clientReceived = "";
+                        for (int step = 0; step < 60 && !"ECHO:PING1|PING2".equals(clientReceived); step++) {
+                            int ready = sel.select(100L);
+                            if (ready <= 0) {
+                                continue;
+                            }
+                            Set<SelectionKey> keys = sel.selectedKeys();
+                            Iterator<SelectionKey> it = keys.iterator();
+                            while (it.hasNext()) {
+                                SelectionKey key = it.next();
+                                it.remove();
+                                if (!key.isValid()) {
+                                    continue;
+                                }
+                                if (key.isAcceptable()) {
+                                    accepted = ssc.accept();
+                                    if (accepted != null) {
+                                        accepted.configureBlocking(false);
+                                        accepted.register(sel, SelectionKey.OP_READ, "server");
+                                    }
+                                } else if (key.isConnectable()) {
+                                    if (client.finishConnect()) {
+                                        client.write(ByteBuffer.wrap("PING1|PING2".getBytes(StandardCharsets.UTF_8)));
+                                        key.interestOps(SelectionKey.OP_READ);
+                                    }
+                                } else if (key.isReadable()) {
+                                    Object tag = key.attachment();
+                                    SocketChannel ch = (SocketChannel) key.channel();
+                                    ByteBuffer buf = ByteBuffer.allocate(128);
+                                    int r = ch.read(buf);
+                                    if (r > 0) {
+                                        String msg = drainToString(buf);
+                                        if ("server".equals(tag)) {
+                                            String reply = "ECHO:" + msg;
+                                            ch.write(ByteBuffer.wrap(reply.getBytes(StandardCharsets.UTF_8)));
+                                        } else if ("client".equals(tag)) {
+                                            clientReceived = clientReceived + msg;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (accepted != null) {
+                            accepted.close();
+                        }
+                        client.close();
+                        ssc.close();
+                        sel.close();
+                        return port > 0 && "ECHO:PING1|PING2".equals(clientReceived);
+                    }
+
+                    static boolean testBlockingServerSocketThreads() throws Exception {
+                        ServerSocket ss = new ServerSocket(0);
+                        int port = ss.getLocalPort();
+                        String[] serverSaw = new String[1];
+                        Thread worker = new Thread(() -> {
+                            try {
+                                Socket srv = ss.accept();
+                                InputStream in = srv.getInputStream();
+                                byte[] buf = new byte[64];
+                                int n = in.read(buf);
+                                String msg = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+                                serverSaw[0] = msg;
+                                OutputStream out = srv.getOutputStream();
+                                out.write(("ACK:" + msg).getBytes(StandardCharsets.UTF_8));
+                                out.flush();
+                                srv.close();
+                                ss.close();
+                            } catch (Exception ex) {
+                                serverSaw[0] = "ERR:" + ex.getMessage();
+                            }
+                        });
+                        worker.start();
+
+                        Socket cli = new Socket("127.0.0.1", port);
+                        OutputStream cout = cli.getOutputStream();
+                        cout.write("HELLO_TCP".getBytes(StandardCharsets.UTF_8));
+                        cout.flush();
+                        InputStream cin = cli.getInputStream();
+                        byte[] rbuf = new byte[64];
+                        int rn = cin.read(rbuf);
+                        String reply = rn > 0 ? new String(rbuf, 0, rn, StandardCharsets.UTF_8) : "";
+                        cli.close();
+                        worker.join();
+                        return port > 0 && "HELLO_TCP".equals(serverSaw[0]) && "ACK:HELLO_TCP".equals(reply);
+                    }
+
+                    public static void main(String[] args) throws Exception {
+                        boolean nioOk = testNioSelectorEcho();
+                        boolean tcpOk = testBlockingServerSocketThreads();
+                        System.out.println(nioOk + ":" + tcpOk);
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "Wave15NioSelectorTcpVm", 2048, true)
+            assert res.exit_code == 0
+            assert res.stdout == "true:true\n"
+        } }
+    } } }
+}
+
+test "Wave 15 real JNI/LWJGL3 WinBase/MemoryUtil FFI, PoolTasks parallelSort, RoundingMode, and primitive streams" {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
+            let jni_src = """
+                package org.lwjgl.system;
+                public class JNI {
+                    public static native int callI(long fnAddr);
+                    public static native long callJ(long fnAddr);
+                    public static native long callP(long fnAddr);
+                }
+                """
+            let mem_src = """
+                package org.lwjgl.system;
+                public class MemoryUtil {
+                    public static native long nmemAlloc(long size);
+                    public static native void nmemFree(long ptr);
+                    public static native void memPutInt(long ptr, int val);
+                    public static native int memGetInt(long ptr);
+                    public static native int memUTF8(CharSequence text, boolean nullTerminated, long target);
+                    public static native String memUTF8(long address);
+                }
+                """
+            let win_src = """
+                package org.lwjgl.system.windows;
+                public class WinBase {
+                    public static native long LoadLibrary(String name);
+                    public static native long GetProcAddress(long handle, String name);
+                    public static native int FreeLibrary(long handle);
+                }
+                """
+            let main_src = """
+                import java.math.RoundingMode;
+                import java.util.Arrays;
+                import java.util.IntSummaryStatistics;
+                import java.util.OptionalInt;
+                import java.util.stream.IntStream;
+                import org.lwjgl.system.JNI;
+                import org.lwjgl.system.MemoryUtil;
+                import org.lwjgl.system.windows.WinBase;
+
+                public class Wave15JniLwjglPoolTasksVm {
+                    public static void main(String[] args) {
+                        System.loadLibrary("kernel32");
+                        long k32 = WinBase.LoadLibrary("kernel32.dll");
+                        long pidFn = WinBase.GetProcAddress(k32, "GetCurrentProcessId");
+                        long tickFn = WinBase.GetProcAddress(k32, "GetTickCount64");
+                        int pid = JNI.callI(pidFn);
+                        long ticks = JNI.callJ(tickFn);
+                        boolean k32Ok = k32 != 0L && pidFn != 0L && tickFn != 0L && pid > 0 && ticks > 0L;
+
+                        long gl = WinBase.LoadLibrary("opengl32.dll");
+                        long wglFn = WinBase.GetProcAddress(gl, "wglGetCurrentContext");
+                        long ctx = JNI.callP(wglFn);
+                        boolean glOk = gl != 0L && wglFn != 0L && ctx == 0L;
+
+                        long buf = MemoryUtil.nmemAlloc(128L);
+                        MemoryUtil.memPutInt(buf, 0x260700);
+                        int gotInt = MemoryUtil.memGetInt(buf);
+                        int written = MemoryUtil.memUTF8("BloodW15", true, buf + 16L);
+                        String gotStr = MemoryUtil.memUTF8(buf + 16L);
+                        MemoryUtil.nmemFree(buf);
+                        boolean memOk = buf != 0L && gotInt == 0x260700 && written == 9 && "BloodW15".equals(gotStr);
+
+                        int cores = Runtime.getRuntime().availableProcessors();
+                        boolean coresOk = cores >= 1;
+
+                        int[] arr = new int[4096];
+                        for (int i = 0; i < 4096; i++) {
+                            arr[i] = 4095 - i;
+                        }
+                        Arrays.parallelSort(arr);
+                        boolean sortOk = arr[0] == 0 && arr[2048] == 2048 && arr[4095] == 4095;
+                        for (int i = 1; i < 4096; i++) {
+                            if (arr[i] != i) {
+                                sortOk = false;
+                            }
+                        }
+
+                        RoundingMode[] modes = RoundingMode.values();
+                        boolean rmOk = modes.length == 8
+                            && RoundingMode.UNNECESSARY.ordinal() == 7
+                            && RoundingMode.valueOf("HALF_UP") == RoundingMode.HALF_UP;
+
+                        int minV = IntStream.of(10, 30, 20, 40).min().getAsInt();
+                        int maxV = IntStream.of(10, 30, 20, 40).max().getAsInt();
+                        double avgV = IntStream.of(10, 30, 20, 40).average().getAsDouble();
+                        IntSummaryStatistics stats = IntStream.of(10, 30, 20, 40).summaryStatistics();
+                        OptionalInt emptyMin = IntStream.empty().min();
+                        boolean streamOk = minV == 10 && maxV == 40 && avgV == 25.0 && stats.getSum() == 100L;
+                        boolean emptyOk = !emptyMin.isPresent();
+
+                        System.out.println(
+                            k32Ok + ":" + glOk + ":" + memOk + ":" + coresOk
+                            + ":" + sortOk + ":" + rmOk + ":" + streamOk + ":" + emptyOk
+                        );
+                    }
+                }
+                """
+            let opts = javac.util.Options.default()
+            let inputs: Vec<javac.api.SourceInput> = [
+                javac.api.SourceInput { file_name: "org/lwjgl/system/JNI.java", source: move jni_src },
+                javac.api.SourceInput { file_name: "org/lwjgl/system/MemoryUtil.java", source: move mem_src },
+                javac.api.SourceInput { file_name: "org/lwjgl/system/windows/WinBase.java", source: move win_src },
+                javac.api.SourceInput { file_name: "Wave15JniLwjglPoolTasksVm.java", source: move main_src },
+            ]
+            let task = javac.api.CompilationTask.new(inputs, opts)
+            let cres = task.call()
+            if !cres.ok() {
+                std.sys.Stdio.eprintln(cres.diagnostics_text())
+            }
+            assert cres.ok()
+            let vm_inst = vm.exec.Vm.new([], 26, false, 2048)
+            vm_inst.loader.verify_bytecode = true
+            for c in cres.classes {
+                let _ = vm_inst.loader.load_class_bytes(c.bytes)
+            }
+            let res = vm_inst.run_main("Wave15JniLwjglPoolTasksVm", [])
+            assert res.exit_code == 0
+            assert res.stdout == "true:true:true:true:true:true:true:true\n"
+        } }
+    } } }
 }

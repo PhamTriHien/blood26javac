@@ -287,7 +287,7 @@ priv fn read_hex_format_cfg(vm: Vm, hid: u32) -> (i32, str, str, str) {
     }
 }
 
-priv fn enum_constants_for_class(mut vm: Vm, cn: str) -> Vec<vm.runtime.JvmVal> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn enum_constants_for_class(mut vm: Vm, cn: str) -> Vec<vm.runtime.JvmVal> needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let items: Vec<vm.runtime.JvmVal> = []
     if !cn.is_empty() {
         if vm.loader.load_class(cn) is .Some(ecid) {
@@ -304,7 +304,7 @@ priv fn enum_constants_for_class(mut vm: Vm, cn: str) -> Vec<vm.runtime.JvmVal> 
     items
 }
 
-priv fn map_key_hash(mut vm: Vm, is_ident: bool, k: vm.runtime.JvmVal) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn map_key_hash(mut vm: Vm, is_ident: bool, k: vm.runtime.JvmVal) -> i32 needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if is_ident {
         if k is .Ref { id } { id.to_i32() } else { 0 }
     } else {
@@ -312,7 +312,7 @@ priv fn map_key_hash(mut vm: Vm, is_ident: bool, k: vm.runtime.JvmVal) -> i32 ne
     }
 }
 
-priv fn map_key_eq(mut vm: Vm, is_ident: bool, a: vm.runtime.JvmVal, b: vm.runtime.JvmVal) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn map_key_eq(mut vm: Vm, is_ident: bool, a: vm.runtime.JvmVal, b: vm.runtime.JvmVal) -> bool needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if is_ident {
         match (a, b) {
             (.Null, .Null) => true
@@ -324,7 +324,7 @@ priv fn map_key_eq(mut vm: Vm, is_ident: bool, a: vm.runtime.JvmVal, b: vm.runti
     }
 }
 
-priv fn map_find_entry_idx(mut vm: Vm, mid: u32, is_ident: bool, key: vm.runtime.JvmVal, key_hash: i32) -> Option<u64> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn map_find_entry_idx(mut vm: Vm, mid: u32, is_ident: bool, key: vm.runtime.JvmVal, key_hash: i32) -> Option<u64> needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     let len: u64 = if vm.heap.slots[mid.to_u64()] is .Obj { obj } { (obj.map_entries ?? []).len() } else { 0 }
     if len == 0 { return .None }
     if len <= 16 {
@@ -380,7 +380,7 @@ priv fn ensure_zis_entry_loaded(mut vm: Vm, zis_id: u32) {
     vm.heap.set_file_path(zis_id, "loaded")
 }
 
-priv fn natural_compare_vals(mut vm: Vm, a: vm.runtime.JvmVal, b: vm.runtime.JvmVal) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn natural_compare_vals(mut vm: Vm, a: vm.runtime.JvmVal, b: vm.runtime.JvmVal) -> i32 needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if a is .Ref { id: aid } && aid.to_u64() < vm.heap.slots.len() && vm.heap.slots[aid.to_u64()] is .Obj { obj: ao } {
         let acid = ao.class_id
         let cname = vm.loader.classes[acid.to_u64()].name.clone()
@@ -418,7 +418,7 @@ priv fn natural_compare_vals(mut vm: Vm, a: vm.runtime.JvmVal, b: vm.runtime.Jvm
     lex_cmp_str(vm.val_to_str(a), vm.val_to_str(b))
 }
 
-priv fn collect_collection_items(mut vm: Vm, col_val: vm.runtime.JvmVal) -> Vec<vm.runtime.JvmVal> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn collect_collection_items(mut vm: Vm, col_val: vm.runtime.JvmVal) -> Vec<vm.runtime.JvmVal> needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if col_val is .Ref { id: col_id } && col_id.to_u64() < vm.heap.slots.len() {
         let li_opt: Option<Vec<vm.runtime.JvmVal>> = if vm.heap.slots[col_id.to_u64()] is .Obj { obj } { obj.list_items.clone() } else { .None }
         if li_opt is .Some(li) { return li }
@@ -463,7 +463,7 @@ priv fn collect_collection_items(mut vm: Vm, col_val: vm.runtime.JvmVal) -> Vec<
     []
 }
 
-priv fn extract_entry_kv(mut vm: Vm, ent_val: vm.runtime.JvmVal) -> (vm.runtime.JvmVal, vm.runtime.JvmVal) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn extract_entry_kv(mut vm: Vm, ent_val: vm.runtime.JvmVal) -> (vm.runtime.JvmVal, vm.runtime.JvmVal) needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if ent_val is .Ref { id: eid } && eid.to_u64() < vm.heap.slots.len() && vm.heap.slots[eid.to_u64()] is .Obj { obj } {
         let ecid = obj.class_id
         let ename = vm.loader.classes[ecid.to_u64()].name.clone()
@@ -485,7 +485,7 @@ priv fn extract_entry_kv(mut vm: Vm, ent_val: vm.runtime.JvmVal) -> (vm.runtime.
     (.Null, .Null)
 }
 
-priv fn collect_map_pairs(mut vm: Vm, map_val: vm.runtime.JvmVal) -> Vec<(vm.runtime.JvmVal, vm.runtime.JvmVal)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+priv fn collect_map_pairs(mut vm: Vm, map_val: vm.runtime.JvmVal) -> Vec<(vm.runtime.JvmVal, vm.runtime.JvmVal)> needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if map_val is .Ref { id: mid } && mid.to_u64() < vm.heap.slots.len() {
         let me_opt: Option<Vec<(vm.runtime.JvmVal, vm.runtime.JvmVal)>> = if vm.heap.slots[mid.to_u64()] is .Obj { obj } { obj.map_entries.clone() } else { .None }
         if me_opt is .Some(me) { return me }
@@ -582,7 +582,7 @@ priv fn walk_dir_recursive(
     max_depth: i32,
     visitor: vm.runtime.JvmVal,
     v_cid: u32,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+) needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if depth >= max_depth { return }
     let ents_opt: Option<Vec<std.sys.DirEntry>> = try {
         .Some(std.sys.Fs.list(dir_path)?)
@@ -630,7 +630,7 @@ pub fn Vm.exec_native_util(
     desc: str,
     args: Vec<vm.runtime.JvmVal>,
     ret_tag: u8,
-) -> (bool, Option<vm.runtime.JvmVal>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vm.native.Kernel32 } {
+) -> (bool, Option<vm.runtime.JvmVal>) needs { std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, vm.native.Kernel32, vm.native.Call } {
     if owner == "java/util/__DefaultInterfaceMethods" && !args.is_empty() && args[0] is .Ref { id: rid } {
         let rcid = if rid.to_u64() < vm.heap.slots.len() && vm.heap.slots[rid.to_u64()] is .Obj { obj } { obj.class_id } else { 0 }
         let rcname = vm.loader.classes[rcid.to_u64()].name.clone()
@@ -1142,7 +1142,7 @@ pub fn Vm.exec_native_util(
             }
             return (true, .None)
         }
-        if name == "sort" && !args.is_empty() && args[0] is .Ref { id: aid } {
+        if (name == "sort" || name == "parallelSort") && !args.is_empty() && args[0] is .Ref { id: aid } {
             let alen = (vm.heap.array_len(aid) ?? 0).to_u64()
             let has_range = args.len() >= 3 && desc.contains("II")
             let st: u64 = if has_range { args[1].as_int().to_u64() } else { 0 }
@@ -1182,7 +1182,43 @@ pub fn Vm.exec_native_util(
                 let next_data: Option<vm.runtime.HeapArrayData> = match ma.data {
                     .IntArr { items } => {
                         let mv = items.clone()
-                        if !has_range { mv.sort() } else if st + 1 < en && en <= mv.len() {
+                        if !has_range && name == "parallelSort" && mv.len() >= 1024u64 && std.tasks.Tasks.width() > 1u64 {
+                            let w = std.tasks.Tasks.width()
+                            let csz = (mv.len() + w - 1u64) / w
+                            let chunks: Vec<Vec<i32>> = []
+                            let off: u64 = 0u64
+                            while off < mv.len() {
+                                let hi = if off + csz < mv.len() { off + csz } else { mv.len() }
+                                chunks.push(mv.slice(off, hi))
+                                off = hi
+                            }
+                            let sorted_chunks = std.tasks.par_map(chunks) { ch =>
+                                let c = ch.clone()
+                                c.sort()
+                                c
+                            }
+                            let merged: Vec<i32> = Vec.with_capacity<i32>(mv.len())
+                            let cursors: Vec<u64> = Vec.filled<u64>(sorted_chunks.len(), 0u64)
+                            for _ in 0..mv.len() {
+                                let best_ci: u64 = 0u64
+                                let best_val: i32 = 0
+                                let found = false
+                                for ci in 0..sorted_chunks.len() {
+                                    let idx = cursors[ci]
+                                    if idx < sorted_chunks[ci].len() {
+                                        let v = sorted_chunks[ci][idx]
+                                        if !found || v < best_val {
+                                            best_val = v
+                                            best_ci = ci
+                                            found = true
+                                        }
+                                    }
+                                }
+                                merged.push(best_val)
+                                cursors[best_ci] += 1u64
+                            }
+                            mv = move merged
+                        } else if !has_range { mv.sort() } else if st + 1 < en && en <= mv.len() {
                             for i in (st + 1)..en {
                                 let key = mv[i]; let j = i
                                 while j > st && mv[j - 1] > key { mv[j] = mv[j - 1]; j -= 1 }
@@ -1193,7 +1229,43 @@ pub fn Vm.exec_native_util(
                     }
                     .LongArr { items } => {
                         let mv = items.clone()
-                        if !has_range { mv.sort() } else if st + 1 < en && en <= mv.len() {
+                        if !has_range && name == "parallelSort" && mv.len() >= 1024u64 && std.tasks.Tasks.width() > 1u64 {
+                            let w = std.tasks.Tasks.width()
+                            let csz = (mv.len() + w - 1u64) / w
+                            let chunks: Vec<Vec<i64>> = []
+                            let off: u64 = 0u64
+                            while off < mv.len() {
+                                let hi = if off + csz < mv.len() { off + csz } else { mv.len() }
+                                chunks.push(mv.slice(off, hi))
+                                off = hi
+                            }
+                            let sorted_chunks = std.tasks.par_map(chunks) { ch =>
+                                let c = ch.clone()
+                                c.sort()
+                                c
+                            }
+                            let merged: Vec<i64> = Vec.with_capacity<i64>(mv.len())
+                            let cursors: Vec<u64> = Vec.filled<u64>(sorted_chunks.len(), 0u64)
+                            for _ in 0..mv.len() {
+                                let best_ci: u64 = 0u64
+                                let best_val: i64 = 0i64
+                                let found = false
+                                for ci in 0..sorted_chunks.len() {
+                                    let idx = cursors[ci]
+                                    if idx < sorted_chunks[ci].len() {
+                                        let v = sorted_chunks[ci][idx]
+                                        if !found || v < best_val {
+                                            best_val = v
+                                            best_ci = ci
+                                            found = true
+                                        }
+                                    }
+                                }
+                                merged.push(best_val)
+                                cursors[best_ci] += 1u64
+                            }
+                            mv = move merged
+                        } else if !has_range { mv.sort() } else if st + 1 < en && en <= mv.len() {
                             for i in (st + 1)..en {
                                 let key = mv[i]; let j = i
                                 while j > st && mv[j - 1] > key { mv[j] = mv[j - 1]; j -= 1 }
@@ -1757,6 +1829,7 @@ pub fn Vm.exec_native_util(
                 let items = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
                 let icid = vm.loader.by_name.lookup("java/util/Iterator") ?? 0
                 let oid = vm.heap.alloc_list(icid, move items)
+                vm.heap.set_atomic_val(oid, .Ref { id: lid })
                 return (true, .Some(.Ref { id: oid }))
             }
             if name == "remove" && args.len() >= 2 {
@@ -2064,6 +2137,40 @@ pub fn Vm.exec_native_util(
                 }
                 return (true, .Some(val))
             }
+            if name == "remove" {
+                let target_val_opt: Option<vm.runtime.JvmVal> = .None
+                let backing_lid: Option<u32> = .None
+                let slot = std.Vec.replace(mut vm.heap.slots, iid.to_u64(), .Free) ?? .Free
+                if slot is .Obj { obj } {
+                    let mo = obj
+                    if mo.atomic_val is .Some(av) && av is .Ref { id: blid } {
+                        backing_lid = .Some(blid)
+                    }
+                    if mo.list_items is .Some(items) && mo.iter_idx > 0u64 && mo.iter_idx <= items.len() {
+                        let rm_i = mo.iter_idx - 1u64
+                        target_val_opt = .Some(items[rm_i])
+                        let next_it: Vec<vm.runtime.JvmVal> = []
+                        for k in 0..items.len() {
+                            if k != rm_i { next_it.push(items[k]) }
+                        }
+                        mo.list_items = .Some(move next_it)
+                        mo.iter_idx = rm_i
+                    }
+                    vm.heap.slots[iid.to_u64()] = .Obj { obj: move mo }
+                }
+                if backing_lid is .Some(blid) && target_val_opt is .Some(tval) {
+                    let cur = if blid.to_u64() < vm.heap.slots.len() && vm.heap.slots[blid.to_u64()] is .Obj { obj } {
+                        (obj.list_items ?? []).clone()
+                    } else { [] }
+                    let next: Vec<vm.runtime.JvmVal> = []
+                    let did = false
+                    for it in cur {
+                        if !did && vm.val_equals_virt(it, tval) { did = true } else { next.push(it) }
+                    }
+                    vm.heap.set_list_items(blid, move next)
+                }
+                return (true, .None)
+            }
             return (true, .None)
         }
     }
@@ -2353,11 +2460,68 @@ pub fn Vm.exec_native_util(
             let val: vm.runtime.JvmVal = if vm.heap.slots[oid.to_u64()] is .Obj { obj } { if obj.fields.len() >= 2 { obj.fields[1] } else { .Null } } else { .Null }
             if name == "isPresent" { return (true, .Some(.Int { v: if has { 1 } else { 0 } })) }
             if name == "isEmpty" { return (true, .Some(.Int { v: if has { 0 } else { 1 } })) }
-            if name == "getAsInt" || name == "orElse" {
+            if name == "getAsInt" || name == "getAsLong" || name == "getAsDouble" {
+                if !has {
+                    vm.throw_named("java/util/NoSuchElementException", "No value present")
+                    return (true, .None)
+                }
+                return (true, .Some(val))
+            }
+            if name == "orElse" {
                 return (true, .Some(if has { val } else if args.len() >= 2 { args[1] } else { .Int { v: 0 } }))
             }
-            if name == "getAsLong" { return (true, .Some(if has { val } else { .Long { v: 0i64 } })) }
-            if name == "getAsDouble" { return (true, .Some(if has { val } else { .Double { v: 0.0 } })) }
+            if name == "orElseGet" && args.len() >= 2 {
+                if has { return (true, .Some(val)) }
+                let fn_name = if owner == "java/util/OptionalLong" { "getAsLong" } else if owner == "java/util/OptionalDouble" { "getAsDouble" } else { "getAsInt" }
+                return (true, .Some(vm.invoke_functional(args[1], fn_name, [])))
+            }
+            if name == "orElseThrow" {
+                if has { return (true, .Some(val)) }
+                if args.len() >= 2 {
+                    let ex = vm.invoke_functional(args[1], "get", [])
+                    vm.threads[vm.cur_thread_idx].active_exception = .Some(ex)
+                } else {
+                    vm.throw_named("java/util/NoSuchElementException", "No value present")
+                }
+                return (true, .None)
+            }
+            if name == "ifPresent" && args.len() >= 2 {
+                if has { let _ = vm.invoke_functional(args[1], "accept", [val]) }
+                return (true, .None)
+            }
+            if name == "ifPresentOrElse" && args.len() >= 3 {
+                if has { let _ = vm.invoke_functional(args[1], "accept", [val]) }
+                else { let _ = vm.invoke_functional(args[2], "run", []) }
+                return (true, .None)
+            }
+            if name == "stream" {
+                let st_name = if owner == "java/util/OptionalLong" { "java/util/stream/LongStream" }
+                    else if owner == "java/util/OptionalDouble" { "java/util/stream/DoubleStream" }
+                    else { "java/util/stream/IntStream" }
+                let st_cid = vm.loader.by_name.lookup(st_name) ?? 0
+                let items: Vec<vm.runtime.JvmVal> = if has { [val] } else { [] }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(st_cid, move items) }))
+            }
+            if name == "equals" && args.len() >= 2 {
+                let eq = if args[1] is .Ref { id: oid2 } && oid2.to_u64() < vm.heap.slots.len() && vm.heap.slots[oid2.to_u64()] is .Obj { obj: o2 } {
+                    let oc2 = vm.loader.classes[o2.class_id.to_u64()].name
+                    if oc2 == owner {
+                        let has2 = !o2.fields.is_empty() && o2.fields[0].as_int() != 0
+                        if !has && !has2 { true }
+                        else if has && has2 && o2.fields.len() >= 2 { vm.val_equals(val, o2.fields[1]) }
+                        else { false }
+                    } else { false }
+                } else { false }
+                return (true, .Some(.Int { v: if eq { 1 } else { 0 } }))
+            }
+            if name == "hashCode" {
+                return (true, .Some(.Int { v: if has { vm.val_hash_code(val) } else { 0 } }))
+            }
+            if name == "toString" {
+                let cls_short = if owner == "java/util/OptionalLong" { "OptionalLong" } else if owner == "java/util/OptionalDouble" { "OptionalDouble" } else { "OptionalInt" }
+                let s = if has { "$cls_short[${vm.val_to_str(val)}]" } else { "$cls_short.empty" }
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, s, false) }))
+            }
         }
         return (true, .Some(.Null))
     }
@@ -4740,14 +4904,30 @@ pub fn Vm.exec_native_util(
             if args[1] is .Ref { id: b_id } && vm.heap.slots[b_id.to_u64()] is .Obj { obj: ob } {
                 for it in (ob.list_items ?? []) { out.push(it) }
             }
-            return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(rcid_own, move out) }))
         }
         if !args.is_empty() && args[0] is .Ref { id: sid } {
+            let sid_cname = if vm.heap.slots[sid.to_u64()] is .Obj { obj } { vm.loader.classes[obj.class_id.to_u64()].name.clone() } else { owner.clone() }
+            let is_int_s = owner == "java/util/stream/IntStream" || sid_cname == "java/util/stream/IntStream"
+            let is_long_s = owner == "java/util/stream/LongStream" || sid_cname == "java/util/stream/LongStream"
+            let is_dbl_s = owner == "java/util/stream/DoubleStream" || sid_cname == "java/util/stream/DoubleStream"
+            let eff_scid = if is_int_s { vm.loader.by_name.lookup("java/util/stream/IntStream") ?? scid }
+                else if is_long_s { vm.loader.by_name.lookup("java/util/stream/LongStream") ?? scid }
+                else if is_dbl_s { vm.loader.by_name.lookup("java/util/stream/DoubleStream") ?? scid }
+                else { rcid_own }
             let items = if vm.heap.slots[sid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
             if name == "map" && args.len() >= 2 {
                 let out: Vec<vm.runtime.JvmVal> = []
-                for it in items { out.push(vm.invoke_functional(args[1], "apply", [it])) }
-                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+                if is_int_s {
+                    for it in items { out.push(.Int { v: vm.unbox_if_needed(vm.invoke_functional(args[1], "applyAsInt", [it]), 'I').as_int() }) }
+                } else if is_long_s {
+                    for it in items { out.push(.Long { v: vm.unbox_if_needed(vm.invoke_functional(args[1], "applyAsLong", [it]), 'J').as_long() }) }
+                } else if is_dbl_s {
+                    for it in items { out.push(.Double { v: vm.unbox_if_needed(vm.invoke_functional(args[1], "applyAsDouble", [it]), 'D').as_double() }) }
+                } else {
+                    for it in items { out.push(vm.invoke_functional(args[1], "apply", [it])) }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(eff_scid, move out) }))
             }
             if name == "mapToInt" && args.len() >= 2 {
                 let out: Vec<vm.runtime.JvmVal> = []
@@ -4760,6 +4940,12 @@ pub fn Vm.exec_native_util(
                 for it in items { out.push(.Long { v: vm.unbox_if_needed(vm.invoke_functional(args[1], "applyAsLong", [it]), 'J').as_long() }) }
                 let lcid = vm.loader.by_name.lookup("java/util/stream/LongStream") ?? scid
                 return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move out) }))
+            }
+            if name == "mapToDouble" && args.len() >= 2 {
+                let out: Vec<vm.runtime.JvmVal> = []
+                for it in items { out.push(.Double { v: vm.unbox_if_needed(vm.invoke_functional(args[1], "applyAsDouble", [it]), 'D').as_double() }) }
+                let dcid = vm.loader.by_name.lookup("java/util/stream/DoubleStream") ?? scid
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(dcid, move out) }))
             }
             if name == "mapToObj" && args.len() >= 2 {
                 let out: Vec<vm.runtime.JvmVal> = []
@@ -4789,7 +4975,12 @@ pub fn Vm.exec_native_util(
                 return (true, .Some(.Ref { id: vm.heap.alloc_list(dcid, move out) }))
             }
             if name == "sum" {
-                if owner == "java/util/stream/LongStream" {
+                if is_dbl_s {
+                    let s: f64 = 0.0
+                    for it in items { s += vm.unbox_if_needed(it, 'D').as_double() }
+                    return (true, .Some(.Double { v: s }))
+                }
+                if is_long_s {
                     let s: i64 = 0i64
                     for it in items { s += vm.unbox_if_needed(it, 'J').as_long() }
                     return (true, .Some(.Long { v: s }))
@@ -4798,6 +4989,49 @@ pub fn Vm.exec_native_util(
                 for it in items { s += vm.unbox_if_needed(it, 'I').as_int() }
                 return (true, .Some(.Int { v: s }))
             }
+            if name == "average" {
+                let od_cid = vm.loader.by_name.lookup("java/util/OptionalDouble") ?? 0
+                if items.is_empty() {
+                    return (true, .Some(.Ref { id: vm.heap.alloc_object(od_cid, [.Int { v: 0 }, .Null]) }))
+                }
+                let s: f64 = 0.0
+                for it in items {
+                    if is_dbl_s { s += vm.unbox_if_needed(it, 'D').as_double() }
+                    else if is_long_s { s += vm.unbox_if_needed(it, 'J').as_long().to_f64() }
+                    else { s += vm.unbox_if_needed(it, 'I').as_int().to_f64() }
+                }
+                let avg = s / items.len().to_f64()
+                return (true, .Some(.Ref { id: vm.heap.alloc_object(od_cid, [.Int { v: 1 }, .Double { v: avg }]) }))
+            }
+            if name == "summaryStatistics" {
+                if is_dbl_s {
+                    let st_cid = vm.loader.by_name.lookup("java/util/DoubleSummaryStatistics") ?? 0
+                    let cnt = items.len().to_i64()
+                    let sum: f64 = 0.0
+                    let mn: f64 = 1.7976931348623157e308
+                    let mx: f64 = -1.7976931348623157e308
+                    for it in items {
+                        let v = vm.unbox_if_needed(it, 'D').as_double()
+                        sum += v
+                        if v < mn { mn = v }
+                        if v > mx { mx = v }
+                    }
+                    return (true, .Some(.Ref { id: vm.heap.alloc_object(st_cid, [.Long { v: cnt }, .Double { v: sum }, .Double { v: mn }, .Double { v: mx }]) }))
+                }
+                let st_name = if is_long_s { "java/util/LongSummaryStatistics" } else { "java/util/IntSummaryStatistics" }
+                let st_cid = vm.loader.by_name.lookup(st_name) ?? 0
+                let cnt = items.len().to_i64()
+                let sum: i64 = 0i64
+                let mn: i64 = if is_long_s { 9223372036854775807i64 } else { 2147483647i64 }
+                let mx: i64 = if is_long_s { -9223372036854775808i64 } else { -2147483648i64 }
+                for it in items {
+                    let v = if is_long_s { vm.unbox_if_needed(it, 'J').as_long() } else { vm.unbox_if_needed(it, 'I').as_int().to_i64() }
+                    sum += v
+                    if v < mn { mn = v }
+                    if v > mx { mx = v }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_object(st_cid, [.Long { v: cnt }, .Long { v: sum }, .Long { v: mn }, .Long { v: mx }]) }))
+            }
             if (name == "add" || name == "accept") && args.len() >= 2 {
                 let cur = items
                 cur.push(args[1])
@@ -4805,9 +5039,9 @@ pub fn Vm.exec_native_util(
                 return (true, if name == "add" { .Some(args[0]) } else { .None })
             }
             if name == "build" {
-                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move items) }))
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(eff_scid, move items) }))
             }
-            if name == "flatMap" && args.len() >= 2 {
+            if (name == "flatMap" || name == "flatMapToInt" || name == "flatMapToLong" || name == "flatMapToDouble") && args.len() >= 2 {
                 let out: Vec<vm.runtime.JvmVal> = []
                 for it in items {
                     let sub = vm.invoke_functional(args[1], "apply", [it])
@@ -4815,7 +5049,11 @@ pub fn Vm.exec_native_util(
                         for sit in (so.list_items ?? []) { out.push(sit) }
                     }
                 }
-                return (true, .Some(.Ref { id: vm.heap.alloc_list(scid, move out) }))
+                let tgt_cid = if name == "flatMapToInt" { vm.loader.by_name.lookup("java/util/stream/IntStream") ?? eff_scid }
+                    else if name == "flatMapToLong" { vm.loader.by_name.lookup("java/util/stream/LongStream") ?? eff_scid }
+                    else if name == "flatMapToDouble" { vm.loader.by_name.lookup("java/util/stream/DoubleStream") ?? eff_scid }
+                    else { eff_scid }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(tgt_cid, move out) }))
             }
             if (name == "mapMulti" || name == "mapMultiToInt" || name == "mapMultiToLong" || name == "mapMultiToDouble") && args.len() >= 2 {
                 let bcid = vm.loader.by_name.lookup("java/util/stream/Stream$$Builder") ?? scid
@@ -5040,9 +5278,49 @@ pub fn Vm.exec_native_util(
                 return (true, .Some(.Long { v: items.len().to_i64() }))
             }
             if name == "findFirst" || name == "findAny" {
+                if is_int_s || is_long_s || is_dbl_s {
+                    let oname = if is_long_s { "java/util/OptionalLong" } else if is_dbl_s { "java/util/OptionalDouble" } else { "java/util/OptionalInt" }
+                    let ocid = vm.loader.by_name.lookup(oname) ?? 0
+                    if items.is_empty() {
+                        return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Int { v: 0 }, .Null]) }))
+                    }
+                    let v0: vm.runtime.JvmVal = if is_long_s { .Long { v: vm.unbox_if_needed(items[0], 'J').as_long() } }
+                        else if is_dbl_s { .Double { v: vm.unbox_if_needed(items[0], 'D').as_double() } }
+                        else { .Int { v: vm.unbox_if_needed(items[0], 'I').as_int() } }
+                    return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Int { v: 1 }, v0]) }))
+                }
                 let ocid = vm.loader.by_name.lookup("java/util/Optional") ?? 0
                 let inner: vm.runtime.JvmVal = if !items.is_empty() { items[0] } else { .Null }
                 return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [inner]) }))
+            }
+            if (name == "max" || name == "min") && args.len() == 1 && (is_int_s || is_long_s || is_dbl_s) {
+                let oname = if is_long_s { "java/util/OptionalLong" } else if is_dbl_s { "java/util/OptionalDouble" } else { "java/util/OptionalInt" }
+                let ocid = vm.loader.by_name.lookup(oname) ?? 0
+                if items.is_empty() {
+                    return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Int { v: 0 }, .Null]) }))
+                }
+                if is_dbl_s {
+                    let best = vm.unbox_if_needed(items[0], 'D').as_double()
+                    for i in 1..items.len() {
+                        let v = vm.unbox_if_needed(items[i], 'D').as_double()
+                        if (name == "max" && v > best) || (name == "min" && v < best) { best = v }
+                    }
+                    return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Int { v: 1 }, .Double { v: best }]) }))
+                }
+                if is_long_s {
+                    let best = vm.unbox_if_needed(items[0], 'J').as_long()
+                    for i in 1..items.len() {
+                        let v = vm.unbox_if_needed(items[i], 'J').as_long()
+                        if (name == "max" && v > best) || (name == "min" && v < best) { best = v }
+                    }
+                    return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Int { v: 1 }, .Long { v: best }]) }))
+                }
+                let best = vm.unbox_if_needed(items[0], 'I').as_int()
+                for i in 1..items.len() {
+                    let v = vm.unbox_if_needed(items[i], 'I').as_int()
+                    if (name == "max" && v > best) || (name == "min" && v < best) { best = v }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Int { v: 1 }, .Int { v: best }]) }))
             }
             if (name == "max" || name == "min") && args.len() >= 2 {
                 let ocid = vm.loader.by_name.lookup("java/util/Optional") ?? 0
@@ -5059,12 +5337,23 @@ pub fn Vm.exec_native_util(
                 return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [best]) }))
             }
             if name == "reduce" {
+                let fn_name = if is_int_s { "applyAsInt" } else if is_long_s { "applyAsLong" } else if is_dbl_s { "applyAsDouble" } else { "apply" }
                 if args.len() >= 3 {
                     let acc = args[1]
-                    for it in items { acc = vm.invoke_functional(args[2], "apply", [acc, it]) }
+                    for it in items { acc = vm.invoke_functional(args[2], fn_name, [acc, it]) }
                     return (true, .Some(acc))
                 }
                 if args.len() == 2 {
+                    if is_int_s || is_long_s || is_dbl_s {
+                        let oname = if is_long_s { "java/util/OptionalLong" } else if is_dbl_s { "java/util/OptionalDouble" } else { "java/util/OptionalInt" }
+                        let ocid = vm.loader.by_name.lookup(oname) ?? 0
+                        if items.is_empty() {
+                            return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Int { v: 0 }, .Null]) }))
+                        }
+                        let acc = items[0]
+                        for i in 1..items.len() { acc = vm.invoke_functional(args[1], fn_name, [acc, items[i]]) }
+                        return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Int { v: 1 }, acc]) }))
+                    }
                     let ocid = vm.loader.by_name.lookup("java/util/Optional") ?? 0
                     if items.is_empty() {
                         return (true, .Some(.Ref { id: vm.heap.alloc_object(ocid, [.Null]) }))

@@ -1,11 +1,22 @@
 Package {
     name: "vm.native"
-    version: "26.6.0"
+    version: "26.7.0"
     deps: [
         Dep { name: "javac.util" }
     ]
     ffi: Ffi {
-        symbols: ["LoadLibraryA", "GetProcAddress", "FreeLibrary"]
+        symbols: [
+            "LoadLibraryA",
+            "GetProcAddress",
+            "FreeLibrary",
+            "VirtualAlloc",
+            "VirtualProtect",
+            "VirtualFree",
+            "GetCurrentProcess",
+            "FlushInstructionCache",
+            "GetCurrentThreadId",
+            "@indirect",
+        ]
         windows: Link { libs: ["kernel32"] }
     }
 }

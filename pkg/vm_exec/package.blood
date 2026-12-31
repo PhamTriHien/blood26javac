@@ -1,6 +1,6 @@
 Package {
     name: "vm.exec"
-    version: "26.6.0"
+    version: "26.7.0"
     deps: [
         Dep { name: "javac.util" }
         Dep { name: "javac.code" }
@@ -9,4 +9,5 @@ Package {
         Dep { name: "vm.native", allow_ffi: true }
         Dep { name: "vm.runtime" }
     ]
+    ffi: Ffi { symbols: ["@indirect"] }
 }

@@ -1,9 +1,147 @@
 namespace vm.native
 
+pub const MEM_COMMIT_RESERVE: u32 = 0x3000u32
+pub const MEM_RELEASE: u32 = 0x8000u32
+pub const PAGE_READWRITE: u32 = 0x04u32
+pub const PAGE_EXECUTE_READ: u32 = 0x20u32
+
 pub extern service Kernel32 {
     fn load_library_a(name: std.ffi.CStr) -> u64 = "LoadLibraryA"
     fn get_proc_address(module_handle: u64, proc_name: std.ffi.CStr) -> u64 = "GetProcAddress"
     fn free_library(module_handle: u64) -> i32 = "FreeLibrary"
+    fn virtual_alloc(addr: u64, size: u64, alloc_type: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn virtual_protect(addr: u64, size: u64, new_protect: u32, mut old_protect: u32) -> i32 = "VirtualProtect"
+    fn virtual_free(addr: u64, size: u64, free_type: u32) -> i32 = "VirtualFree"
+    fn get_current_process() -> u64 = "GetCurrentProcess"
+    fn flush_instruction_cache(proc_handle: u64, base: u64, size: u64) -> i32 = "FlushInstructionCache"
+    fn get_current_thread_id() -> u32 = "GetCurrentThreadId"
+}
+
+pub extern service Call {
+    @indirect fn call0(fp: u64) -> u64
+    @indirect fn call1(fp: u64, a0: u64) -> u64
+    @indirect fn call2(fp: u64, a0: u64, a1: u64) -> u64
+    @indirect fn call3(fp: u64, a0: u64, a1: u64, a2: u64) -> u64
+    @indirect fn call4(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64
+    @indirect fn call5(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
+    @indirect fn call6(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
+    @indirect fn call_jit(fp: u64, locals_ptr: u64, status_ptr: u64) -> i64
+    @indirect fn call_f64_1(fp: u64, a0: f64) -> f64
+    @indirect fn call_f64_2(fp: u64, a0: f64, a1: f64) -> f64
+}
+
+@derive(Copy)
+pub struct ExecBlock {
+    pub addr: u64
+    pub size: u64
+}
+
+pub fn alloc_rw(size: u64) -> u64 needs { Kernel32 } {
+    let sz = if size == 0u64 { 4096u64 } else { size }
+    Kernel32.virtual_alloc(0u64, sz, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+}
+
+pub fn free_mem(addr: u64) needs { Kernel32 } {
+    if addr != 0u64 {
+        let _ = Kernel32.virtual_free(addr, 0u64, MEM_RELEASE)
+    }
+}
+
+/// Allocates RW memory, copies machine code, transitions to RX (strict W^X), and flushes icache.
+pub fn alloc_exec_code(code: [u8]) -> Result<ExecBlock, str> needs { std.Unsafe, Kernel32 } {
+    if code.is_empty() {
+        return .Err("empty machine code")
+    }
+    let sz = if code.len() < 4096u64 {
+        4096u64
+    } else {
+        ((code.len() + 4095u64) / 4096u64) * 4096u64
+    }
+    let addr = Kernel32.virtual_alloc(0u64, sz, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    if addr == 0u64 {
+        return .Err("VirtualAlloc PAGE_READWRITE failed")
+    }
+    let ptr = std.ffi.MutPtr.from_raw<u8>(addr)
+    for i in 0..code.len() {
+        ptr.write_at(i, code[i])
+    }
+    let old_prot: u32 = 0
+    let ok = Kernel32.virtual_protect(addr, sz, PAGE_EXECUTE_READ, mut old_prot)
+    if ok == 0 {
+        let _ = Kernel32.virtual_free(addr, 0u64, MEM_RELEASE)
+        return .Err("VirtualProtect PAGE_EXECUTE_READ failed")
+    }
+    let proc = Kernel32.get_current_process()
+    let _ = Kernel32.flush_instruction_cache(proc, addr, sz)
+    .Ok(ExecBlock { addr, size: sz })
+}
+
+pub fn free_exec_code(blk: ExecBlock) needs { Kernel32 } {
+    free_mem(blk.addr)
+}
+
+pub fn read_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    if addr == 0u64 { 0u8 } else { std.ffi.Ptr.from_raw<u8>(addr).read() }
+}
+
+pub fn write_u8(addr: u64, val: u8) needs { std.Unsafe } {
+    if addr != 0u64 { std.ffi.MutPtr.from_raw<u8>(addr).write(val) }
+}
+
+pub fn read_i32(addr: u64) -> i32 needs { std.Unsafe } {
+    if addr == 0u64 { 0 } else { std.ffi.Ptr.from_raw<i32>(addr).read() }
+}
+
+pub fn write_i32(addr: u64, val: i32) needs { std.Unsafe } {
+    if addr != 0u64 { std.ffi.MutPtr.from_raw<i32>(addr).write(val) }
+}
+
+pub fn read_i64(addr: u64) -> i64 needs { std.Unsafe } {
+    if addr == 0u64 { 0i64 } else { std.ffi.Ptr.from_raw<i64>(addr).read() }
+}
+
+pub fn write_i64(addr: u64, val: i64) needs { std.Unsafe } {
+    if addr != 0u64 { std.ffi.MutPtr.from_raw<i64>(addr).write(val) }
+}
+
+pub fn read_u64_native(addr: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0u64 { 0u64 } else { std.ffi.Ptr.from_raw<u64>(addr).read() }
+}
+
+pub fn write_u64(addr: u64, val: u64) needs { std.Unsafe } {
+    if addr != 0u64 { std.ffi.MutPtr.from_raw<u64>(addr).write(val) }
+}
+
+pub fn write_bytes(addr: u64, bytes: [u8]) needs { std.Unsafe } {
+    if addr != 0u64 {
+        let ptr = std.ffi.MutPtr.from_raw<u8>(addr)
+        for i in 0..bytes.len() {
+            ptr.write_at(i, bytes[i])
+        }
+    }
+}
+
+pub fn read_bytes(addr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    if addr != 0u64 {
+        let ptr = std.ffi.Ptr.from_raw<u8>(addr)
+        for i in 0..len {
+            out.push(ptr.read_at(i))
+        }
+    }
+    out
+}
+
+pub fn read_cstr(addr: u64, max_len: u64) -> str needs { std.Unsafe } {
+    if addr == 0u64 { return "" }
+    let buf: Vec<u8> = []
+    let ptr = std.ffi.Ptr.from_raw<u8>(addr)
+    for i in 0..max_len {
+        let b = ptr.read_at(i)
+        if b == 0u8 { break }
+        buf.push(b)
+    }
+    std.text.from_utf8_lossy(buf)
 }
 
 /// Real dynamic native library registry backed directly by Windows `kernel32.dll`.
@@ -40,12 +178,53 @@ pub fn LibraryRegistry.load(mut reg: LibraryRegistry, path: str) -> Result<u64, 
     }
     match handle {
         .Some(h) => {
-            reg.handles.push(h)
+            let already = for ex in reg.handles { if ex == h { break true } } else { false }
+            if !already { reg.handles.push(h) }
             reg.by_path.insert(path.clone(), h)
             .Ok(h)
         }
         .None => .Err("failed to load native library '$path'")
     }
+}
+
+pub fn LibraryRegistry.load_with_paths(mut reg: LibraryRegistry, name: str, search_dirs: Vec<str>) -> Result<u64, str> needs { Kernel32 } {
+    if name.is_empty() {
+        return .Err("empty library name")
+    }
+    let has_sep = name.contains("\\") || name.contains("/") || name.contains(":")
+    let candidates: Vec<str> = []
+    if has_sep {
+        candidates.push(name.clone())
+        if !name.ends_with(".dll") && !name.ends_with(".DLL") {
+            candidates.push("$name.dll")
+        }
+    } else {
+        for dir in search_dirs {
+            let d = dir.trim()
+            if !d.is_empty() {
+                if name.ends_with(".dll") || name.ends_with(".DLL") {
+                    candidates.push("$d\\$name")
+                } else {
+                    candidates.push("$d\\$name.dll")
+                    candidates.push("$d\\lib$name.dll")
+                    candidates.push("$d\\$name")
+                }
+            }
+        }
+        if name.ends_with(".dll") || name.ends_with(".DLL") {
+            candidates.push(name.clone())
+        } else {
+            candidates.push("$name.dll")
+            candidates.push("lib$name.dll")
+            candidates.push(name.clone())
+        }
+    }
+    for cand in candidates {
+        if reg.load(cand) is .Ok(h) {
+            return .Ok(h)
+        }
+    }
+    .Err("failed to load native library '$name'")
 }
 
 pub fn LibraryRegistry.find_symbol(reg: LibraryRegistry, handle: u64, symbol: str) -> Option<u64> needs { Kernel32 } {
@@ -66,6 +245,17 @@ pub fn LibraryRegistry.find_symbol(reg: LibraryRegistry, handle: u64, symbol: st
             .None => .None
         }
     }
+}
+
+pub fn LibraryRegistry.find_symbol_any(reg: LibraryRegistry, symbol: str) -> Option<u64> needs { Kernel32 } {
+    let i = reg.handles.len()
+    while i > 0 {
+        i -= 1
+        if reg.find_symbol(reg.handles[i], symbol) is .Some(addr) {
+            return .Some(addr)
+        }
+    }
+    .None
 }
 
 pub fn LibraryRegistry.unload_all(mut reg: LibraryRegistry) needs { Kernel32 } {

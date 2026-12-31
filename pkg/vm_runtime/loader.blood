@@ -109,6 +109,24 @@ priv fn register_builtin(mut loader: VmClassLoader, move cls: LoadedClass) {
     loader.classes.push(move c)
 }
 
+priv fn make_builtin_enum(name: str, const_names: Vec<str>) -> LoadedClass {
+    let desc = "L$name;"
+    let sfields: Vec<LoadedField> = []
+    let svals: Vec<JvmVal> = []
+    for i in 0..const_names.len() {
+        sfields.push(LoadedField {
+            name: const_names[i].clone(),
+            descriptor: desc.clone(),
+            access_flags: 0x4019u16,
+            is_static: true,
+            slot_idx: i,
+            constant_value: .None,
+        })
+        svals.push(.Null)
+    }
+    make_builtin_class_static_fields(name, "java/lang/Enum", ["java/lang/Comparable", "java/io/Serializable"], 0x4031u16, move sfields, move svals)
+}
+
 pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release: u16) -> VmClassLoader {
     let loader = VmClassLoader {
         classpath: move classpath,
@@ -177,6 +195,10 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     register_builtin(mut loader, make_builtin_class("java/lang/UnsupportedOperationException", "java/lang/RuntimeException", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/StringIndexOutOfBoundsException", "java/lang/IndexOutOfBoundsException", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/NegativeArraySizeException", "java/lang/RuntimeException", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/LinkageError", "java/lang/Error", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/IncompatibleClassChangeError", "java/lang/LinkageError", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/UnsatisfiedLinkError", "java/lang/LinkageError", [], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/lang/ExceptionInInitializerError", "java/lang/LinkageError", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/NoClassDefFoundError", "java/lang/LinkageError", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/NoSuchMethodError", "java/lang/IncompatibleClassChangeError", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/NoSuchFieldError", "java/lang/IncompatibleClassChangeError", [], 0x0021))
@@ -232,6 +254,11 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     register_builtin(mut loader, make_builtin_class("java/lang/ref/SoftReference", "java/lang/ref/Reference", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/lang/ref/ReferenceQueue", "java/lang/Object", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/math/BigDecimal", "java/lang/Number", ["java/lang/Comparable"], 0x0021))
+    register_builtin(mut loader, make_builtin_enum("java/math/RoundingMode", ["UP", "DOWN", "CEILING", "FLOOR", "HALF_UP", "HALF_DOWN", "HALF_EVEN", "UNNECESSARY"]))
+    register_builtin(mut loader, make_builtin_class("java/math/MathContext", "java/lang/Object", ["java/io/Serializable"], 0x0031))
+    register_builtin(mut loader, make_builtin_class("java/text/Normalizer", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_enum("java/text/Normalizer$$Form", ["NFD", "NFC", "NFKD", "NFKC"]))
+    register_builtin(mut loader, make_builtin_enum("java/nio/file/AccessMode", ["READ", "WRITE", "EXECUTE"]))
     register_builtin(mut loader, make_builtin_class("java/lang/ClassLoader", "java/lang/Object", [], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/security/SecureClassLoader", "java/lang/ClassLoader", [], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/net/URLClassLoader", "java/security/SecureClassLoader", [], 0x0021))
@@ -576,15 +603,37 @@ pub fn VmClassLoader.new(move classpath: Vec<javac.file.ClasspathEntry>, release
     register_builtin(mut loader, make_builtin_class("java/util/IntSummaryStatistics", "java/lang/Object", ["java/util/function/IntConsumer"], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/util/LongSummaryStatistics", "java/lang/Object", ["java/util/function/LongConsumer", "java/util/function/IntConsumer"], 0x0021))
     register_builtin(mut loader, make_builtin_class("java/util/DoubleSummaryStatistics", "java/lang/Object", ["java/util/function/DoubleConsumer"], 0x0021))
-    register_builtin(mut loader, make_builtin_class("java/nio/channels/SelectableChannel", "java/lang/Object", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
-    register_builtin(mut loader, make_builtin_class("java/nio/channels/FileChannel", "java/lang/Object", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/spi/AbstractInterruptibleChannel", "java/lang/Object", ["java/nio/channels/Channel", "java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/SelectableChannel", "java/nio/channels/spi/AbstractInterruptibleChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/spi/AbstractSelectableChannel", "java/nio/channels/SelectableChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/spi/SelectorProvider", "java/lang/Object", [], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/FileChannel", "java/nio/channels/spi/AbstractInterruptibleChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/nio/channels/FileLock", "java/lang/Object", ["java/lang/AutoCloseable"], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/nio/channels/Selector", "java/lang/Object", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
-    register_builtin(mut loader, make_builtin_class("java/nio/channels/SelectionKey", "java/lang/Object", [], 0x0421))
-    register_builtin(mut loader, make_builtin_class("java/nio/channels/ServerSocketChannel", "java/nio/channels/SelectableChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
-    register_builtin(mut loader, make_builtin_class("java/nio/channels/SocketChannel", "java/nio/channels/SelectableChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class_static_fields(
+        "java/nio/channels/SelectionKey",
+        "java/lang/Object",
+        [],
+        0x0421,
+        [
+            LoadedField { name: "OP_READ", descriptor: "I", access_flags: 0x0019, is_static: true, slot_idx: 0, constant_value: .None },
+            LoadedField { name: "OP_WRITE", descriptor: "I", access_flags: 0x0019, is_static: true, slot_idx: 1, constant_value: .None },
+            LoadedField { name: "OP_CONNECT", descriptor: "I", access_flags: 0x0019, is_static: true, slot_idx: 2, constant_value: .None },
+            LoadedField { name: "OP_ACCEPT", descriptor: "I", access_flags: 0x0019, is_static: true, slot_idx: 3, constant_value: .None },
+        ],
+        [.Int { v: 1 }, .Int { v: 4 }, .Int { v: 8 }, .Int { v: 16 }],
+    ))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/ServerSocketChannel", "java/nio/channels/spi/AbstractSelectableChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
+    register_builtin(mut loader, make_builtin_class("java/nio/channels/SocketChannel", "java/nio/channels/spi/AbstractSelectableChannel", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/net/SocketAddress", "java/lang/Object", ["java/io/Serializable"], 0x0421))
     register_builtin(mut loader, make_builtin_class("java/net/InetSocketAddress", "java/net/SocketAddress", ["java/io/Serializable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/net/ServerSocket", "java/lang/Object", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/net/Socket", "java/lang/Object", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/net/SocketInputStream", "java/io/InputStream", ["java/io/Closeable", "java/lang/AutoCloseable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("java/net/SocketOutputStream", "java/io/OutputStream", ["java/io/Closeable", "java/lang/AutoCloseable", "java/io/Flushable"], 0x0021))
+    register_builtin(mut loader, make_builtin_class("org/lwjgl/system/JNI", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("org/lwjgl/system/MemoryUtil", "java/lang/Object", [], 0x0031))
+    register_builtin(mut loader, make_builtin_class("org/lwjgl/system/windows/WinBase", "java/lang/Object", [], 0x0031))
     // Give boxed wrapper classes a single `value` instance field at slot 0
     let boxes: Vec<(str, str)> = [
         ("java/lang/Integer", "I"),
