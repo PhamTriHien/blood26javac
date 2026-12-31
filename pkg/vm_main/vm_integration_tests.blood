@@ -5,6 +5,9 @@ priv fn compile_and_exec(src: str, main_class: str, gc_threshold: u64, verify: b
     let inputs: Vec<javac.api.SourceInput> = [javac.api.SourceInput { file_name: "$main_class.java", source: src.clone() }]
     let task = javac.api.CompilationTask.new(inputs, opts)
     let cres = task.call()
+    if !cres.ok() {
+        std.sys.Stdio.eprintln(cres.diagnostics_text())
+    }
     assert cres.ok()
     let vm = vm.exec.Vm.new([], 26, false, gc_threshold)
     vm.loader.verify_bytecode = verify
@@ -375,6 +378,275 @@ test "blood26java executes Waves 9-12: env/time/ZonedDateTime/Date, locks/Thread
             let res = compile_and_exec(src, "Wave9EnvTimeStackStreamVm", 4096, true)
             assert res.exit_code == 0
             assert res.stdout == "3000000000:1797518077000:true:init:true:Wave9EnvTimeStackStreamVm:a,b:zzz:ok!:2:3/3/1:true:true:true:true:42:box#7:flow26\n"
+        }
+    }
+}
+
+test "blood26java executes Wave 13: HexFormat, bit-ops, primitive/mapMulti streams, Collector.of, Collections, ZipInputStream, indexed HashMap, AbstractList views, and SAM default overloads" {
+    provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } {
+            let src = """
+                import java.io.ByteArrayInputStream;
+                import java.io.ByteArrayOutputStream;
+                import java.io.PrintStream;
+                import java.time.Duration;
+                import java.time.Instant;
+                import java.util.AbstractList;
+                import java.util.AbstractMap;
+                import java.util.ArrayList;
+                import java.util.Arrays;
+                import java.util.Collections;
+                import java.util.Comparator;
+                import java.util.EnumSet;
+                import java.util.HashMap;
+                import java.util.HexFormat;
+                import java.util.IdentityHashMap;
+                import java.util.Iterator;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.Set;
+                import java.util.UUID;
+                import java.util.concurrent.TimeUnit;
+                import java.util.function.Consumer;
+                import java.util.function.Function;
+                import java.util.function.Predicate;
+                import java.util.stream.Collector;
+                import java.util.stream.Collectors;
+                import java.util.stream.IntStream;
+                import java.util.zip.CRC32;
+                import java.util.zip.ZipEntry;
+                import java.util.zip.ZipInputStream;
+
+                enum Tier { LOW, MID, HIGH }
+
+                interface MultiConsumer {
+                    void accept(List<String> xs, boolean flag);
+                    default void accept(String single, boolean flag) {
+                        accept(Arrays.asList(new String[]{single}), flag);
+                    }
+                }
+
+                class BoxKey {
+                    final int id;
+                    BoxKey(int id) { this.id = id; }
+                    public int hashCode() { return id * 31 + 7; }
+                    public boolean equals(Object o) {
+                        return (o instanceof BoxKey bk) && bk.id == this.id;
+                    }
+                }
+
+                class RangeView extends AbstractList<String> {
+                    final int n;
+                    RangeView(int n) { this.n = n; }
+                    public int size() { return n; }
+                    public String get(int i) { return "v" + i; }
+                }
+
+                class HookPrintStream extends PrintStream {
+                    String last = "";
+                    HookPrintStream(PrintStream base) { super(base); }
+                    public void println(String s) { this.last = s; }
+                }
+
+                public class Wave13HexStreamZipMapVm {
+                    static void putU16Le(ByteArrayOutputStream out, int v) {
+                        out.write(v & 0xFF);
+                        out.write((v >>> 8) & 0xFF);
+                    }
+
+                    static void putU32Le(ByteArrayOutputStream out, long v) {
+                        out.write((int) (v & 0xFFL));
+                        out.write((int) ((v >>> 8) & 0xFFL));
+                        out.write((int) ((v >>> 16) & 0xFFL));
+                        out.write((int) ((v >>> 24) & 0xFFL));
+                    }
+
+                    static byte[] buildStoredZip(String entryName, byte[] payload, long crcVal) {
+                        byte[] nameBytes = entryName.getBytes();
+                        ByteArrayOutputStream out = new ByteArrayOutputStream();
+                        putU32Le(out, 0x04034B50L);
+                        putU16Le(out, 20);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU32Le(out, crcVal);
+                        putU32Le(out, (long) payload.length);
+                        putU32Le(out, (long) payload.length);
+                        putU16Le(out, nameBytes.length);
+                        putU16Le(out, 0);
+                        out.write(nameBytes, 0, nameBytes.length);
+                        out.write(payload, 0, payload.length);
+                        int cdOffset = out.size();
+                        putU32Le(out, 0x02014B50L);
+                        putU16Le(out, 20);
+                        putU16Le(out, 20);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU32Le(out, crcVal);
+                        putU32Le(out, (long) payload.length);
+                        putU32Le(out, (long) payload.length);
+                        putU16Le(out, nameBytes.length);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU32Le(out, 0L);
+                        putU32Le(out, 0L);
+                        out.write(nameBytes, 0, nameBytes.length);
+                        int cdSize = out.size() - cdOffset;
+                        putU32Le(out, 0x06054B50L);
+                        putU16Le(out, 0);
+                        putU16Le(out, 0);
+                        putU16Le(out, 1);
+                        putU16Le(out, 1);
+                        putU32Le(out, (long) cdSize);
+                        putU32Le(out, (long) cdOffset);
+                        putU16Le(out, 0);
+                        return out.toByteArray();
+                    }
+
+                    public static void main(String[] args) throws Exception {
+                        String h1 = HexFormat.of().withUpperCase().toHexDigits((byte) 0xAB);
+                        byte[] hb = HexFormat.ofDelimiter(":").parseHex("0a:ff:10");
+                        String h2 = HexFormat.ofDelimiter("-").withUpperCase().formatHex(hb);
+                        boolean hexOk = "AB".equals(h1) && "0A-FF-10".equals(h2) && hb.length == 3 && (hb[1] & 0xFF) == 255;
+
+                        boolean charOk = Character.isISOControl((char) 10) && !Character.isISOControl('A') && "Z".equals(Character.toString('Z'));
+                        int clamped = Math.clamp(500L, 10, 200);
+                        int nlz = Long.numberOfLeadingZeros(1L << 40);
+                        int hob = Integer.highestOneBit(19);
+                        int rot = Integer.rotateLeft(1, 5);
+                        long chSum = "ABC".chars().asLongStream().limit(2L).sum();
+                        boolean bitOk = charOk && clamped == 200 && nlz == 23 && hob == 16 && rot == 32 && chSum == 131L;
+
+                        int[] ia = IntStream.of(new int[]{4, 5, 6, 7}).limit(3L).toArray();
+                        StringBuilder sb3 = (StringBuilder) IntStream.of(new int[]{1, 2, 3}).collect(
+                            () -> new StringBuilder(),
+                            (StringBuilder b, int v) -> b.append(v),
+                            (StringBuilder a, StringBuilder b) -> a.append(b.toString())
+                        );
+                        List<Object> mm = (List<Object>) Arrays.stream(new String[]{"a", "b"})
+                            .mapMulti((String s, Consumer<Object> down) -> {
+                                down.accept(s);
+                                down.accept(s.toUpperCase());
+                            })
+                            .collect(Collectors.toCollection(() -> new ArrayList<Object>()));
+                        Collector<String, StringBuilder, String> customCol = Collector.of(
+                            () -> new StringBuilder(),
+                            (StringBuilder b, String s) -> { if (b.length() > 0) b.append('|'); b.append(s); },
+                            (StringBuilder a, StringBuilder b) -> a.append(b.toString()),
+                            (StringBuilder b) -> b.toString(),
+                            new Collector.Characteristics[0]
+                        );
+                        String cJoined = (String) Arrays.stream(new String[]{"p", "q"}).collect(customCol);
+                        Map<Object, Object> tm = (Map<Object, Object>) Arrays.stream(new String[]{"hi", "world"})
+                            .collect(Collectors.toMap((String s) -> s, (String s) -> Integer.valueOf(s.length())));
+                        boolean streamOk = ia.length == 3 && ia[2] == 6 && "123".equals(sb3.toString())
+                            && mm.size() == 4 && "B".equals(mm.get(3)) && "p|q".equals(cJoined)
+                            && ((Integer) tm.get("world")).intValue() == 5;
+
+                        List<Character> chars = Arrays.asList(new Character[]{Character.valueOf('b'), Character.valueOf('z'), Character.valueOf('a')});
+                        char cMax = ((Character) Collections.max(chars)).charValue();
+                        char cMin = ((Character) Collections.min(chars)).charValue();
+                        String[] words = new String[]{"bb", "aa", "c"};
+                        Comparator<String> lenThenLex = Comparator.comparing(
+                            (String s) -> Integer.valueOf(s.length()),
+                            (Integer x, Integer y) -> Integer.compare(x.intValue(), y.intValue())
+                        ).thenComparing((String x, String y) -> x.compareTo(y));
+                        Arrays.sort(words, lenThenLex);
+                        int bIdx = Arrays.binarySearch(new String[]{"aa", "bb", "cc"}, "bb");
+                        EnumSet<Tier> compSet = EnumSet.complementOf(EnumSet.of(Tier.LOW));
+                        Function<String, String> idFn = Function.identity();
+                        Predicate<String> nonEmpty = Predicate.not((String s) -> s.isEmpty());
+                        boolean colOk = cMax == 'z' && cMin == 'a' && "c".equals(words[0]) && "aa".equals(words[1])
+                            && bIdx == 1 && compSet.size() == 2 && compSet.contains(Tier.HIGH) && !compSet.contains(Tier.LOW)
+                            && "ok".equals(idFn.apply("ok")) && nonEmpty.test("x") && !nonEmpty.test("");
+
+                        AbstractMap.SimpleImmutableEntry<String, Integer> immE = new AbstractMap.SimpleImmutableEntry<>("k", Integer.valueOf(9));
+                        Map<String, Integer> mOf = Map.copyOf(Map.ofEntries(new Map.Entry[]{
+                            Map.entry("a", Integer.valueOf(1)),
+                            Map.entry("b", Integer.valueOf(2))
+                        }));
+                        Set<String> sCp = Set.copyOf(Arrays.asList(new String[]{"u", "u", "v"}));
+                        Object[] subArr = Arrays.copyOfRange(new String[]{"x", "y", "z"}, 1, 3, Object[].class);
+                        Object[] cp3 = Arrays.copyOf(new String[]{"m", "n"}, 2, Object[].class);
+                        boolean immOk = "k".equals(immE.getKey()) && ((Integer) immE.getValue()).intValue() == 9
+                            && mOf.size() == 2 && ((Integer) mOf.get("b")).intValue() == 2 && sCp.size() == 2
+                            && subArr.length == 2 && "z".equals(subArr[1]) && cp3.length == 2 && "m".equals(cp3[0]);
+
+                        byte[] payload = "blood".getBytes();
+                        CRC32 crc = new CRC32();
+                        crc.update(payload);
+                        long expectedCrc = crc.getValue();
+                        byte[] zipBytes = buildStoredZip("hello.txt", payload, expectedCrc);
+                        ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zipBytes));
+                        ZipEntry ze = zis.getNextEntry();
+                        byte[] zRead = zis.readAllBytes();
+                        ZipEntry zeEnd = zis.getNextEntry();
+                        zis.close();
+                        boolean zipOk = ze != null && "hello.txt".equals(ze.getName())
+                            && ze.getSize() == 5L && ze.getCrc() == expectedCrc
+                            && "blood".equals(new String(zRead)) && zeEnd == null;
+
+                        HashMap<BoxKey, Integer> bigMap = new HashMap<>();
+                        for (int i = 0; i < 24; i++) {
+                            bigMap.put(new BoxKey(i), Integer.valueOf(i * 10));
+                        }
+                        bigMap.put(new BoxKey(21), Integer.valueOf(999));
+                        IdentityHashMap<BoxKey, String> idMap = new IdentityHashMap<>();
+                        BoxKey ik1 = new BoxKey(5);
+                        BoxKey ik2 = new BoxKey(5);
+                        idMap.put(ik1, "one");
+                        idMap.put(ik2, "two");
+                        Map<List<String>, String> listKeyMap = new HashMap<>();
+                        listKeyMap.put(List.copyOf(Arrays.asList(new String[]{"p", "q"})), "hit");
+                        String lkVal = (String) listKeyMap.get(new ArrayList<String>(Arrays.asList(new String[]{"p", "q"})));
+                        boolean mapOk = bigMap.size() == 24 && ((Integer) bigMap.get(new BoxKey(21))).intValue() == 999
+                            && idMap.size() == 2 && "one".equals(idMap.get(ik1)) && "two".equals(idMap.get(ik2))
+                            && "hit".equals(lkVal);
+
+                        RangeView rv = new RangeView(3);
+                        StringBuilder rvSb = new StringBuilder();
+                        Iterator<String> rvIt = rv.iterator();
+                        while (rvIt.hasNext()) {
+                            if (rvSb.length() > 0) rvSb.append(',');
+                            rvSb.append((String) rvIt.next());
+                        }
+                        List<String> rvCopy = List.copyOf(rv);
+                        String[] rvArr = (String[]) rv.toArray(new String[0]);
+                        long rvCnt = rv.stream().count();
+                        List<String> sink = new ArrayList<>();
+                        MultiConsumer mc = (List<String> xs, boolean f) -> { if (f) sink.addAll(xs); };
+                        mc.accept("modA", true);
+                        boolean viewSamOk = "v0".equals(rv.getFirst()) && "v2".equals(rv.getLast())
+                            && "v0,v1,v2".equals(rvSb.toString()) && rvCopy.size() == 3 && rvArr.length == 3
+                            && rvCnt == 3L && sink.size() == 1 && "modA".equals(sink.get(0));
+
+                        long convMs = TimeUnit.MILLISECONDS.convert(2L, TimeUnit.SECONDS);
+                        UUID u3a = UUID.nameUUIDFromBytes("blood26".getBytes());
+                        UUID u3b = UUID.nameUUIDFromBytes("blood26".getBytes());
+                        long subMs = Duration.between(Instant.ofEpochSecond(10L, 100_000_000L), Instant.ofEpochSecond(10L, 650_000_000L)).toMillis();
+                        PrintStream origOut = System.out;
+                        HookPrintStream hook = new HookPrintStream(origOut);
+                        System.setOut(hook);
+                        System.out.println("hooked26");
+                        System.setOut(origOut);
+                        boolean sysOk = convMs == 2000L && u3a.equals(u3b) && u3a.toString().charAt(14) == '3'
+                            && subMs == 550L && "hooked26".equals(hook.last);
+
+                        System.out.println(
+                            hexOk + ":" + bitOk + ":" + streamOk + ":" + colOk + ":" + immOk
+                            + ":" + zipOk + ":" + mapOk + ":" + viewSamOk + ":" + sysOk
+                        );
+                    }
+                }
+                """
+            let res = compile_and_exec(src, "Wave13HexStreamZipMapVm", 4096, true)
+            assert res.exit_code == 0
+            assert res.stdout == "true:true:true:true:true:true:true:true:true\n"
         }
     }
 }

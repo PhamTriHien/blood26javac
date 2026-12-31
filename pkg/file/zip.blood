@@ -3,6 +3,7 @@ namespace javac.file
 @derive(Copy, Eq, Show)
 pub struct ZipEntry {
     pub comp_method: u16
+    pub crc32: u32 = 0
     pub comp_size: u64
     pub uncomp_size: u64
     pub local_header_offset: u64
@@ -134,6 +135,7 @@ priv fn parse_cd_entries(
             break
         }
         let comp_method = u16_le(cd_data, pos + 10)
+        let crc32 = u32_le(cd_data, pos + 16)
         let comp_size32 = u32_le(cd_data, pos + 20)
         let uncomp_size32 = u32_le(cd_data, pos + 24)
         let name_len = u16_le(cd_data, pos + 28).to_u64()
@@ -166,6 +168,7 @@ priv fn parse_cd_entries(
             }
             entries.insert(move name, ZipEntry {
                 comp_method,
+                crc32,
                 comp_size,
                 uncomp_size,
                 local_header_offset: local_off,

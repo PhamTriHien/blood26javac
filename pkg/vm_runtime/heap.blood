@@ -59,6 +59,7 @@ pub struct HeapObject {
     pub wait_queue: Vec<u32> = []
     pub lambda_target: Option<LambdaClosure> = .None
     pub map_entries: Option<Vec<(JvmVal, JvmVal)>> = .None
+    pub map_index: Option<Map<i32, Vec<u64>>> = .None
     pub byte_buf: Option<VmByteBuffer> = .None
     pub stack_trace: Vec<StackFrameInfo> = []
     pub cause: Option<JvmVal> = .None
@@ -632,10 +633,70 @@ pub fn VmHeap.set_map_entries(mut heap: VmHeap, oid: u32, move entries: Vec<(Jvm
         .Obj { obj } => {
             let mo = obj
             mo.map_entries = .Some(move entries)
+            mo.map_index = .None
             heap.slots[i] = .Obj { obj: move mo }
         }
         other => { heap.slots[i] = move other }
     }
+}
+
+pub fn VmHeap.set_map_index(mut heap: VmHeap, oid: u32, move idx: Map<i32, Vec<u64>>) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            mo.map_index = .Some(move idx)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.map_push_entry(mut heap: VmHeap, oid: u32, key: JvmVal, val: JvmVal, key_hash: i32) {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return }
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            let entries = std.Option.take(mut mo.map_entries) ?? []
+            let new_idx = entries.len()
+            entries.push((key, val))
+            mo.map_entries = .Some(move entries)
+            if std.Option.take(mut mo.map_index) is .Some(idx_map) {
+                let mut_idx = idx_map
+                let bucket = if mut_idx.lookup(key_hash) is .Some(b) { b.clone() } else { [] }
+                bucket.push(new_idx)
+                mut_idx.insert(key_hash, move bucket)
+                mo.map_index = .Some(move mut_idx)
+            }
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+}
+
+pub fn VmHeap.map_update_at(mut heap: VmHeap, oid: u32, entry_idx: u64, key: JvmVal, val: JvmVal) -> JvmVal {
+    let i = oid.to_u64()
+    if i >= heap.slots.len() { return .Null }
+    let prev: JvmVal = .Null
+    let slot = std.Vec.replace(mut heap.slots, i, .Free) ?? .Free
+    match slot {
+        .Obj { obj } => {
+            let mo = obj
+            let entries = std.Option.take(mut mo.map_entries) ?? []
+            if entry_idx < entries.len() {
+                prev = entries[entry_idx].1
+                entries[entry_idx] = (key, val)
+            }
+            mo.map_entries = .Some(move entries)
+            heap.slots[i] = .Obj { obj: move mo }
+        }
+        other => { heap.slots[i] = move other }
+    }
+    prev
 }
 
 pub fn VmHeap.set_byte_buf(mut heap: VmHeap, oid: u32, move bb: VmByteBuffer) {

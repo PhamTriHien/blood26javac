@@ -97,6 +97,39 @@ priv fn clz_u32(v: u32) -> i32 {
     n
 }
 
+priv fn ctz_u32(v: u32) -> i32 {
+    if v == 0 { return 32 }
+    let n: i32 = 0
+    let x = v
+    while (x & 1u32) == 0 {
+        n += 1
+        x = x >> 1
+    }
+    n
+}
+
+priv fn popcount_u64(v: u64) -> i32 {
+    let x = v
+    let c: i32 = 0
+    while x != 0u64 {
+        c += 1
+        x = x & (x - 1u64)
+    }
+    c
+}
+
+priv fn clz_u64(v: u64) -> i32 {
+    if v == 0u64 { return 64 }
+    let hi = (v >> 32).to_u32()
+    if hi != 0u32 { clz_u32(hi) } else { 32 + clz_u32(v.to_u32()) }
+}
+
+priv fn ctz_u64(v: u64) -> i32 {
+    if v == 0u64 { return 64 }
+    let lo = v.to_u32()
+    if lo != 0u32 { ctz_u32(lo) } else { 32 + ctz_u32((v >> 32).to_u32()) }
+}
+
 priv fn desc_to_class_internal(d: str) -> str {
     if d == "I" { return "int" }
     if d == "J" { return "long" }
@@ -897,6 +930,7 @@ pub fn Vm.exec_native_lang(
     }
 
     if owner == "java/io/PrintStream" {
+        if name == "<init>" || name == "flush" || name == "close" { return (true, .None) }
         let (atags, _) = parse_desc_arg_count(desc)
         let ptag = if !atags.is_empty() { atags[0] } else { 'L' }
         let is_err = !args.is_empty() && args[0] is .Ref { id: pid } && pid == vm.err_obj_id
@@ -1047,6 +1081,14 @@ pub fn Vm.exec_native_lang(
             }
             return (true, .None)
         }
+        if name == "setOut" && !args.is_empty() {
+            if args[0] is .Ref { id } { vm.ps_obj_id = id }
+            return (true, .None)
+        }
+        if name == "setErr" && !args.is_empty() {
+            if args[0] is .Ref { id } { vm.err_obj_id = id }
+            return (true, .None)
+        }
         return (true, .None)
     }
 
@@ -1056,6 +1098,8 @@ pub fn Vm.exec_native_lang(
             return (true, .Some(.Ref { id: vm.heap.alloc_object(cid, []) }))
         }
         if name == "availableProcessors" { return (true, .Some(.Int { v: 4 })) }
+        if name == "addShutdownHook" { return (true, .None) }
+        if name == "removeShutdownHook" { return (true, .Some(.Int { v: 1 })) }
         if name == "gc" {
             let roots = vm.collect_roots()
             vm.heap.collect(roots)
@@ -1303,6 +1347,40 @@ pub fn Vm.exec_native_lang(
                 for i in 0..s.len() { let _ = vm.heap.arr_store(aid, i, .Int { v: s.byte(i).to_i32() }) }
                 return (true, .Some(.Ref { id: aid }))
             }
+            if name == "chars" || name == "codePoints" {
+                let icid = vm.loader.by_name.lookup("java/util/stream/IntStream") ?? 0
+                let items: Vec<vm.runtime.JvmVal> = []
+                let i: u64 = 0
+                while i < s.len() {
+                    let b0 = s.byte(i).to_u32()
+                    if b0 < 0x80u32 {
+                        items.push(.Int { v: b0.to_i32() })
+                        i += 1
+                    } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1 < s.len() {
+                        let cp = ((b0 & 0x1Fu32) << 6) | (s.byte(i + 1).to_u32() & 0x3Fu32)
+                        items.push(.Int { v: cp.to_i32() })
+                        i += 2
+                    } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2 < s.len() {
+                        let cp = ((b0 & 0x0Fu32) << 12) | ((s.byte(i + 1).to_u32() & 0x3Fu32) << 6) | (s.byte(i + 2).to_u32() & 0x3Fu32)
+                        items.push(.Int { v: cp.to_i32() })
+                        i += 3
+                    } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3 < s.len() {
+                        let cp = ((b0 & 0x07u32) << 18) | ((s.byte(i + 1).to_u32() & 0x3Fu32) << 12) | ((s.byte(i + 2).to_u32() & 0x3Fu32) << 6) | (s.byte(i + 3).to_u32() & 0x3Fu32)
+                        if name == "chars" && cp >= 0x10000u32 {
+                            let adj = cp - 0x10000u32
+                            items.push(.Int { v: (0xD800u32 + (adj >> 10)).to_i32() })
+                            items.push(.Int { v: (0xDC00u32 + (adj & 0x3FFu32)).to_i32() })
+                        } else {
+                            items.push(.Int { v: cp.to_i32() })
+                        }
+                        i += 4
+                    } else {
+                        items.push(.Int { v: b0.to_i32() })
+                        i += 1
+                    }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_list(icid, move items) }))
+            }
             if name == "getChars" && args.len() >= 5 && args[3] is .Ref { id: dst_id } {
                 let src_b = args[1].as_int().to_u64()
                 let src_e = args[2].as_int().to_u64()
@@ -1451,12 +1529,30 @@ pub fn Vm.exec_native_lang(
         if name == "fma" { return (true, .Some(.Double { v: std.f64.fma(args[0].as_double(), args[1].as_double(), args[2].as_double()) })) }
         if name == "toRadians" { return (true, .Some(.Double { v: args[0].as_double() * (std.f64.PI / 180.0) })) }
         if name == "toDegrees" { return (true, .Some(.Double { v: args[0].as_double() * (180.0 / std.f64.PI) })) }
-        if name == "clamp" {
+        if name == "clamp" && args.len() >= 3 {
+            if desc.starts_with("(JII)") {
+                let v = args[0].as_long(); let lo = args[1].as_int(); let hi = args[2].as_int()
+                if lo > hi { vm.throw_named("java/lang/IllegalArgumentException", "$lo > $hi"); return (true, .None) }
+                let cl = if v < lo.to_i64() { lo } else if v > hi.to_i64() { hi } else { v.to_i32() }
+                return (true, .Some(.Int { v: cl }))
+            }
             if desc.starts_with("(III)") {
                 let v = args[0].as_int(); let lo = args[1].as_int(); let hi = args[2].as_int()
+                if lo > hi { vm.throw_named("java/lang/IllegalArgumentException", "$lo > $hi"); return (true, .None) }
                 return (true, .Some(.Int { v: if v < lo { lo } else if v > hi { hi } else { v } }))
             }
+            if desc.starts_with("(JJJ)") {
+                let v = args[0].as_long(); let lo = args[1].as_long(); let hi = args[2].as_long()
+                if lo > hi { vm.throw_named("java/lang/IllegalArgumentException", "$lo > $hi"); return (true, .None) }
+                return (true, .Some(.Long { v: if v < lo { lo } else if v > hi { hi } else { v } }))
+            }
+            if desc.starts_with("(FFF)") {
+                let v = args[0].as_float(); let lo = args[1].as_float(); let hi = args[2].as_float()
+                if lo > hi { vm.throw_named("java/lang/IllegalArgumentException", "min > max"); return (true, .None) }
+                return (true, .Some(.Float { v: if v < lo { lo } else if v > hi { hi } else { v } }))
+            }
             let v = args[0].as_double(); let lo = args[1].as_double(); let hi = args[2].as_double()
+            if lo > hi { vm.throw_named("java/lang/IllegalArgumentException", "min > max"); return (true, .None) }
             return (true, .Some(.Double { v: if v < lo { lo } else if v > hi { hi } else { v } }))
         }
         return (true, .Some(.Double { v: 0.0 }))
@@ -1539,8 +1635,20 @@ pub fn Vm.exec_native_lang(
         }
         if name == "toString" {
             let v = if !args.is_empty() {
-                if owner == "java/lang/Boolean" { if args[0].as_int() != 0 { "true" } else { "false" } }
-                else { vm.val_to_str(args[0]) }
+                if owner == "java/lang/Boolean" {
+                    if vm.unbox_if_needed(args[0], 'I').as_int() != 0 { "true" } else { "false" }
+                } else if owner == "java/lang/Character" {
+                    let cu = (vm.unbox_if_needed(args[0], 'I').as_int() & 0xFFFF).to_u32()
+                    let b = std.bytes.Bytes.new()
+                    if cu >= 0xD800u32 && cu <= 0xDFFFu32 {
+                        b.push_byte('?')
+                    } else {
+                        let _ = b.push_scalar(cu)
+                    }
+                    b.to_str() ?? ""
+                } else {
+                    vm.val_to_str(args[0])
+                }
             } else { "0" }
             return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, v, false) }))
         }
@@ -1550,8 +1658,66 @@ pub fn Vm.exec_native_lang(
         if name == "toBinaryString" && !args.is_empty() {
             return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, int_to_radix(args[0].as_int().to_u32(), 2), false) }))
         }
+        if name == "toOctalString" && !args.is_empty() {
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, int_to_radix(args[0].as_int().to_u32(), 8), false) }))
+        }
+        if name == "toUnsignedString" && !args.is_empty() {
+            let rdx = if args.len() >= 2 { args[1].as_int().to_u32() } else { 10u32 }
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, int_to_radix(args[0].as_int().to_u32(), rdx), false) }))
+        }
+        if name == "toUnsignedLong" && !args.is_empty() {
+            return (true, .Some(.Long { v: args[0].as_int().to_u32().to_u64().to_i64() }))
+        }
         if name == "bitCount" && !args.is_empty() { return (true, .Some(.Int { v: popcount_u32(args[0].as_int().to_u32()) })) }
         if name == "numberOfLeadingZeros" && !args.is_empty() { return (true, .Some(.Int { v: clz_u32(args[0].as_int().to_u32()) })) }
+        if name == "numberOfTrailingZeros" && !args.is_empty() { return (true, .Some(.Int { v: ctz_u32(args[0].as_int().to_u32()) })) }
+        if name == "highestOneBit" && !args.is_empty() {
+            let x = args[0].as_int().to_u32()
+            let h = if x == 0u32 { 0u32 } else { 0x8000_0000u32 >> clz_u32(x).to_u32() }
+            return (true, .Some(.Int { v: h.to_i32() }))
+        }
+        if name == "lowestOneBit" && !args.is_empty() {
+            let x = args[0].as_int()
+            return (true, .Some(.Int { v: x & (0 - x) }))
+        }
+        if name == "rotateLeft" && args.len() >= 2 {
+            let x = args[0].as_int().to_u32()
+            let sh = (args[1].as_int() & 31).to_u32()
+            let r = if sh == 0u32 { x } else { (x << sh) | (x >> (32u32 - sh)) }
+            return (true, .Some(.Int { v: r.to_i32() }))
+        }
+        if name == "rotateRight" && args.len() >= 2 {
+            let x = args[0].as_int().to_u32()
+            let sh = (args[1].as_int() & 31).to_u32()
+            let r = if sh == 0u32 { x } else { (x >> sh) | (x << (32u32 - sh)) }
+            return (true, .Some(.Int { v: r.to_i32() }))
+        }
+        if name == "reverseBytes" && !args.is_empty() {
+            let x = args[0].as_int().to_u32()
+            let r = ((x & 0xFFu32) << 24) | ((x & 0xFF00u32) << 8) | ((x >> 8) & 0xFF00u32) | ((x >> 24) & 0xFFu32)
+            return (true, .Some(.Int { v: r.to_i32() }))
+        }
+        if name == "signum" && !args.is_empty() {
+            let x = args[0].as_int()
+            return (true, .Some(.Int { v: if x < 0 { -1 } else if x > 0 { 1 } else { 0 } }))
+        }
+        if name == "compareUnsigned" && args.len() >= 2 {
+            let a = args[0].as_int().to_u32(); let b = args[1].as_int().to_u32()
+            return (true, .Some(.Int { v: if a < b { -1 } else if a > b { 1 } else { 0 } }))
+        }
+        if name == "divideUnsigned" && args.len() >= 2 {
+            let a = args[0].as_int().to_u32(); let b = args[1].as_int().to_u32()
+            if b == 0u32 { vm.throw_named("java/lang/ArithmeticException", "/ by zero"); return (true, .None) }
+            return (true, .Some(.Int { v: (a / b).to_i32() }))
+        }
+        if name == "remainderUnsigned" && args.len() >= 2 {
+            let a = args[0].as_int().to_u32(); let b = args[1].as_int().to_u32()
+            if b == 0u32 { vm.throw_named("java/lang/ArithmeticException", "/ by zero"); return (true, .None) }
+            return (true, .Some(.Int { v: (a % b).to_i32() }))
+        }
+        if name == "sum" && args.len() >= 2 { return (true, .Some(.Int { v: args[0].as_int().wrapping_add(args[1].as_int()) })) }
+        if name == "max" && args.len() >= 2 { let a = args[0].as_int(); let b = args[1].as_int(); return (true, .Some(.Int { v: if a >= b { a } else { b } })) }
+        if name == "min" && args.len() >= 2 { let a = args[0].as_int(); let b = args[1].as_int(); return (true, .Some(.Int { v: if a <= b { a } else { b } })) }
         if name == "compare" && args.len() >= 2 {
             let a = args[0].as_int(); let b = args[1].as_int()
             return (true, .Some(.Int { v: if a < b { -1 } else if a > b { 1 } else { 0 } }))
@@ -1578,6 +1744,10 @@ pub fn Vm.exec_native_lang(
         if name == "isJavaIdentifierStart" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 { 1 } else { 0 } })) }
         if name == "isJavaIdentifierPart" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 { 1 } else { 0 } })) }
         if name == "isWhitespace" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c == 32 || c == 9 || c == 10 || c == 13 { 1 } else { 0 } })) }
+        if name == "isISOControl" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if (c >= 0 && c <= 31) || (c >= 127 && c <= 159) { 1 } else { 0 } })) }
+        if name == "isHighSurrogate" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c >= 0xD800 && c <= 0xDBFF { 1 } else { 0 } })) }
+        if name == "isLowSurrogate" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c >= 0xDC00 && c <= 0xDFFF { 1 } else { 0 } })) }
+        if name == "isSurrogate" && !args.is_empty() { let c = args[0].as_int(); return (true, .Some(.Int { v: if c >= 0xD800 && c <= 0xDFFF { 1 } else { 0 } })) }
         return (true, .Some(.Int { v: 0 }))
     }
 
@@ -1610,15 +1780,77 @@ pub fn Vm.exec_native_lang(
         if name == "toHexString" && !args.is_empty() {
             return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, long_to_radix(args[0].as_long().to_u64(), 16), false) }))
         }
+        if name == "toBinaryString" && !args.is_empty() {
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, long_to_radix(args[0].as_long().to_u64(), 2), false) }))
+        }
+        if name == "toOctalString" && !args.is_empty() {
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, long_to_radix(args[0].as_long().to_u64(), 8), false) }))
+        }
+        if name == "toUnsignedString" && !args.is_empty() {
+            let rdx = if args.len() >= 2 { args[1].as_int().to_u64() } else { 10u64 }
+            return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, long_to_radix(args[0].as_long().to_u64(), rdx), false) }))
+        }
         if name == "toString" && !args.is_empty() {
             return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, std.text.show(args[0].as_long()), false) }))
         }
+        if name == "bitCount" && !args.is_empty() { return (true, .Some(.Int { v: popcount_u64(args[0].as_long().to_u64()) })) }
+        if name == "numberOfLeadingZeros" && !args.is_empty() { return (true, .Some(.Int { v: clz_u64(args[0].as_long().to_u64()) })) }
+        if name == "numberOfTrailingZeros" && !args.is_empty() { return (true, .Some(.Int { v: ctz_u64(args[0].as_long().to_u64()) })) }
+        if name == "highestOneBit" && !args.is_empty() {
+            let x = args[0].as_long().to_u64()
+            let h = if x == 0u64 { 0u64 } else { 0x8000_0000_0000_0000u64 >> clz_u64(x).to_u64() }
+            return (true, .Some(.Long { v: h.to_i64() }))
+        }
+        if name == "lowestOneBit" && !args.is_empty() {
+            let x = args[0].as_long().to_u64()
+            let r = x & (0u64.wrapping_sub(x))
+            return (true, .Some(.Long { v: r.to_i64() }))
+        }
+        if name == "rotateLeft" && args.len() >= 2 {
+            let x = args[0].as_long().to_u64()
+            let sh = (args[1].as_int() & 63).to_u64()
+            let r = if sh == 0u64 { x } else { (x << sh) | (x >> (64u64 - sh)) }
+            return (true, .Some(.Long { v: r.to_i64() }))
+        }
+        if name == "rotateRight" && args.len() >= 2 {
+            let x = args[0].as_long().to_u64()
+            let sh = (args[1].as_int() & 63).to_u64()
+            let r = if sh == 0u64 { x } else { (x >> sh) | (x << (64u64 - sh)) }
+            return (true, .Some(.Long { v: r.to_i64() }))
+        }
+        if name == "reverseBytes" && !args.is_empty() {
+            let x = args[0].as_long().to_u64()
+            let r: u64 = 0u64
+            for bi in 0..8u64 { r = (r << 8) | ((x >> (bi * 8u64)) & 0xFFu64) }
+            return (true, .Some(.Long { v: r.to_i64() }))
+        }
+        if name == "signum" && !args.is_empty() {
+            let x = args[0].as_long()
+            return (true, .Some(.Int { v: if x < 0i64 { -1 } else if x > 0i64 { 1 } else { 0 } }))
+        }
+        if name == "compareUnsigned" && args.len() >= 2 {
+            let a = args[0].as_long().to_u64(); let b = args[1].as_long().to_u64()
+            return (true, .Some(.Int { v: if a < b { -1 } else if a > b { 1 } else { 0 } }))
+        }
+        if name == "divideUnsigned" && args.len() >= 2 {
+            let a = args[0].as_long().to_u64(); let b = args[1].as_long().to_u64()
+            if b == 0u64 { vm.throw_named("java/lang/ArithmeticException", "/ by zero"); return (true, .None) }
+            return (true, .Some(.Long { v: (a / b).to_i64() }))
+        }
+        if name == "remainderUnsigned" && args.len() >= 2 {
+            let a = args[0].as_long().to_u64(); let b = args[1].as_long().to_u64()
+            if b == 0u64 { vm.throw_named("java/lang/ArithmeticException", "/ by zero"); return (true, .None) }
+            return (true, .Some(.Long { v: (a % b).to_i64() }))
+        }
+        if name == "sum" && args.len() >= 2 { return (true, .Some(.Long { v: args[0].as_long().wrapping_add(args[1].as_long()) })) }
+        if name == "max" && args.len() >= 2 { let a = args[0].as_long(); let b = args[1].as_long(); return (true, .Some(.Long { v: if a >= b { a } else { b } })) }
+        if name == "min" && args.len() >= 2 { let a = args[0].as_long(); let b = args[1].as_long(); return (true, .Some(.Long { v: if a <= b { a } else { b } })) }
         if name == "compare" && args.len() >= 2 {
             let a = args[0].as_long(); let b = args[1].as_long()
             return (true, .Some(.Int { v: if a < b { -1 } else if a > b { 1 } else { 0 } }))
         }
         if name == "hashCode" && !args.is_empty() { return (true, .Some(.Int { v: vm.val_hash_code(args[0]) })) }
-        return (true, .Some(.Long { v: 0i64 }))
+        return (true, if ret_tag == 'I' || ret_tag == 'Z' { .Some(.Int { v: 0 }) } else { .Some(.Long { v: 0i64 }) })
     }
 
     if owner == "java/lang/Float" {
