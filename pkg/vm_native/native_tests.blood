@@ -73,3 +73,50 @@ test "executes real W^X x86-64 machine code and loads opengl32.dll via Call" {
         }
     }
 }
+
+test "supports f32/f64/i16 raw memory ops, mem_copy/mem_zero, and 8-arg W^X x86-64 ABI calls" {
+    provide { std.Unsafe } {
+        provide { Kernel32 } {
+            provide { Call } {
+                let buf = alloc_rw(128u64)
+                assert buf != 0u64
+                write_i16(buf, -12345i16)
+                assert read_i16(buf) == -12345i16
+                write_f32(buf + 8u64, 3.25f32)
+                assert read_f32(buf + 8u64) == 3.25f32
+                write_f64(buf + 16u64, -128.875)
+                assert read_f64(buf + 16u64) == -128.875
+                mem_copy(buf + 64u64, buf, 24u64)
+                assert read_i16(buf + 64u64) == -12345i16
+                assert read_f32(buf + 72u64) == 3.25f32
+                assert read_f64(buf + 80u64) == -128.875
+                mem_zero(buf + 64u64, 24u64)
+                assert read_i64(buf + 64u64) == 0i64
+                free_mem(buf)
+
+                // Sum 8 Windows x64 ABI args: rcx + rdx + r8 + r9 + [rsp+0x28..0x40]
+                let sum8: Vec<u8> = [
+                    0x48u8, 0x89u8, 0xC8u8,
+                    0x48u8, 0x01u8, 0xD0u8,
+                    0x4Cu8, 0x01u8, 0xC0u8,
+                    0x4Cu8, 0x01u8, 0xC8u8,
+                    0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x28u8,
+                    0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x30u8,
+                    0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x38u8,
+                    0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x40u8,
+                    0xC3u8,
+                ]
+                match alloc_exec_code(sum8) {
+                    .Ok(blk) => {
+                        let r = Call.call8(blk.addr, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64)
+                        assert r == 36u64
+                        let r12 = Call.call12(blk.addr, 10u64, 20u64, 30u64, 40u64, 1u64, 2u64, 3u64, 4u64, 99u64, 99u64, 99u64, 99u64)
+                        assert r12 == 110u64
+                        free_exec_code(blk)
+                    }
+                    .Err(_) => assert false
+                }
+            }
+        }
+    }
+}

@@ -25,7 +25,17 @@ pub extern service Call {
     @indirect fn call4(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64
     @indirect fn call5(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
     @indirect fn call6(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
+    @indirect fn call7(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64
+    @indirect fn call8(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64
+    @indirect fn call12(
+        fp: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+        a8: u64, a9: u64, a10: u64, a11: u64,
+    ) -> u64
     @indirect fn call_jit(fp: u64, locals_ptr: u64, status_ptr: u64) -> i64
+    @indirect fn call_f32_2(fp: u64, a0: f32, a1: f32) -> f32
+    @indirect fn call_f32_4_v(fp: u64, a0: f32, a1: f32, a2: f32, a3: f32)
     @indirect fn call_f64_1(fp: u64, a0: f64) -> f64
     @indirect fn call_f64_2(fp: u64, a0: f64, a1: f64) -> f64
 }
@@ -88,6 +98,14 @@ pub fn write_u8(addr: u64, val: u8) needs { std.Unsafe } {
     if addr != 0u64 { std.ffi.MutPtr.from_raw<u8>(addr).write(val) }
 }
 
+pub fn read_i16(addr: u64) -> i16 needs { std.Unsafe } {
+    if addr == 0u64 { 0i16 } else { std.ffi.Ptr.from_raw<i16>(addr).read() }
+}
+
+pub fn write_i16(addr: u64, val: i16) needs { std.Unsafe } {
+    if addr != 0u64 { std.ffi.MutPtr.from_raw<i16>(addr).write(val) }
+}
+
 pub fn read_i32(addr: u64) -> i32 needs { std.Unsafe } {
     if addr == 0u64 { 0 } else { std.ffi.Ptr.from_raw<i32>(addr).read() }
 }
@@ -110,6 +128,49 @@ pub fn read_u64_native(addr: u64) -> u64 needs { std.Unsafe } {
 
 pub fn write_u64(addr: u64, val: u64) needs { std.Unsafe } {
     if addr != 0u64 { std.ffi.MutPtr.from_raw<u64>(addr).write(val) }
+}
+
+pub fn read_f32(addr: u64) -> f32 needs { std.Unsafe } {
+    if addr == 0u64 { 0.0f32 } else { std.ffi.Ptr.from_raw<f32>(addr).read() }
+}
+
+pub fn write_f32(addr: u64, val: f32) needs { std.Unsafe } {
+    if addr != 0u64 { std.ffi.MutPtr.from_raw<f32>(addr).write(val) }
+}
+
+pub fn read_f64(addr: u64) -> f64 needs { std.Unsafe } {
+    if addr == 0u64 { 0.0 } else { std.ffi.Ptr.from_raw<f64>(addr).read() }
+}
+
+pub fn write_f64(addr: u64, val: f64) needs { std.Unsafe } {
+    if addr != 0u64 { std.ffi.MutPtr.from_raw<f64>(addr).write(val) }
+}
+
+pub fn mem_zero(addr: u64, len: u64) needs { std.Unsafe } {
+    if addr != 0u64 && len > 0u64 {
+        let ptr = std.ffi.MutPtr.from_raw<u8>(addr)
+        for i in 0..len {
+            ptr.write_at(i, 0u8)
+        }
+    }
+}
+
+pub fn mem_copy(dst: u64, src: u64, len: u64) needs { std.Unsafe } {
+    if dst != 0u64 && src != 0u64 && len > 0u64 && dst != src {
+        let sptr = std.ffi.Ptr.from_raw<u8>(src)
+        let dptr = std.ffi.MutPtr.from_raw<u8>(dst)
+        if dst < src {
+            for i in 0..len {
+                dptr.write_at(i, sptr.read_at(i))
+            }
+        } else {
+            let i = len
+            while i > 0u64 {
+                i -= 1u64
+                dptr.write_at(i, sptr.read_at(i))
+            }
+        }
+    }
 }
 
 pub fn write_bytes(addr: u64, bytes: [u8]) needs { std.Unsafe } {

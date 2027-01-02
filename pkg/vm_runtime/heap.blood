@@ -27,6 +27,7 @@ pub struct VmByteBuffer {
     pub pos: u64
     pub limit: u64
     pub big_endian: bool
+    pub native_addr: u64 = 0u64
 }
 
 pub struct StackFrameInfo {

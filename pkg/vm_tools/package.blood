@@ -1,6 +1,6 @@
 Package {
     name: "vm.tools"
-    version: "26.7.0"
+    version: "26.8.0"
     deps: [
         Dep { name: "javac.util" }
         Dep { name: "javac.code" }

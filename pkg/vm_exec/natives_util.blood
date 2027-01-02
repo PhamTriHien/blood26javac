@@ -826,7 +826,15 @@ pub fn Vm.exec_native_util(
             }
             if name == "forEach" && args.len() >= 2 {
                 let items = collect_collection_items(mut vm, args[0])
+                let prev_r = vm.native_roots.len()
+                if args[0] is .Ref { id: r0 } { vm.native_roots.push(r0) }
+                if args[1] is .Ref { id: r1 } { vm.native_roots.push(r1) }
+                for it in items { if it is .Ref { id: ri } { vm.native_roots.push(ri) } }
+                let uninhibit = vm.gc_inhibit_depth == 1u32
+                if uninhibit { vm.gc_inhibit_depth = 0u32 }
                 for it in items { let _ = vm.invoke_functional(args[1], "accept", [it]) }
+                if uninhibit { vm.gc_inhibit_depth = 1u32 }
+                while vm.native_roots.len() > prev_r { let _ = vm.native_roots.pop() ?? 0u32 }
                 return (true, .None)
             }
             if name == "stream" || name == "parallelStream" {
@@ -1276,7 +1284,45 @@ pub fn Vm.exec_native_util(
                     }
                     .DoubleArr { items } => {
                         let mv = items.clone()
-                        if st + 1 < en && en <= mv.len() {
+                        if !has_range && name == "parallelSort" && mv.len() >= 1024u64 && std.tasks.Tasks.width() > 1u64 {
+                            let w = std.tasks.Tasks.width()
+                            let csz = (mv.len() + w - 1u64) / w
+                            let chunks: Vec<Vec<f64>> = []
+                            let off: u64 = 0u64
+                            while off < mv.len() {
+                                let hi = if off + csz < mv.len() { off + csz } else { mv.len() }
+                                chunks.push(mv.slice(off, hi))
+                                off = hi
+                            }
+                            let sorted_chunks = std.tasks.par_map(chunks) { ch =>
+                                let c = ch.clone()
+                                c.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                                c
+                            }
+                            let merged: Vec<f64> = Vec.with_capacity<f64>(mv.len())
+                            let cursors: Vec<u64> = Vec.filled<u64>(sorted_chunks.len(), 0u64)
+                            for _ in 0..mv.len() {
+                                let best_ci: u64 = 0u64
+                                let best_val: f64 = 0.0
+                                let found = false
+                                for ci in 0..sorted_chunks.len() {
+                                    let idx = cursors[ci]
+                                    if idx < sorted_chunks[ci].len() {
+                                        let v = sorted_chunks[ci][idx]
+                                        if !found || v < best_val {
+                                            best_val = v
+                                            best_ci = ci
+                                            found = true
+                                        }
+                                    }
+                                }
+                                merged.push(best_val)
+                                cursors[best_ci] += 1u64
+                            }
+                            mv = move merged
+                        } else if !has_range {
+                            mv.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                        } else if st + 1 < en && en <= mv.len() {
                             for i in (st + 1)..en {
                                 let key = mv[i]; let j = i
                                 while j > st && mv[j - 1] > key { mv[j] = mv[j - 1]; j -= 1 }
@@ -1287,7 +1333,45 @@ pub fn Vm.exec_native_util(
                     }
                     .FloatArr { items } => {
                         let mv = items.clone()
-                        if st + 1 < en && en <= mv.len() {
+                        if !has_range && name == "parallelSort" && mv.len() >= 1024u64 && std.tasks.Tasks.width() > 1u64 {
+                            let w = std.tasks.Tasks.width()
+                            let csz = (mv.len() + w - 1u64) / w
+                            let chunks: Vec<Vec<f32>> = []
+                            let off: u64 = 0u64
+                            while off < mv.len() {
+                                let hi = if off + csz < mv.len() { off + csz } else { mv.len() }
+                                chunks.push(mv.slice(off, hi))
+                                off = hi
+                            }
+                            let sorted_chunks = std.tasks.par_map(chunks) { ch =>
+                                let c = ch.clone()
+                                c.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                                c
+                            }
+                            let merged: Vec<f32> = Vec.with_capacity<f32>(mv.len())
+                            let cursors: Vec<u64> = Vec.filled<u64>(sorted_chunks.len(), 0u64)
+                            for _ in 0..mv.len() {
+                                let best_ci: u64 = 0u64
+                                let best_val: f32 = 0.0f32
+                                let found = false
+                                for ci in 0..sorted_chunks.len() {
+                                    let idx = cursors[ci]
+                                    if idx < sorted_chunks[ci].len() {
+                                        let v = sorted_chunks[ci][idx]
+                                        if !found || v < best_val {
+                                            best_val = v
+                                            best_ci = ci
+                                            found = true
+                                        }
+                                    }
+                                }
+                                merged.push(best_val)
+                                cursors[best_ci] += 1u64
+                            }
+                            mv = move merged
+                        } else if !has_range {
+                            mv.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                        } else if st + 1 < en && en <= mv.len() {
                             for i in (st + 1)..en {
                                 let key = mv[i]; let j = i
                                 while j > st && mv[j - 1] > key { mv[j] = mv[j - 1]; j -= 1 }
@@ -1300,6 +1384,54 @@ pub fn Vm.exec_native_util(
                 }
                 if next_data is .Some(nd) { ma.data = move nd }
                 vm.heap.slots[aid.to_u64()] = .Arr { arr: move ma }
+            }
+            return (true, .None)
+        }
+        if name == "parallelPrefix" && args.len() >= 2 && args[0] is .Ref { id: aid } {
+            let alen = (vm.heap.array_len(aid) ?? 0).to_u64()
+            let has_range = args.len() >= 4
+            let st: u64 = if has_range { args[1].as_int().to_u64() } else { 0u64 }
+            let en: u64 = if has_range { args[2].as_int().to_u64() } else { alen }
+            let op_fn = if has_range { args[3] } else { args[1] }
+            if st + 1u64 < en && en <= alen {
+                let elem_d: str = if vm.heap.slots[aid.to_u64()] is .Arr { arr } { arr.elem_desc.clone() } else { "" }
+                if elem_d == "I" {
+                    let i = st + 1u64
+                    while i < en {
+                        let prev = (vm.heap.arr_load(aid, i - 1u64) ?? .Int { v: 0 }).as_int()
+                        let cur = (vm.heap.arr_load(aid, i) ?? .Int { v: 0 }).as_int()
+                        let nv = vm.unbox_if_needed(vm.invoke_functional(op_fn, "applyAsInt", [.Int { v: prev }, .Int { v: cur }]), 'I').as_int()
+                        let _ = vm.heap.arr_store(aid, i, .Int { v: nv })
+                        i += 1u64
+                    }
+                } else if elem_d == "J" {
+                    let i = st + 1u64
+                    while i < en {
+                        let prev = (vm.heap.arr_load(aid, i - 1u64) ?? .Long { v: 0i64 }).as_long()
+                        let cur = (vm.heap.arr_load(aid, i) ?? .Long { v: 0i64 }).as_long()
+                        let nv = vm.unbox_if_needed(vm.invoke_functional(op_fn, "applyAsLong", [.Long { v: prev }, .Long { v: cur }]), 'J').as_long()
+                        let _ = vm.heap.arr_store(aid, i, .Long { v: nv })
+                        i += 1u64
+                    }
+                } else if elem_d == "D" {
+                    let i = st + 1u64
+                    while i < en {
+                        let prev = (vm.heap.arr_load(aid, i - 1u64) ?? .Double { v: 0.0 }).as_double()
+                        let cur = (vm.heap.arr_load(aid, i) ?? .Double { v: 0.0 }).as_double()
+                        let nv = vm.unbox_if_needed(vm.invoke_functional(op_fn, "applyAsDouble", [.Double { v: prev }, .Double { v: cur }]), 'D').as_double()
+                        let _ = vm.heap.arr_store(aid, i, .Double { v: nv })
+                        i += 1u64
+                    }
+                } else {
+                    let i = st + 1u64
+                    while i < en {
+                        let prev = vm.heap.arr_load(aid, i - 1u64) ?? .Null
+                        let cur = vm.heap.arr_load(aid, i) ?? .Null
+                        let nv = vm.invoke_functional(op_fn, "apply", [prev, cur])
+                        let _ = vm.heap.arr_store(aid, i, nv)
+                        i += 1u64
+                    }
+                }
             }
             return (true, .None)
         }
@@ -1783,9 +1915,17 @@ pub fn Vm.exec_native_util(
             }
             if name == "forEach" && args.len() >= 2 {
                 let items = if vm.heap.slots[lid.to_u64()] is .Obj { obj } { (obj.list_items ?? []).clone() } else { [] }
+                let prev_r = vm.native_roots.len()
+                vm.native_roots.push(lid)
+                if args[1] is .Ref { id: r1 } { vm.native_roots.push(r1) }
+                for it in items { if it is .Ref { id: ri } { vm.native_roots.push(ri) } }
+                let uninhibit = vm.gc_inhibit_depth == 1u32
+                if uninhibit { vm.gc_inhibit_depth = 0u32 }
                 for it in items {
                     let _ = vm.invoke_functional(args[1], "accept", [it])
                 }
+                if uninhibit { vm.gc_inhibit_depth = 1u32 }
+                while vm.native_roots.len() > prev_r { let _ = vm.native_roots.pop() ?? 0u32 }
                 return (true, .None)
             }
             if name == "stream" || name == "parallelStream" {
@@ -2751,32 +2891,80 @@ pub fn Vm.exec_native_util(
         return (true, .Some(.Ref { id: vm.heap.alloc_object(fj_cid, []) }))
     }
 
-    if owner == "java/util/concurrent/ForkJoinPool" || owner == "java/util/concurrent/ExecutorService" || owner == "java/util/concurrent/Executor" {
+    if owner == "java/util/concurrent/ForkJoinPool" || owner == "java/util/concurrent/ExecutorService" || owner == "java/util/concurrent/Executor" || owner == "java/util/concurrent/ThreadPoolExecutor" || owner == "java/util/concurrent/ScheduledThreadPoolExecutor" || owner == "java/util/concurrent/ScheduledExecutorService" {
         if name == "commonPool" {
             let fj_cid = vm.loader.by_name.lookup("java/util/concurrent/ForkJoinPool") ?? 0
             return (true, .Some(.Ref { id: vm.heap.alloc_object(fj_cid, []) }))
         }
-        if name == "<init>" || name == "shutdown" || name == "shutdownNow" { return (true, .None) }
+        if name == "getParallelism" || name == "getCommonPoolParallelism" || name == "getPoolSize" || name == "getCorePoolSize" || name == "getMaximumPoolSize" {
+            return (true, .Some(.Int { v: std.tasks.Tasks.width().to_i32() }))
+        }
+        if name == "<init>" || name == "shutdown" || name == "shutdownNow" {
+            return (true, if ret_tag == 'L' {
+                let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
+                .Some(.Ref { id: vm.heap.alloc_list(lcid, []) })
+            } else { .None })
+        }
         if name == "isShutdown" || name == "isTerminated" { return (true, .Some(.Int { v: 0 })) }
         if name == "awaitTermination" { return (true, .Some(.Int { v: 1 })) }
         if name == "execute" && args.len() >= 2 {
             let _ = vm.invoke_functional(args[1], "run", [])
             return (true, .None)
         }
-        if name == "submit" && args.len() >= 2 && args[1] is .Ref { id: tid } {
-            let tcid = if vm.heap.slots[tid.to_u64()] is .Obj { obj } { obj.class_id } else { 0 }
-            let res: vm.runtime.JvmVal = if vm.loader.find_method(tcid, "compute", "()Ljava/lang/Object;") is .Some((fcid, fmid)) {
-                vm.invoke_method_nested(fcid, fmid, [args[1]])
-            } else if vm.loader.find_method(tcid, "call", "()Ljava/lang/Object;") is .Some((fcid, fmid)) {
-                vm.invoke_method_nested(fcid, fmid, [args[1]])
-            } else if vm.loader.find_method(tcid, "run", "()V") is .Some((fcid, fmid)) {
-                let _ = vm.invoke_method_nested(fcid, fmid, [args[1]])
-                .Null
+        if (name == "submit" || name == "schedule" || name == "invoke") && args.len() >= 2 && args[1] is .Ref { id: tid } {
+            let lc_opt: Option<vm.runtime.LambdaClosure> = if tid.to_u64() < vm.heap.slots.len() && vm.heap.slots[tid.to_u64()] is .Obj { obj } {
+                obj.lambda_target.clone()
+            } else { .None }
+            let res: vm.runtime.JvmVal = if lc_opt is .Some(lc) {
+                let (_, sam_r) = parse_desc_arg_count(lc.sam_desc)
+                let rv = vm.invoke_functional(args[1], lc.sam_name, [])
+                if sam_r == 'V' {
+                    if args.len() >= 3 && name == "submit" { args[2] } else { .Null }
+                } else { rv }
             } else {
-                .Null
+                let tcid = if vm.heap.slots[tid.to_u64()] is .Obj { obj } { obj.class_id } else { 0 }
+                if vm.loader.find_method(tcid, "compute", "()Ljava/lang/Object;") is .Some((fcid, fmid)) {
+                    vm.invoke_method_nested(fcid, fmid, [args[1]])
+                } else if vm.loader.find_method(tcid, "call", "()Ljava/lang/Object;") is .Some((fcid, fmid)) {
+                    vm.invoke_method_nested(fcid, fmid, [args[1]])
+                } else if vm.loader.find_method(tcid, "run", "()V") is .Some((fcid, fmid)) {
+                    let _ = vm.invoke_method_nested(fcid, fmid, [args[1]])
+                    if args.len() >= 3 && name == "submit" { args[2] } else { .Null }
+                } else {
+                    .Null
+                }
             }
-            vm.heap.set_atomic_val(tid, res)
-            return (true, .Some(args[1]))
+            if name == "invoke" {
+                return (true, .Some(res))
+            }
+            let fut_cid = if owner.contains("Scheduled") || name == "schedule" {
+                vm.loader.by_name.lookup("java/util/concurrent/ScheduledFuture") ?? (vm.loader.by_name.lookup("java/util/concurrent/Future") ?? 0)
+            } else {
+                vm.loader.by_name.lookup("java/util/concurrent/Future") ?? 0
+            }
+            let tcid_check = if tid.to_u64() < vm.heap.slots.len() && vm.heap.slots[tid.to_u64()] is .Obj { obj } {
+                vm.loader.classes[obj.class_id.to_u64()].name.clone()
+            } else { "" }
+            if vm.loader.is_assignable_to(tcid_check, "java/util/concurrent/ForkJoinTask") || vm.loader.is_assignable_to(tcid_check, "java/util/concurrent/Future") {
+                vm.heap.set_atomic_val(tid, res)
+                return (true, .Some(args[1]))
+            }
+            let foid = vm.heap.alloc_object(fut_cid, [])
+            vm.heap.set_atomic_val(foid, res)
+            return (true, .Some(.Ref { id: foid }))
+        }
+        if name == "invokeAll" && args.len() >= 2 {
+            let tasks = collect_collection_items(mut vm, args[1])
+            let fut_cid = vm.loader.by_name.lookup("java/util/concurrent/Future") ?? 0
+            let futs: Vec<vm.runtime.JvmVal> = []
+            for tv in tasks {
+                let rv = vm.invoke_functional(tv, "call", [])
+                let foid = vm.heap.alloc_object(fut_cid, [])
+                vm.heap.set_atomic_val(foid, rv)
+                futs.push(.Ref { id: foid })
+            }
+            let lcid = vm.loader.by_name.lookup("java/util/ArrayList") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_list(lcid, move futs) }))
         }
         return (true, .Some(.Null))
     }
@@ -3462,7 +3650,7 @@ pub fn Vm.exec_native_util(
         if name == "close" { return (true, .None) }
     }
 
-    if owner == "java/nio/file/Paths" && name == "get" && !args.is_empty() {
+    if (owner == "java/nio/file/Paths" && name == "get" && !args.is_empty()) || (owner == "java/nio/file/Path" && name == "of" && !args.is_empty()) {
         let raw_p = path_arg_str(vm, args[0])
         let p = if raw_p.starts_with("file:///") { raw_p[8..raw_p.len()].clone().replace("/", "\\") }
             else if raw_p.starts_with("file:/") { raw_p[6..raw_p.len()].clone().replace("/", "\\") }
@@ -4976,17 +5164,80 @@ pub fn Vm.exec_native_util(
             }
             if name == "sum" {
                 if is_dbl_s {
+                    if items.len() >= 2048u64 && std.tasks.Tasks.width() > 1u64 {
+                        let vals: Vec<f64> = Vec.with_capacity<f64>(items.len())
+                        for it in items { vals.push(vm.unbox_if_needed(it, 'D').as_double()) }
+                        let w = std.tasks.Tasks.width()
+                        let csz = (vals.len() + w - 1u64) / w
+                        let chunks: Vec<Vec<f64>> = []
+                        let off: u64 = 0u64
+                        while off < vals.len() {
+                            let hi = if off + csz < vals.len() { off + csz } else { vals.len() }
+                            chunks.push(vals.slice(off, hi))
+                            off = hi
+                        }
+                        let partials = std.tasks.par_map(chunks) { ch =>
+                            let cs: f64 = 0.0
+                            for x in ch { cs += x }
+                            cs
+                        }
+                        let s: f64 = 0.0
+                        for ps in partials { s += ps }
+                        return (true, .Some(.Double { v: s }))
+                    }
                     let s: f64 = 0.0
                     for it in items { s += vm.unbox_if_needed(it, 'D').as_double() }
                     return (true, .Some(.Double { v: s }))
                 }
                 if is_long_s {
+                    if items.len() >= 2048u64 && std.tasks.Tasks.width() > 1u64 {
+                        let vals: Vec<i64> = Vec.with_capacity<i64>(items.len())
+                        for it in items { vals.push(vm.unbox_if_needed(it, 'J').as_long()) }
+                        let w = std.tasks.Tasks.width()
+                        let csz = (vals.len() + w - 1u64) / w
+                        let chunks: Vec<Vec<i64>> = []
+                        let off: u64 = 0u64
+                        while off < vals.len() {
+                            let hi = if off + csz < vals.len() { off + csz } else { vals.len() }
+                            chunks.push(vals.slice(off, hi))
+                            off = hi
+                        }
+                        let partials = std.tasks.par_map(chunks) { ch =>
+                            let cs: i64 = 0i64
+                            for x in ch { cs = jvm_ladd(cs, x) }
+                            cs
+                        }
+                        let s: i64 = 0i64
+                        for ps in partials { s = jvm_ladd(s, ps) }
+                        return (true, .Some(.Long { v: s }))
+                    }
                     let s: i64 = 0i64
-                    for it in items { s += vm.unbox_if_needed(it, 'J').as_long() }
+                    for it in items { s = jvm_ladd(s, vm.unbox_if_needed(it, 'J').as_long()) }
                     return (true, .Some(.Long { v: s }))
                 }
+                if items.len() >= 2048u64 && std.tasks.Tasks.width() > 1u64 {
+                    let vals: Vec<i32> = Vec.with_capacity<i32>(items.len())
+                    for it in items { vals.push(vm.unbox_if_needed(it, 'I').as_int()) }
+                    let w = std.tasks.Tasks.width()
+                    let csz = (vals.len() + w - 1u64) / w
+                    let chunks: Vec<Vec<i32>> = []
+                    let off: u64 = 0u64
+                    while off < vals.len() {
+                        let hi = if off + csz < vals.len() { off + csz } else { vals.len() }
+                        chunks.push(vals.slice(off, hi))
+                        off = hi
+                    }
+                    let partials = std.tasks.par_map(chunks) { ch =>
+                        let cs: i32 = 0
+                        for x in ch { cs = jvm_iadd(cs, x) }
+                        cs
+                    }
+                    let s: i32 = 0
+                    for ps in partials { s = jvm_iadd(s, ps) }
+                    return (true, .Some(.Int { v: s }))
+                }
                 let s: i32 = 0
-                for it in items { s += vm.unbox_if_needed(it, 'I').as_int() }
+                for it in items { s = jvm_iadd(s, vm.unbox_if_needed(it, 'I').as_int()) }
                 return (true, .Some(.Int { v: s }))
             }
             if name == "average" {
@@ -6365,6 +6616,145 @@ pub fn Vm.exec_native_util(
             }
             return (true, .None)
         }
+    }
+
+    if owner == "java/text/DecimalFormatSymbols" {
+        if name == "getInstance" {
+            let dscid = vm.loader.by_name.lookup("java/text/DecimalFormatSymbols") ?? 0
+            return (true, .Some(.Ref { id: vm.heap.alloc_object(dscid, []) }))
+        }
+        if name == "<init>" { return (true, .None) }
+        return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
+    }
+
+    if owner == "java/text/NumberFormat" || owner == "java/text/DecimalFormat" || owner == "java/text/Format" {
+        let dfcid = vm.loader.by_name.lookup("java/text/DecimalFormat") ?? (vm.loader.by_name.lookup("java/text/NumberFormat") ?? 0)
+        if name == "getIntegerInstance" || name == "getInstance" || name == "getNumberInstance" || name == "getPercentInstance" || name == "getCurrencyInstance" {
+            let oid = vm.heap.alloc_object(dfcid, [])
+            vm.heap.set_sb_buf(oid, if name == "getIntegerInstance" { "int" } else { "num" })
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: fid } {
+            if name == "<init>" {
+                let pat = if args.len() >= 2 && args[1] is .Ref { .. } { vm.val_to_str(args[1]) } else { "num" }
+                vm.heap.set_sb_buf(fid, move pat)
+                return (true, .None)
+            }
+            if name == "setGroupingUsed" || name == "setMaximumFractionDigits" || name == "setMinimumFractionDigits" || name == "setMaximumIntegerDigits" || name == "setMinimumIntegerDigits" || name == "setRoundingMode" || name == "setDecimalFormatSymbols" || name == "applyPattern" {
+                return (true, .None)
+            }
+            if name == "format" && args.len() >= 2 {
+                let pat = if fid.to_u64() < vm.heap.slots.len() && vm.heap.slots[fid.to_u64()] is .Obj { obj } { (obj.sb_buf ?? "num").clone() } else { "num" }
+                let av = args[1]
+                let formatted: str = if pat == "int" || desc.starts_with("(J)") || av is .Long { .. } || av is .Int { .. } {
+                    let lv = vm.unbox_if_needed(av, 'J').as_long()
+                    std.text.show(lv)
+                } else {
+                    let dv = vm.unbox_if_needed(av, 'D').as_double()
+                    if pat.ends_with(".00") {
+                        let neg = dv < 0.0
+                        let abs_v = if neg { -dv } else { dv }
+                        let scaled = (abs_v * 100.0 + 0.5).to_i64()
+                        let whole = scaled / 100i64
+                        let frac = scaled % 100i64
+                        let sign = if neg { "-" } else { "" }
+                        let fpad = if frac < 10i64 { "0${std.text.show(frac)}" } else { std.text.show(frac) }
+                        "${sign}${std.text.show(whole)}.${fpad}"
+                    } else {
+                        std.text.show(dv)
+                    }
+                }
+                return (true, .Some(.Ref { id: vm.heap.alloc_string(vm.str_cls_id, formatted, false) }))
+            }
+        }
+        return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
+    }
+
+    if owner == "java/nio/channels/FileChannel" {
+        let fccid = vm.loader.by_name.lookup("java/nio/channels/FileChannel") ?? 0
+        if name == "open" && !args.is_empty() {
+            let pstr = path_arg_str(vm, args[0])
+            let oid = vm.heap.alloc_object(fccid, [.Int { v: 1 }])
+            vm.heap.set_file_path(oid, pstr.clone())
+            let ex = std.sys.Fs.exists(pstr) catch { std.sys.IoError { .. } => false }
+            if !ex {
+                let pdir_opt: Option<str> = try { .Some(std.path.parent(pstr)?) } catch { std.NotFound { .. } => .None }
+                if pdir_opt is .Some(pdir) && !pdir.is_empty() {
+                    let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                let _ = try { std.sys.Fs.write(pstr, [])?; true } catch { std.sys.IoError { .. } => false }
+            }
+            return (true, .Some(.Ref { id: oid }))
+        }
+        if !args.is_empty() && args[0] is .Ref { id: fcid } {
+            let fpath = if fcid.to_u64() < vm.heap.slots.len() && vm.heap.slots[fcid.to_u64()] is .Obj { obj } { (obj.file_path ?? "").clone() } else { "" }
+            if name == "write" && args.len() >= 2 && args[1] is .Ref { id: bbid } {
+                let slice: Vec<u8> = if bbid.to_u64() < vm.heap.slots.len() && vm.heap.slots[bbid.to_u64()] is .Obj { obj } && obj.byte_buf is .Some(bb) {
+                    let out: Vec<u8> = []
+                    let k = bb.pos
+                    while k < bb.limit && k < bb.bytes.len() { out.push(bb.bytes[k]); k += 1u64 }
+                    vm.heap.set_byte_buf(bbid, vm.runtime.VmByteBuffer { bytes: bb.bytes.clone(), pos: k, limit: bb.limit, big_endian: bb.big_endian, native_addr: bb.native_addr })
+                    out
+                } else { [] }
+                let wlen = slice.len()
+                if !fpath.is_empty() {
+                    let ok = try { std.sys.Fs.write(fpath, slice)?; true } catch { std.sys.IoError { .. } => false }
+                    if !ok {
+                        vm.throw_named("java/io/IOException", "FileChannel.write failed on '$fpath'")
+                        return (true, .None)
+                    }
+                }
+                return (true, .Some(.Int { v: wlen.to_i32() }))
+            }
+            if name == "read" && args.len() >= 2 && args[1] is .Ref { id: bbid } {
+                let data = if !fpath.is_empty() { std.sys.Fs.read(fpath) catch { std.sys.IoError { .. } => [] } } else { [] }
+                if data.is_empty() { return (true, .Some(.Int { v: -1 })) }
+                let copied: i32 = 0
+                if bbid.to_u64() < vm.heap.slots.len() && vm.heap.slots[bbid.to_u64()] is .Obj { obj } && obj.byte_buf is .Some(bb) {
+                    let bs = bb.bytes.clone()
+                    let p = bb.pos
+                    let k: u64 = 0u64
+                    while k < data.len() && p + k < bb.limit && p + k < bs.len() {
+                        bs[p + k] = data[k]
+                        k += 1u64
+                    }
+                    copied = k.to_i32()
+                    vm.heap.set_byte_buf(bbid, vm.runtime.VmByteBuffer { bytes: move bs, pos: p + k, limit: bb.limit, big_endian: bb.big_endian, native_addr: bb.native_addr })
+                }
+                return (true, .Some(.Int { v: copied }))
+            }
+            if name == "size" {
+                let data = if !fpath.is_empty() { std.sys.Fs.read(fpath) catch { std.sys.IoError { .. } => [] } } else { [] }
+                return (true, .Some(.Long { v: data.len().to_i64() }))
+            }
+            if name == "force" { return (true, .None) }
+            if name == "tryLock" || name == "lock" {
+                let flcid = vm.loader.by_name.lookup("java/nio/channels/FileLock") ?? 0
+                let floid = vm.heap.alloc_object(flcid, [.Int { v: 1 }])
+                return (true, .Some(.Ref { id: floid }))
+            }
+            if name == "isOpen" {
+                let open = if fcid.to_u64() < vm.heap.slots.len() && vm.heap.slots[fcid.to_u64()] is .Obj { obj } && !obj.fields.is_empty() { obj.fields[0].as_int() } else { 1 }
+                return (true, .Some(.Int { v: open }))
+            }
+            if name == "close" {
+                vm.heap.set_obj_field(fcid, 0u64, .Int { v: 0 })
+                return (true, .None)
+            }
+        }
+        return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
+    }
+
+    if owner == "java/nio/channels/FileLock" && !args.is_empty() && args[0] is .Ref { id: flid } {
+        if name == "isValid" {
+            let v = if flid.to_u64() < vm.heap.slots.len() && vm.heap.slots[flid.to_u64()] is .Obj { obj } && !obj.fields.is_empty() { obj.fields[0].as_int() } else { 1 }
+            return (true, .Some(.Int { v }))
+        }
+        if name == "release" || name == "close" {
+            vm.heap.set_obj_field(flid, 0u64, .Int { v: 0 })
+            return (true, .None)
+        }
+        return (true, if ret_tag == 'V' { .None } else { .Some(.Null) })
     }
 
     (false, .None)

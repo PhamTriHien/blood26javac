@@ -1185,3 +1185,542 @@ test "Wave 15 real JNI/LWJGL3 WinBase/MemoryUtil FFI, PoolTasks parallelSort, Ro
         } }
     } } }
 }
+
+test "Wave 16 Tier-2 W^X x86-64 SSE2 float/double, primitive arrays, tableswitch/lookupswitch, and pop2/dup2 JIT" {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
+            let src = """
+                public class Wave16Tier2JitSse2ArraySwitchVm {
+                    static double hotSse2(double a, double b, float fa, float fb, double dnan, float fnan) {
+                        double sum = (a * b) - (a / 2.0) + (-b) + (double) (fa * fb - fa / 2.0f + (-fb));
+                        int c1 = dnan < a ? 100 : (dnan > a ? 200 : 300);
+                        int c2 = fnan < fa ? 10 : (fnan > fa ? 20 : 30);
+                        int c3 = a > b ? 1 : (a < b ? 2 : 3);
+                        return sum + (double) (c1 + c2 + c3);
+                    }
+
+                    static long hotConvBail(double dv, float fv) {
+                        int i1 = (int) dv;
+                        long l1 = (long) dv;
+                        int i2 = (int) fv;
+                        long l2 = (long) fv;
+                        double back = (double) i1 + (double) l2 + (double) ((float) i2);
+                        return (long) i1 ^ l1 ^ (long) i2 ^ l2 ^ (long) back;
+                    }
+
+                    static long hotStack64AndSwitch(long seed, int sel, int sparse) {
+                        long acc = seed;
+                        acc = (acc * 6364136223846793005L) + 1442695040888963407L;
+                        switch (sel) {
+                            case 0:
+                                acc += 11L;
+                                break;
+                            case 1:
+                                acc -= 23L;
+                                break;
+                            case 2:
+                                acc ^= 0x55AA55AAL;
+                                break;
+                            case 3:
+                                acc += 97L;
+                                break;
+                            default:
+                                acc -= 5L;
+                                break;
+                        }
+                        switch (sparse) {
+                            case -100:
+                                acc += 1000L;
+                                break;
+                            case 50:
+                                acc += 2000L;
+                                break;
+                            case 7777:
+                                acc ^= 0x12345678L;
+                                break;
+                            default:
+                                acc += 3L;
+                                break;
+                        }
+                        return acc;
+                    }
+
+                    static double hotArrayDotAndMut(double[] xs, double[] ys, int[] out, int scale) {
+                        int n = xs.length;
+                        double dot = 0.0;
+                        for (int i = 0; i < n; i++) {
+                            double p = xs[i] * ys[i];
+                            dot += p;
+                            out[i] = out[i] + ((int) p) * scale;
+                        }
+                        return dot;
+                    }
+
+                    static int hotOobWrite(int[] arr, int idx, int val) {
+                        arr[0] = arr[0] + 1;
+                        arr[idx] = val;
+                        return arr[0];
+                    }
+
+                    public static void main(String[] args) {
+                        double dnan = Double.longBitsToDouble(0x7ff8000000000000L);
+                        float fnan = Float.intBitsToFloat(0x7fc00000);
+                        long sseBits = 0L;
+                        long convAcc = 0L;
+                        long swAcc = 0L;
+                        int[] sparseKeys = new int[] { -100, 0, 50, 7777, 9999 };
+                        double[] convInputs = new double[] {
+                            0.0, -0.0, 42.75, -99.25, 1.0e30, -1.0e30,
+                            Double.longBitsToDouble(0x7ff0000000000000L),
+                            Double.longBitsToDouble(0xfff0000000000000L),
+                            dnan
+                        };
+
+                        for (int i = 1; i <= 64; i++) {
+                            double r = hotSse2((double) i * 1.25, (double) (65 - i) * 0.5, (float) i * 0.75f, 2.5f, dnan, fnan);
+                            sseBits ^= Double.doubleToRawLongBits(r);
+                            double dv = convInputs[i % convInputs.length];
+                            float fv = (i % 7 == 0) ? fnan : (float) dv;
+                            convAcc ^= hotConvBail(dv, fv);
+                            swAcc ^= hotStack64AndSwitch((long) i * 17L, i % 5, sparseKeys[i % sparseKeys.length]);
+                        }
+
+                        double[] xs = new double[16];
+                        double[] ys = new double[16];
+                        int[] counts = new int[16];
+                        for (int i = 0; i < 16; i++) {
+                            xs[i] = (double) (i + 1) * 1.5;
+                            ys[i] = (double) (16 - i) * 0.5;
+                            counts[i] = i;
+                        }
+                        long dotBits = 0L;
+                        for (int r = 1; r <= 41; r++) {
+                            double d = hotArrayDotAndMut(xs, ys, counts, (r & 3) + 1);
+                            dotBits ^= Double.doubleToRawLongBits(d);
+                        }
+
+                        int[] guard = new int[] { 10, 20, 30, 40 };
+                        for (int i = 0; i < 24; i++) {
+                            hotOobWrite(guard, 1 + (i & 1), 100 + i);
+                        }
+                        int beforeOob0 = guard[0];
+                        String oobTag = "missed";
+                        try {
+                            hotOobWrite(guard, 99, 777);
+                        } catch (ArrayIndexOutOfBoundsException ex) {
+                            oobTag = "caught:" + guard[0] + ":" + (beforeOob0 + 1);
+                        }
+
+                        System.out.println(
+                            "sse=" + sseBits
+                            + ",conv=" + convAcc
+                            + ",sw=" + swAcc
+                            + ",dot=" + dotBits
+                            + ",c0=" + counts[0]
+                            + ",c15=" + counts[15]
+                            + ",oob=" + oobTag
+                        );
+                    }
+                }
+                """
+            let opts = javac.util.Options.default()
+            let inputs: Vec<javac.api.SourceInput> = [
+                javac.api.SourceInput { file_name: "Wave16Tier2JitSse2ArraySwitchVm.java", source: move src },
+            ]
+            let task = javac.api.CompilationTask.new(inputs, opts)
+            let cres = task.call()
+            if !cres.ok() {
+                std.sys.Stdio.eprintln(cres.diagnostics_text())
+            }
+            assert cres.ok()
+
+            let vm_jit = vm.exec.Vm.new([], 26, false, 4096)
+            vm_jit.loader.verify_bytecode = true
+            vm_jit.jit.enabled = true
+            vm_jit.jit.threshold = 16u32
+            for c in cres.classes {
+                let _ = vm_jit.loader.load_class_bytes(c.bytes)
+            }
+            let jit_res = vm_jit.run_main("Wave16Tier2JitSse2ArraySwitchVm", [])
+
+            let vm_int = vm.exec.Vm.new([], 26, false, 4096)
+            vm_int.loader.verify_bytecode = true
+            vm_int.jit.enabled = false
+            for c in cres.classes {
+                let _ = vm_int.loader.load_class_bytes(c.bytes)
+            }
+            let interp_res = vm_int.run_main("Wave16Tier2JitSse2ArraySwitchVm", [])
+
+            assert jit_res.exit_code == 0
+            assert interp_res.exit_code == 0
+            assert jit_res.stdout == interp_res.stdout
+            assert jit_res.jit_compiled >= 5u64
+            assert jit_res.jit_calls >= 150u64
+            assert interp_res.jit_compiled == 0u64
+            assert interp_res.jit_calls == 0u64
+            assert jit_res.stdout.contains("oob=caught:35:35")
+        } }
+    } } }
+}
+
+test "Wave 16 full 236-slot JNIEnv vtable, MemoryStack, direct MemoryUtil ByteBuffer, and live WGL OpenGL context" {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
+            let jni_src = """
+                package org.lwjgl.system;
+                public class JNI {
+                    public static native long getJniEnv();
+                    public static native int callPI(long a0, long fnAddr);
+                    public static native int callPPI(long a0, long a1, long fnAddr);
+                    public static native int callPPPI(long a0, long a1, long a2, long fnAddr);
+                    public static native int callPIPI(long a0, int a1, long a2, long fnAddr);
+                    public static native long callPP(long a0, long fnAddr);
+                    public static native long callP12(
+                        int exStyle, long clsName, long wndName, int style,
+                        int x, int y, int w, int h,
+                        long parent, long menu, long hInst, long lParam,
+                        long fnAddr
+                    );
+                }
+                """
+            let stack_src = """
+                package org.lwjgl.system;
+                public class MemoryStack implements AutoCloseable {
+                    public static native MemoryStack stackPush();
+                    public native long nmalloc(long size);
+                    public native long nUTF8(CharSequence text, boolean nullTerminated);
+                    public native void close();
+                }
+                """
+            let mem_src = """
+                package org.lwjgl.system;
+                import java.nio.ByteBuffer;
+                public class MemoryUtil {
+                    public static native ByteBuffer memAlloc(int size);
+                    public static native void memFree(ByteBuffer buf);
+                    public static native long memAddress(ByteBuffer buf);
+                    public static native void memSet(long dst, int val, long bytes);
+                    public static native void memCopy(long src, long dst, long bytes);
+                    public static native void memPutByte(long ptr, byte val);
+                    public static native void memPutShort(long ptr, short val);
+                    public static native short memGetShort(long ptr);
+                    public static native void memPutInt(long ptr, int val);
+                    public static native void memPutLong(long ptr, long val);
+                    public static native long memGetLong(long ptr);
+                    public static native void memPutFloat(long ptr, float val);
+                    public static native float memGetFloat(long ptr);
+                    public static native void memPutDouble(long ptr, double val);
+                    public static native double memGetDouble(long ptr);
+                }
+                """
+            let win_src = """
+                package org.lwjgl.system.windows;
+                public class WinBase {
+                    public static native long LoadLibrary(String name);
+                    public static native long GetProcAddress(long handle, String name);
+                    public static native long GetModuleHandle(String name);
+                }
+                """
+            let gl_src = """
+                package org.lwjgl.opengl;
+                public class GL11 {
+                    public static native String glGetString(int name);
+                    public static native int glGetError();
+                    public static native void glViewport(int x, int y, int width, int height);
+                    public static native void glClearColor(float r, float g, float b, float a);
+                    public static native void glClear(int mask);
+                }
+                """
+            let main_src = """
+                import java.nio.ByteBuffer;
+                import org.lwjgl.opengl.GL11;
+                import org.lwjgl.system.JNI;
+                import org.lwjgl.system.MemoryStack;
+                import org.lwjgl.system.MemoryUtil;
+                import org.lwjgl.system.windows.WinBase;
+
+                public class Wave16FullJniEnvLwjglGlAlVm {
+                    public static void main(String[] args) {
+                        long env = JNI.getJniEnv();
+                        long vt = MemoryUtil.memGetLong(env);
+                        int ver = JNI.callPI(env, MemoryUtil.memGetLong(vt + 4L * 8L));
+                        int excChk = JNI.callPI(env, MemoryUtil.memGetLong(vt + 228L * 8L));
+                        long isSameFn = MemoryUtil.memGetLong(vt + 24L * 8L);
+                        int same1 = JNI.callPPPI(env, 0x1234L, 0x1234L, isSameFn);
+                        int same0 = JNI.callPPPI(env, 0x1234L, 0x5678L, isSameFn);
+                        boolean jniOk = env != 0L && ver == 0x001A0000 && excChk == 0 && same1 == 1 && same0 == 0;
+
+                        ByteBuffer bbSrc = MemoryUtil.memAlloc(64);
+                        ByteBuffer bbDst = MemoryUtil.memAlloc(64);
+                        long aSrc = MemoryUtil.memAddress(bbSrc);
+                        long aDst = MemoryUtil.memAddress(bbDst);
+                        MemoryUtil.memSet(aSrc, 0, 64L);
+                        MemoryUtil.memSet(aDst, 0, 64L);
+                        MemoryUtil.memPutShort(aSrc + 0L, (short) -12345);
+                        MemoryUtil.memPutFloat(aSrc + 8L, 3.25f);
+                        MemoryUtil.memPutDouble(aSrc + 16L, -128.875);
+                        MemoryUtil.memCopy(aSrc, aDst, 32L);
+                        boolean directOk = aSrc != 0L && aDst != 0L
+                            && MemoryUtil.memGetShort(aDst + 0L) == (short) -12345
+                            && MemoryUtil.memGetFloat(aDst + 8L) == 3.25f
+                            && MemoryUtil.memGetDouble(aDst + 16L) == -128.875;
+                        MemoryUtil.memFree(bbSrc);
+                        MemoryUtil.memFree(bbDst);
+
+                        boolean wglOk = false;
+                        try (MemoryStack stack = MemoryStack.stackPush()) {
+                            long u32 = WinBase.LoadLibrary("user32.dll");
+                            long gdi = WinBase.LoadLibrary("gdi32.dll");
+                            long gl = WinBase.LoadLibrary("opengl32.dll");
+                            long hInst = WinBase.GetModuleHandle(null);
+
+                            long defWndProc = WinBase.GetProcAddress(u32, "DefWindowProcA");
+                            long regClsFn = WinBase.GetProcAddress(u32, "RegisterClassExA");
+                            long createWndFn = WinBase.GetProcAddress(u32, "CreateWindowExA");
+                            long getDcFn = WinBase.GetProcAddress(u32, "GetDC");
+                            long relDcFn = WinBase.GetProcAddress(u32, "ReleaseDC");
+                            long destroyWndFn = WinBase.GetProcAddress(u32, "DestroyWindow");
+                            long unregClsFn = WinBase.GetProcAddress(u32, "UnregisterClassA");
+                            long choosePfFn = WinBase.GetProcAddress(gdi, "ChoosePixelFormat");
+                            long setPfFn = WinBase.GetProcAddress(gdi, "SetPixelFormat");
+                            long wglCreateFn = WinBase.GetProcAddress(gl, "wglCreateContext");
+                            long wglMakeCurFn = WinBase.GetProcAddress(gl, "wglMakeCurrent");
+                            long wglDelFn = WinBase.GetProcAddress(gl, "wglDeleteContext");
+
+                            long clsName = stack.nUTF8("Blood26W16TestGl", true);
+                            long wndTitle = stack.nUTF8("Blood26W16", true);
+                            long wc = stack.nmalloc(80L);
+                            MemoryUtil.memSet(wc, 0, 80L);
+                            MemoryUtil.memPutInt(wc + 0L, 80);
+                            MemoryUtil.memPutInt(wc + 4L, 0x0020);
+                            MemoryUtil.memPutLong(wc + 8L, defWndProc);
+                            MemoryUtil.memPutLong(wc + 24L, hInst);
+                            MemoryUtil.memPutLong(wc + 64L, clsName);
+
+                            int atom = JNI.callPI(wc, regClsFn) & 0xFFFF;
+                            if (atom != 0) {
+                                long hwnd = JNI.callP12(0, clsName, wndTitle, 0, 0, 0, 32, 32, 0L, 0L, hInst, 0L, createWndFn);
+                                if (hwnd != 0L) {
+                                    long hdc = JNI.callPP(hwnd, getDcFn);
+                                    long pfd = stack.nmalloc(40L);
+                                    MemoryUtil.memSet(pfd, 0, 40L);
+                                    MemoryUtil.memPutShort(pfd + 0L, (short) 40);
+                                    MemoryUtil.memPutShort(pfd + 2L, (short) 1);
+                                    MemoryUtil.memPutInt(pfd + 4L, 0x25);
+                                    MemoryUtil.memPutByte(pfd + 8L, (byte) 0);
+                                    MemoryUtil.memPutByte(pfd + 9L, (byte) 32);
+                                    MemoryUtil.memPutByte(pfd + 23L, (byte) 24);
+                                    MemoryUtil.memPutByte(pfd + 24L, (byte) 8);
+
+                                    int pf = JNI.callPPI(hdc, pfd, choosePfFn);
+                                    if (pf > 0 && JNI.callPIPI(hdc, pf, pfd, setPfFn) != 0) {
+                                        long hglrc = JNI.callPP(hdc, wglCreateFn);
+                                        if (hglrc != 0L && JNI.callPPI(hdc, hglrc, wglMakeCurFn) != 0) {
+                                            String vendor = GL11.glGetString(0x1F00);
+                                            String renderer = GL11.glGetString(0x1F01);
+                                            String version = GL11.glGetString(0x1F02);
+                                            GL11.glViewport(0, 0, 32, 32);
+                                            GL11.glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+                                            GL11.glClear(0x4000);
+                                            int err = GL11.glGetError();
+                                            wglOk = vendor != null && !vendor.isEmpty()
+                                                && renderer != null && !renderer.isEmpty()
+                                                && version != null && !version.isEmpty()
+                                                && err == 0;
+                                            JNI.callPPI(0L, 0L, wglMakeCurFn);
+                                            JNI.callPI(hglrc, wglDelFn);
+                                        }
+                                    }
+                                    JNI.callPPI(hwnd, hdc, relDcFn);
+                                    JNI.callPI(hwnd, destroyWndFn);
+                                }
+                                JNI.callPPI(clsName, hInst, unregClsFn);
+                            }
+                        }
+
+                        System.out.println(jniOk + ":" + directOk + ":" + wglOk);
+                    }
+                }
+                """
+            let opts = javac.util.Options.default()
+            let inputs: Vec<javac.api.SourceInput> = [
+                javac.api.SourceInput { file_name: "org/lwjgl/system/JNI.java", source: move jni_src },
+                javac.api.SourceInput { file_name: "org/lwjgl/system/MemoryStack.java", source: move stack_src },
+                javac.api.SourceInput { file_name: "org/lwjgl/system/MemoryUtil.java", source: move mem_src },
+                javac.api.SourceInput { file_name: "org/lwjgl/system/windows/WinBase.java", source: move win_src },
+                javac.api.SourceInput { file_name: "org/lwjgl/opengl/GL11.java", source: move gl_src },
+                javac.api.SourceInput { file_name: "Wave16FullJniEnvLwjglGlAlVm.java", source: move main_src },
+            ]
+            let task = javac.api.CompilationTask.new(inputs, opts)
+            let cres = task.call()
+            if !cres.ok() {
+                std.sys.Stdio.eprintln(cres.diagnostics_text())
+            }
+            assert cres.ok()
+
+            let vm_inst = vm.exec.Vm.new([], 26, false, 2048)
+            vm_inst.loader.verify_bytecode = true
+            for c in cres.classes {
+                let _ = vm_inst.loader.load_class_bytes(c.bytes)
+            }
+            let res = vm_inst.run_main("Wave16FullJniEnvLwjglGlAlVm", [])
+            assert res.exit_code == 0
+            assert res.stdout == "true:true:true\n"
+        } }
+    } } }
+}
+
+test "Wave 16 polymorphic lambda method-ref dispatch, PoolTasks parallel ops, NumberFormat, and FileChannel" {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        provide { vm.native.Kernel32 } { provide { vm.native.Call } {
+            let tmp = try {
+                std.r#test.TempDir.with_prefix("blood26_w16_fc_")?
+            } catch {
+                std.sys.IoError { .. } => {
+                    assert false
+                    return
+                }
+            }
+            defer tmp.close_quiet()
+            let lock_file = std.path.join(tmp.path(), "session.lock")
+            let src = """
+                import java.nio.ByteBuffer;
+                import java.nio.channels.FileChannel;
+                import java.nio.channels.FileLock;
+                import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+                import java.nio.file.Path;
+                import java.nio.file.StandardOpenOption;
+                import java.text.DecimalFormat;
+                import java.text.DecimalFormatSymbols;
+                import java.text.NumberFormat;
+                import java.util.ArrayList;
+                import java.util.Arrays;
+                import java.util.List;
+                import java.util.Locale;
+                import java.util.concurrent.Callable;
+                import java.util.concurrent.ExecutorService;
+                import java.util.concurrent.Executors;
+                import java.util.concurrent.ForkJoinPool;
+                import java.util.concurrent.Future;
+                import java.util.function.IntBinaryOperator;
+                import java.util.function.Supplier;
+                import java.util.function.ToIntFunction;
+                import java.util.stream.Collectors;
+                import java.util.stream.IntStream;
+                import java.util.stream.LongStream;
+
+                public class Wave16PoolTasksLambdaRefVm {
+                    enum Pose {
+                        STANDING,
+                        SITTING,
+                        RUNNING,
+                        STARING
+                    }
+
+                    public static void main(String[] args) throws Exception {
+                        String lockPath = args[0];
+
+                        int[] regCount = new int[] { 0 };
+                        List<Runnable> loaders = new ArrayList<>();
+                        loaders.add(() -> regCount[0] += 10);
+                        loaders.add(() -> regCount[0] += 32);
+                        loaders.forEach(Runnable::run);
+
+                        List<Supplier<String>> suppliers = new ArrayList<>();
+                        suppliers.add(() -> "game_event");
+                        suppliers.add(() -> "sound_event");
+                        String joined = suppliers.stream().map(Supplier::get).collect(Collectors.joining(","));
+
+                        List<ArrayList<String>> buckets = new ArrayList<>();
+                        ArrayList<String> b0 = new ArrayList<>();
+                        b0.add("x");
+                        ArrayList<String> b1 = new ArrayList<>();
+                        b1.add("y");
+                        buckets.add(b0);
+                        buckets.add(b1);
+                        buckets.forEach(ArrayList::clear);
+
+                        ToIntFunction<Pose> ordFn = Pose::ordinal;
+                        boolean enumOk = ordFn.applyAsInt(Pose.STANDING) == 0
+                            && ordFn.applyAsInt(Pose.SITTING) == 1
+                            && ordFn.applyAsInt(Pose.STARING) == 3;
+                        boolean refOk = regCount[0] == 42
+                            && "game_event,sound_event".equals(joined)
+                            && b0.isEmpty() && b1.isEmpty()
+                            && enumOk;
+
+                        int par = ForkJoinPool.commonPool().getParallelism();
+                        ExecutorService pool = Executors.newFixedThreadPool(2);
+                        Callable<String> callTask = () -> "CALL_OK";
+                        String callRes = pool.submit(callTask).get();
+                        List<Callable<Integer>> tasks = new ArrayList<>();
+                        tasks.add(() -> 17);
+                        tasks.add(() -> 25);
+                        List<Future<Integer>> futs = pool.invokeAll(tasks);
+                        int invSum = futs.get(0).get() + futs.get(1).get();
+                        pool.shutdown();
+                        boolean execOk = par >= 1 && "CALL_OK".equals(callRes) && invSum == 42;
+
+                        double[] darr = new double[512];
+                        float[] farr = new float[512];
+                        for (int i = 0; i < 512; i++) {
+                            darr[i] = (double) (511 - i) * 0.5;
+                            farr[i] = (float) (511 - i) * 0.25f;
+                        }
+                        Arrays.parallelSort(darr);
+                        Arrays.parallelSort(farr);
+                        int[] pfx = new int[] { 1, 2, 3, 4, 5 };
+                        IntBinaryOperator addInts = (a, b) -> a + b;
+                        Arrays.parallelPrefix(pfx, addInts);
+                        int isum = IntStream.rangeClosed(1, 1000).parallel().sum();
+                        long lsum = LongStream.rangeClosed(1L, 1000L).parallel().sum();
+                        boolean parDataOk = darr[0] == 0.0 && darr[511] == 255.5
+                            && farr[0] == 0.0f && farr[511] == 127.75f
+                            && pfx[4] == 15
+                            && isum == 500500
+                            && lsum == 500500L;
+
+                        String nfStr = NumberFormat.getIntegerInstance(Locale.US).format(12345L);
+                        DecimalFormat df = new DecimalFormat("0.00", DecimalFormatSymbols.getInstance(Locale.ROOT));
+                        String dfStr = df.format(3.5);
+                        boolean fmtOk = "12345".equals(nfStr) && "3.50".equals(dfStr);
+
+                        Path p = Path.of(lockPath);
+                        FileChannel fc = FileChannel.open(p, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                        int written = fc.write(ByteBuffer.wrap("\\u2603".getBytes(StandardCharsets.UTF_8)));
+                        FileLock lk = fc.tryLock();
+                        boolean validBefore = lk != null && lk.isValid();
+                        lk.release();
+                        boolean validAfter = lk.isValid();
+                        long sz = fc.size();
+                        fc.close();
+                        String diskText = Files.readString(p);
+                        boolean fcOk = written == 3 && validBefore && !validAfter && sz == 3L && "\\u2603".equals(diskText);
+
+                        System.out.println(refOk + ":" + execOk + ":" + parDataOk + ":" + fmtOk + ":" + fcOk);
+                    }
+                }
+                """
+            let opts = javac.util.Options.default()
+            let inputs: Vec<javac.api.SourceInput> = [
+                javac.api.SourceInput { file_name: "Wave16PoolTasksLambdaRefVm.java", source: move src },
+            ]
+            let task = javac.api.CompilationTask.new(inputs, opts)
+            let cres = task.call()
+            if !cres.ok() {
+                std.sys.Stdio.eprintln(cres.diagnostics_text())
+            }
+            assert cres.ok()
+
+            let vm_inst = vm.exec.Vm.new([], 26, false, 2048)
+            vm_inst.loader.verify_bytecode = true
+            for c in cres.classes {
+                let _ = vm_inst.loader.load_class_bytes(c.bytes)
+            }
+            let res = vm_inst.run_main("Wave16PoolTasksLambdaRefVm", [lock_file])
+            assert res.exit_code == 0
+            assert res.stdout == "true:true:true:true:true\n"
+        } }
+    } } }
+}

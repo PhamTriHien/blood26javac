@@ -70,6 +70,8 @@ pub struct Vm {
     pub jit: JitEngine = JitEngine.new(true, 64u32)
     pub jni_env_addr: u64 = 0u64
     pub jni_ver_stub: vm.native.ExecBlock = vm.native.ExecBlock { addr: 0u64, size: 0u64 }
+    pub jni_stub_blocks: Vec<vm.native.ExecBlock> = []
+    pub mem_stacks: Vec<Vec<u64>> = []
     pub jni_registered_natives: Map<str, u64> = Map.new()
     pub real_native_allocs: Map<u64, u64> = Map.new()
     pub net_sockets: Map<u32, VmNetSocket> = Map.new()
@@ -209,9 +211,9 @@ pub fn Vm.new(move classpath: Vec<javac.file.ClasspathEntry>, release: u16, stre
         thread_locals: Map.new(),
     }
     let props: Map<str, str> = Map.new()
-    props.insert("java.version", "26.7.0")
+    props.insert("java.version", "26.8.0")
     props.insert("java.specification.version", "26")
-    props.insert("java.runtime.version", "26.7.0+blood")
+    props.insert("java.runtime.version", "26.8.0+blood")
     props.insert("java.vm.name", "blood26java Pure-Blood JVM")
     props.insert("java.vendor", "blood26javac")
     props.insert("os.name", "Windows 11")
@@ -764,10 +766,49 @@ pub fn Vm.invoke_functional(mut vm: Vm, fn_obj: vm.runtime.JvmVal, fallback_name
                 let is_builtin = vm.loader.classes[fcid.to_u64()].is_builtin
                 let (_, rtag) = parse_desc_arg_count(lc.desc)
                 let (_, sam_rtag) = parse_desc_arg_count(lc.sam_desc)
-                let raw_res = if is_builtin || (fcid == 0 && fmid == 0) {
-                    vm.exec_native(lc.owner, lc.name, lc.desc, cargs, rtag) ?? .Null
+                let is_nested_lambda = if (lc.ref_kind == 5u8 || lc.ref_kind == 9u8) && !cargs.is_empty() {
+                    if cargs[0] is .Ref { id: rec_id } && rec_id.to_u64() < vm.heap.slots.len() && vm.heap.slots[rec_id.to_u64()] is .Obj { obj } {
+                        if obj.lambda_target is .Some(inner_lc) { inner_lc.sam_name == lc.name } else { false }
+                    } else { false }
+                } else { false }
+                let raw_res: vm.runtime.JvmVal = if is_nested_lambda {
+                    let sub_args: Vec<vm.runtime.JvmVal> = []
+                    for si in 1..cargs.len() { sub_args.push(cargs[si]) }
+                    let prev_r = vm.native_roots.len()
+                    if fn_obj is .Ref { id: fid } { vm.native_roots.push(fid) }
+                    for ca in cargs { if ca is .Ref { id: cid_r } { vm.native_roots.push(cid_r) } }
+                    let uninhibit = vm.gc_inhibit_depth == 1u32
+                    if uninhibit { vm.gc_inhibit_depth = 0u32 }
+                    let r_inner = vm.invoke_functional(cargs[0], lc.name, sub_args)
+                    if uninhibit { vm.gc_inhibit_depth = 1u32 }
+                    while vm.native_roots.len() > prev_r { let _ = vm.native_roots.pop() ?? 0u32 }
+                    r_inner
+                } else if is_builtin || (fcid == 0 && fmid == 0) {
+                    let eff_owner = if is_builtin && fcid != 0 {
+                        vm.loader.classes[fcid.to_u64()].name.clone()
+                    } else if (lc.ref_kind == 5u8 || lc.ref_kind == 9u8) && !cargs.is_empty() {
+                        if cargs[0] is .Ref { id: rec_id } && rec_id.to_u64() < vm.heap.slots.len() && vm.heap.slots[rec_id.to_u64()] is .Obj { obj } {
+                            let rname = vm.loader.classes[obj.class_id.to_u64()].name.clone()
+                            if vm.loader.classes[obj.class_id.to_u64()].is_builtin {
+                                rname
+                            } else if vm.loader.is_assignable_to(rname, "java/lang/Enum") && (lc.name == "name" || lc.name == "ordinal" || lc.name == "toString" || lc.name == "compareTo") {
+                                "java/lang/Enum"
+                            } else {
+                                lc.owner.clone()
+                            }
+                        } else { lc.owner.clone() }
+                    } else { lc.owner.clone() }
+                    vm.exec_native(eff_owner, lc.name, lc.desc, cargs, rtag) ?? .Null
                 } else {
-                    vm.invoke_method_nested(fcid, fmid, cargs)
+                    let prev_r = vm.native_roots.len()
+                    if fn_obj is .Ref { id: fid } { vm.native_roots.push(fid) }
+                    for ca in cargs { if ca is .Ref { id: cid_r } { vm.native_roots.push(cid_r) } }
+                    let uninhibit = vm.gc_inhibit_depth == 1u32
+                    if uninhibit { vm.gc_inhibit_depth = 0u32 }
+                    let r_bc = vm.invoke_method_nested(fcid, fmid, cargs)
+                    if uninhibit { vm.gc_inhibit_depth = 1u32 }
+                    while vm.native_roots.len() > prev_r { let _ = vm.native_roots.pop() ?? 0u32 }
+                    r_bc
                 }
                 if sam_rtag == 'L' && rtag != 'L' && rtag != 'V' { vm.box_if_needed(raw_res, rtag) } else { raw_res }
             }

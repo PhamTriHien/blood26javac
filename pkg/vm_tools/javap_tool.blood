@@ -1,6 +1,6 @@
 namespace vm.tools
 
-pub const JAVAP_VERSION_STRING: str = "blood26javap 26.7.0 (Pure-Blood Classfile Disassembler / Blood 0.0.26)"
+pub const JAVAP_VERSION_STRING: str = "blood26javap 26.8.0 (Pure-Blood Classfile Disassembler / Blood 0.0.26)"
 
 priv fn is_ascii_alpha_p(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
